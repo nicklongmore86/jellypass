@@ -14,8 +14,9 @@ Nothing here is secret. The demo household's address and profile are **not** wri
 - [ ] **Request on the demo household asks for nothing real.** The reviewer will press it. The demo profile's Seerr
       user must have auto-approve off (or the demo household must not reach Seerr at all), so a reviewer's request never
       starts a download.
-- [ ] The demo library has only the Blender open films (Sintel, Tears of Steel, Caminandes and the rest), so the
-      reviewer and the screenshots see no copyrighted posters beyond the TMDB artwork on Discover rows.
+- [ ] The demo library has only the Blender open films (Sintel, Tears of Steel, Caminandes and the rest) and a few
+      public-domain classics (Nosferatu, His Girl Friday, Night of the Living Dead), so the reviewer and the screenshots
+      see no copyrighted posters beyond the TMDB artwork on Discover rows.
 - [ ] jellypass.app's privacy and support pages use the new wording ("Request", not "Get this").
 - [ ] Screenshots from the `Mobile screenshots` workflow (iPhone 6.9" and iPad 13", nine each) for the 1.6.1 build.
 
@@ -112,7 +113,7 @@ We have set up a demo household for review:
 2. Tap "Connect to your household", then tap the profile "<PROFILE>" and sign in with the password: <PASSWORD>
 
 What to try:
-• Home shows the demo library and Discover rows. The demo library holds only the Blender Foundation's open films (Creative Commons licensed), e.g. Sintel, Tears of Steel and Caminandes.
+• Home shows the demo library and Discover rows. The demo library holds only the Blender Foundation's open films (Creative Commons licensed), e.g. Sintel, Tears of Steel and Caminandes, and a few public-domain classics such as Nosferatu (1922).
 • Search for "Sintel" and open it: it is Ready to watch. Play opens the title in the household's own Jellyfin web page in Safari.
 • Open any title marked "Available to request" and tap Request. This sends a request to the household's own server, where the household's administrator decides whether to add the title to their own server. On this demo household requests are never fulfilled. The request appears under My requests, where it can be cancelled.
 
