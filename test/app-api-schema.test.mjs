@@ -62,7 +62,7 @@ function unknownKeywords(doc) {
 const ERROR_CODES = {
   400: ['invalid_request'],
   401: ['unauthorized'],
-  403: ['app_access_disabled'],
+  403: ['app_access_disabled', 'kids_restricted'],
   404: ['not_found', 'household_not_found'],
   409: ['hidden_limit_reached'],
   429: ['too_many_requests'],
@@ -230,6 +230,26 @@ describe('household app API: the OpenAPI document', { timeout: 60_000 }, () => {
       assert.equal(answer.status === 400, errors.length > 0, `${method} ${target} ${JSON.stringify(body).slice(0, 60)} is ${answer.status}; the document says ${errors.join('; ') || 'valid'}`);
     }
     await app.background.settled();
+  });
+
+  it('describes Kids mode: GET /me\'s kids, and 403 kids_restricted for a kids profile\'s Get this, search and Discover', async (t) => {
+    const covered = new Set();
+    const app = await startApp(t, world(), { stateFile: SEED, kids: true });
+    const plain = await app.get(`${APP}/me`);
+    check(covered, 'GET', `${APP}/me`, plain);
+    assert.deepEqual(plain.json().kids, { profile: false, device: false });
+    await app.store.setHouseholdKids('grove', { enabled: true, profileIds: [ALICE] }, { kind: 'root' });
+    const me = await app.get(`${APP}/me`);
+    check(covered, 'GET', `${APP}/me`, me);
+    assert.deepEqual(me.json().kids, { profile: true, device: false });
+    for (const [method, pathname, body] of [['GET', `${APP}/search?q=synthetic`], ['GET', `${APP}/discover/trending`], ['GET', `${APP}/discover/network/213`], ['POST', `${APP}/movie/${T_MOVIE}/get`, {}], ['POST', `${APP}/tv/${T_TV}/get`, { seasons: [1] }]]) {
+      const answer = method === 'GET' ? await app.get(pathname) : await app.post(pathname, body);
+      assert.equal(answer.status, 403, pathname);
+      assert.deepEqual(answer.json(), { error: 'kids_restricted' });
+      check(covered, method, pathname, answer);
+    }
+    // A title's page is not refused.
+    check(covered, 'GET', `${APP}/movie/${T_MOVIE}`, await app.get(`${APP}/movie/${T_MOVIE}`));
   });
 
   it('lists the same endpoints as the API table in docs/household-hosts.md', () => {

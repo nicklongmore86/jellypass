@@ -96,12 +96,12 @@ describe('household app API: answers', { timeout: 20_000 }, () => {
     const app = await startApp(t);
     const answer = await app.get(`${APP}/me`);
     assert.equal(answer.status, 200);
-    assert.deepEqual(answer.json(), { name: 'Alice', household: 'Grove', apiVersion: 6 });
+    assert.deepEqual(answer.json(), { name: 'Alice', household: 'Grove', apiVersion: 7, kids: { profile: false, device: false } });
     assert.equal(app.seerr.calls.length, 0);
     assert.equal(app.tmdb.calls.length, 0);
     // The version is the server's, the same for every household and every member.
-    assert.equal(APP_API_VERSION, 6);
-    assert.deepEqual((await app.get(`${APP}/me`, { host: HOST_B, user: BOB })).json(), { name: 'Bob', household: 'Mill', apiVersion: APP_API_VERSION });
+    assert.equal(APP_API_VERSION, 7);
+    assert.deepEqual((await app.get(`${APP}/me`, { host: HOST_B, user: BOB })).json(), { name: 'Bob', household: 'Mill', apiVersion: APP_API_VERSION, kids: { profile: false, device: false } });
   });
 
   it('shapes search results into allowlisted cards with the household state of each', async (t) => {
@@ -1375,7 +1375,7 @@ describe('household app API: sessions', { timeout: 20_000 }, () => {
       [`${APP}/me?api_key=token-alice`, {}],
     ]) {
       const answer = await app.get(pathname, { user: null, headers });
-      assert.deepEqual(answer.json(), { name: 'Alice', household: 'Grove', apiVersion: 6 }, JSON.stringify(headers));
+      assert.deepEqual(answer.json(), { name: 'Alice', household: 'Grove', apiVersion: 7, kids: { profile: false, device: false } }, JSON.stringify(headers));
     }
   });
 

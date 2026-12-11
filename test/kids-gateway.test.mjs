@@ -1,0 +1,467 @@
+// Kids mode on a household host (docs: Kids mode, PR 2). A device bound to a household's Kids mode is scoped to its
+// kids profiles while Kids mode is on: its profile picker, sign-in, tokens, the app API and the WebSocket. Turned off,
+// bindings are ignored and kept. One case per row of the enforcement table, each in both toggle states.
+//
+// Household "grove": Alice (a grown-up) and Ann (a kids profile). Household "mill": Bob. Every DeviceId and user ID
+// here is made up.
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { connect } from 'node:net';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { JellyfinClient } from '../dist/jellyfin.js';
+import { deviceHash, kidsScope, requestDeviceIds } from '../dist/kids-scope.js';
+import { GrantStore } from '../dist/store.js';
+import { ALICE, ANN, ADMIN_HOST, BOB, HOST_A, HOST_B, JELLYFIN_ADMIN, get, startApp, world } from './support/household-app.mjs';
+import { makeTempDir } from './support/temp-dir.mjs';
+
+const KIDS_TV = 'kids-tv-0000-example';
+const OTHER_DEVICE = 'parent-phone-0000-example';
+const BOB_DEVICE = 'mill-tablet-0000-example';
+const APP = '/jellypass/app/v1';
+const header = (deviceId, token) => `MediaBrowser Client="Jellyfin Tizen", Device="Living room TV", DeviceId="${deviceId}", Version="10.11.0"${token ? `, Token="${token}"` : ''}`;
+const on = (deviceId, token, extra = {}) => ({ Host: HOST_A, Authorization: header(deviceId, token), ...extra });
+const ADMIN = { Host: ADMIN_HOST, Authorization: 'Bearer admin-secret' };
+const INVALID_CREDENTIALS = '{"error":"invalid_credentials"}';
+const NOT_A_MEMBER = '{"error":"unauthorized"}';
+const ITEM_NOT_FOUND = '{"error":"item_not_found"}';
+const passwords = { [ALICE]: 'alice-pass', [ANN]: 'ann-pass', [BOB]: 'bob-pass' };
+
+/** The world every case starts from: Jellyfin knows the kids TV (last used by Alice), a parent's phone and Bob's tablet. */
+const kidsWorld = () => world({
+  passwords,
+  sessions: [{ Id: 'session-alice', UserId: ALICE, UserName: 'Alice', DeviceName: 'Living room TV', AdditionalUsers: [] }],
+});
+function devices(state) {
+  state.devices = [
+    { Id: KIDS_TV, Name: 'Living room TV', AppName: 'Jellyfin Tizen', AppVersion: '10.11.0', LastUserId: ALICE, LastUserName: 'Alice', DateLastActivity: '2026-12-10T19:00:00.0000000Z' },
+    { Id: OTHER_DEVICE, Name: 'Parent phone', AppName: 'Jellyfin iOS', AppVersion: '1.6.1', LastUserId: ALICE, LastUserName: 'Alice', DateLastActivity: '2026-12-09T19:00:00.0000000Z' },
+    { Id: BOB_DEVICE, Name: 'Mill tablet', AppName: 'Jellyfin Android', AppVersion: '2.6.0', LastUserId: BOB, LastUserName: 'Bob', DateLastActivity: '2026-12-10T20:00:00.0000000Z' },
+  ];
+  return state;
+}
+
+/** An admin API call on the admin listener. */
+async function admin(app, method, pathname, body) {
+  const answer = await get(app.adminPort, pathname, {
+    ...ADMIN,
+    ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(JSON.stringify(body)) }),
+  }, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+  return answer;
+}
+
+/**
+ * Starts the app with Kids mode, makes Ann grove's kids profile, binds the kids TV through the recently-seen fallback
+ * (after the TV was seen on grove's address), and turns Kids mode on unless `enabled` is false.
+ */
+async function boundApp(t, { enabled = true, loginFailureDelayMs = 0 } = {}) {
+  const state = devices(kidsWorld());
+  const app = await startApp(t, state, { kids: true, loginFailureDelayMs });
+  // Alice signs in on the TV through grove's address (which fills the household's recently-seen list).
+  const signedIn = await signIn(app, KIDS_TV, 'Alice', 'alice-pass');
+  assert.equal(signedIn.status, 200);
+  assert.equal((await admin(app, 'PUT', '/v1/groups/grove/kids', { profileIds: [ANN] })).status, 200);
+  const recent = (await admin(app, 'GET', '/v1/groups/grove/kids/recent-devices')).json();
+  const tv = recent.devices.find((device) => device.deviceName === 'Living room TV');
+  assert.ok(tv, 'the kids TV is listed');
+  const bound = await admin(app, 'POST', '/v1/groups/grove/kids/devices', { recentDevice: tv.key, label: 'Kids TV' });
+  assert.equal(bound.status, 200, bound.text);
+  const binding = bound.json();
+  if (enabled) assert.equal((await admin(app, 'PUT', '/v1/groups/grove/kids', { enabled: true })).status, 200);
+  return { app, state, binding, aliceTvToken: signedIn.json().AccessToken };
+}
+
+const setKids = async (app, enabled) => assert.equal((await admin(app, 'PUT', '/v1/groups/grove/kids', { enabled })).status, 200);
+const signIn = (app, deviceId, Username, Pw) => get(app.port, '/Users/AuthenticateByName', { ...on(deviceId), 'Content-Type': 'application/json' }, { method: 'POST', body: JSON.stringify({ Username, Pw }) });
+const publicIds = async (app, deviceId) => (await get(app.port, '/Users/Public', on(deviceId))).json().map((user) => user.Id);
+const metric = async (app, path) => Number(new RegExp(`jfa_kids_refusals_total\\{path="${path}"\\} ([0-9]+)`).exec((await admin(app, 'GET', '/metrics')).text)?.[1] ?? 0);
+
+describe('Kids mode: the pure scope', () => {
+  const kids = (overrides = {}) => ({ enabled: true, profileIds: [ANN], unknownDevices: 'all_profiles', devices: { b1: { id: 'b1', deviceId: KIDS_TV, scope: 'kids' } }, ...overrides });
+
+  it('scopes a bound device to the kids profiles while on, and every member while off or unbound', () => {
+    assert.deepEqual(kidsScope([ALICE, ANN], kids(), [KIDS_TV]), { householdMemberIds: [ALICE, ANN], effectiveMemberIds: [ANN], deviceBound: true, kidsProfileIds: [ANN] });
+    assert.deepEqual(kidsScope([ALICE, ANN], kids({ enabled: false }), [KIDS_TV]).effectiveMemberIds, [ALICE, ANN]);
+    assert.equal(kidsScope([ALICE, ANN], kids({ enabled: false }), [KIDS_TV]).deviceBound, false);
+    assert.deepEqual(kidsScope([ALICE, ANN], kids(), [OTHER_DEVICE]).effectiveMemberIds, [ALICE, ANN]);
+    assert.deepEqual(kidsScope([ALICE, ANN], undefined, [KIDS_TV]).effectiveMemberIds, [ALICE, ANN]);
+    // No DeviceId: never bound; the token alone is judged, against every member.
+    assert.equal(kidsScope([ALICE, ANN], kids(), []).deviceBound, false);
+    // Fails closed: any one bound DeviceId binds the request, in any letter case.
+    assert.equal(kidsScope([ALICE, ANN], kids(), [OTHER_DEVICE, KIDS_TV.toUpperCase()]).deviceBound, true);
+    // A kids profile that left the household is not one; an empty set lists no one.
+    assert.deepEqual(kidsScope([ALICE], kids(), [KIDS_TV]).effectiveMemberIds, []);
+  });
+
+  it('reads every DeviceId a request carries: both authorization headers (percent-decoded) and deviceId in any case', () => {
+    assert.deepEqual(requestDeviceIds({ authorization: header('a%2Db') }, []), ['a-b']);
+    assert.deepEqual(requestDeviceIds({ 'x-emby-authorization': `Emby DeviceId="x1", Token="t"` }, [['DEVICEID', 'q1'], ['deviceId', ' q2 '], ['other', 'z']]), ['x1', 'q1', 'q2']);
+    assert.deepEqual(requestDeviceIds({ authorization: 'Bearer something' }, [['deviceid', '']]), []);
+    assert.equal(deviceHash(KIDS_TV), deviceHash(KIDS_TV.toUpperCase()));
+    assert.match(deviceHash(KIDS_TV), /^[0-9a-f]{16}$/);
+  });
+});
+
+describe('Kids mode on a household host', { timeout: 60_000 }, () => {
+  it('binds a recently seen device of a member, revokes the grown-up session on it, and logs only its hash', async (t) => {
+    const lines = [];
+    const original = { info: console.info, warn: console.warn };
+    console.info = (line) => lines.push(String(line));
+    console.warn = (line) => lines.push(String(line));
+    let bound;
+    try {
+      bound = await boundApp(t);
+    } finally {
+      console.info = original.info;
+      console.warn = original.warn;
+    }
+    const { app, state, binding, aliceTvToken } = bound;
+    assert.equal(binding.signOut, 'revoked');
+    assert.deepEqual(state.deviceDeletes, [KIDS_TV], 'admin DELETE /Devices?id= for the TV, last used by a grown-up');
+    assert.equal(binding.binding.label, 'Kids TV');
+    assert.equal(binding.binding.method, 'recent_device');
+    assert.equal(binding.binding.device, deviceHash(KIDS_TV));
+    assert.equal(JSON.stringify(binding).includes(KIDS_TV), false, 'the admin API never shows the raw DeviceId');
+    assert.equal(lines.some((line) => line.includes(KIDS_TV)), false, 'no raw DeviceId is logged');
+    assert.ok(lines.some((line) => line.includes(deviceHash(KIDS_TV))));
+    // Alice's session on the TV was signed out at Jellyfin itself.
+    assert.equal((await get(new URL(app.jellyfin.url).port, '/Users/Me', { Authorization: header(KIDS_TV, aliceTvToken) })).status, 401);
+    // The recently-seen list: grove members' devices only (not Bob's), the bound TV no longer, never a raw DeviceId.
+    const recent = await admin(app, 'GET', '/v1/groups/grove/kids/recent-devices');
+    assert.deepEqual(recent.json().devices.map((device) => device.deviceName), ['Parent phone']);
+    assert.equal(recent.text.includes(OTHER_DEVICE), false);
+    assert.deepEqual((await admin(app, 'GET', '/v1/groups/mill/kids/recent-devices')).json().devices.map((device) => device.deviceName), ['Mill tablet']);
+    // The stored binding keeps the DeviceId, to sign the device out later.
+    assert.deepEqual(Object.values(app.store.getHouseholdKids('grove').devices).map((device) => device.deviceId), [KIDS_TV]);
+  });
+
+  it('does not sign out a device a kids profile used last, and refuses an unknown device, a grown-up profile and an outsider', async (t) => {
+    const state = devices(kidsWorld());
+    state.devices[0].LastUserId = ANN;
+    const app = await startApp(t, state, { kids: true });
+    assert.equal((await admin(app, 'PUT', '/v1/groups/grove/kids', { profileIds: [ANN] })).status, 200);
+    const tv = (await admin(app, 'GET', '/v1/groups/grove/kids/recent-devices')).json().devices.find((device) => device.deviceName === 'Living room TV');
+    const bound = await admin(app, 'POST', '/v1/groups/grove/kids/devices', { recentDevice: tv.key, label: 'Kids TV' });
+    assert.equal(bound.json().signOut, 'not_needed');
+    assert.equal(state.deviceDeletes, undefined);
+    assert.equal((await admin(app, 'POST', '/v1/groups/grove/kids/devices', { recentDevice: tv.key, label: 'Again' })).status, 404, 'a bound device is no longer listed');
+    assert.equal((await admin(app, 'POST', '/v1/groups/grove/kids/devices', { recentDevice: 'ffffffffffffffff', label: 'X' })).status, 404);
+    // Invariants: members only, never a Jellyfin administrator, one household's kids set only.
+    assert.equal((await admin(app, 'PUT', '/v1/groups/grove/kids', { profileIds: [BOB] })).status, 400);
+    assert.equal((await app.store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN, JELLYFIN_ADMIN] })).id, 'grove');
+    const administrator = await admin(app, 'PUT', '/v1/groups/grove/kids', { profileIds: [ANN, JELLYFIN_ADMIN] });
+    assert.equal(administrator.status, 400);
+    assert.match(administrator.json().error, /Jellyfin administrator/);
+    await app.store.upsertGroup({ id: 'mill', name: 'Mill', userIds: [BOB, ANN] });
+    assert.equal((await admin(app, 'PUT', '/v1/groups/mill/kids', { profileIds: [ANN] })).status, 400);
+    assert.equal((await admin(app, 'PUT', '/v1/groups/grove/kids', { unknownDevices: 'kids_only' })).status, 400);
+    assert.equal((await admin(app, 'PUT', '/v1/groups/nowhere/kids', { enabled: true })).status, 404);
+    assert.equal((await admin(app, 'POST', '/v1/groups/grove/kids/devices', { recentDevice: tv.key, label: '' })).status, 400);
+    const view = (await admin(app, 'GET', '/v1/groups/grove/kids')).json();
+    assert.deepEqual(view.members.map((member) => [member.name, member.kidsProfile, member.isAdministrator]), [['Alice', false, false], ['Ann', true, false], ['Administrator', false, true]]);
+    assert.equal(view.devices.length, 1);
+    // Unbinding without signing out leaves Jellyfin alone; with it, the device is deleted there.
+    const unbound = await admin(app, 'DELETE', `/v1/groups/grove/kids/devices/${view.devices[0].id}?signOut=true`);
+    assert.equal(unbound.status, 200);
+    assert.equal(unbound.json().signOut, 'revoked');
+    assert.deepEqual(state.deviceDeletes, [KIDS_TV]);
+    assert.equal((await admin(app, 'DELETE', `/v1/groups/grove/kids/devices/${view.devices[0].id}`)).status, 404);
+  });
+
+  describe('GET /Users/Public', () => {
+    it('lists only the kids profiles on the bound device while on, and every member while off', async (t) => {
+      const { app } = await boundApp(t);
+      assert.deepEqual(await publicIds(app, KIDS_TV), [ANN]);
+      assert.deepEqual(await publicIds(app, OTHER_DEVICE), [ALICE, ANN], 'an unbound device lists every member');
+      // The deviceId query parameter, in any case, and a percent-encoded header value bind it too.
+      assert.deepEqual((await get(app.port, `/Users/Public?DEVICEID=${KIDS_TV}`, { Host: HOST_A })).json().map((user) => user.Id), [ANN]);
+      assert.deepEqual(await publicIds(app, KIDS_TV.replaceAll('-', '%2D')), [ANN]);
+      await setKids(app, false);
+      assert.deepEqual(await publicIds(app, KIDS_TV), [ALICE, ANN]);
+    });
+  });
+
+  describe('POST /Users/AuthenticateByName', () => {
+    it('refuses a grown-up name on the bound device exactly as an unknown name, after at least a second, while on', async (t) => {
+      const { app } = await boundApp(t, { loginFailureDelayMs: 1000 });
+      const attemptsBefore = app.jellyfin.signInAttempts.length;
+      for (const [name, password] of [['Alice', 'alice-pass'], ['alice', 'alice-pass'], ['Nobody', 'x']]) {
+        const started = performance.now();
+        const answer = await signIn(app, KIDS_TV, name, password);
+        assert.ok(performance.now() - started >= 990, `${name} waited`);
+        assert.equal(answer.status, 401, name);
+        assert.equal(answer.text, INVALID_CREDENTIALS, name);
+      }
+      assert.deepEqual(app.jellyfin.signInAttempts.slice(attemptsBefore), [], 'never sent to Jellyfin');
+      assert.equal(await metric(app, 'sign_in'), 2);
+      const ann = await signIn(app, KIDS_TV, 'Ann', 'ann-pass');
+      assert.equal(ann.status, 200);
+      assert.equal(ann.json().User.Id, ANN);
+      // Another device of the household signs Alice in.
+      assert.equal((await signIn(app, OTHER_DEVICE, 'Alice', 'alice-pass')).status, 200);
+      await setKids(app, false);
+      assert.equal((await signIn(app, KIDS_TV, 'Alice', 'alice-pass')).status, 200);
+    });
+  });
+
+  describe('POST /Users/{id}/Authenticate', () => {
+    it('stays refused on the bound device, on or off', async (t) => {
+      const { app } = await boundApp(t);
+      for (const enabled of [true, false]) {
+        await setKids(app, enabled);
+        for (const userId of [ALICE, ANN]) {
+          const answer = await get(app.port, `/Users/${userId}/Authenticate?pw=x`, on(KIDS_TV), { method: 'POST' });
+          assert.equal(answer.status, 401, `${enabled} ${userId}`);
+          assert.equal(answer.text, INVALID_CREDENTIALS);
+        }
+      }
+    });
+  });
+
+  describe('Quick Connect', () => {
+    it('stays off (false and 403) on the bound device, on or off', async (t) => {
+      const { app } = await boundApp(t);
+      for (const enabled of [true, false]) {
+        await setKids(app, enabled);
+        const enabledAnswer = await get(app.port, '/QuickConnect/Enabled', on(KIDS_TV));
+        assert.equal(enabledAnswer.status, 200);
+        assert.equal(enabledAnswer.text, 'false');
+        assert.equal((await get(app.port, '/QuickConnect/Initiate', on(KIDS_TV), { method: 'POST' })).status, 403);
+        assert.equal((await get(app.port, '/Users/AuthenticateWithQuickConnect', on(KIDS_TV), { method: 'POST' })).status, 403);
+      }
+    });
+  });
+
+  describe('existing tokens (token-checked routes)', () => {
+    it('refuses a grown-up token with the bound DeviceId (401) while on, and takes it again while off', async (t) => {
+      const { app } = await boundApp(t);
+      const answer = await get(app.port, '/Users', on(KIDS_TV, 'token-alice'));
+      assert.equal(answer.status, 401);
+      assert.equal(answer.text, NOT_A_MEMBER);
+      // In the query (any case), in X-Emby-Authorization, or alongside an unbound DeviceId: bound all the same.
+      assert.equal((await get(app.port, `/Users?api_key=token-alice&DeviceId=${KIDS_TV}`, { Host: HOST_A })).status, 401);
+      assert.equal((await get(app.port, '/Users', { Host: HOST_A, 'X-Emby-Authorization': header(KIDS_TV, 'token-alice') })).status, 401);
+      assert.equal((await get(app.port, `/Users?deviceid=${KIDS_TV}`, on(OTHER_DEVICE, 'token-alice'))).status, 401, 'fails closed');
+      assert.ok(await metric(app, 'token') >= 4);
+      // A kids profile's token works, and lists only the scope.
+      const ann = await get(app.port, '/Users', on(KIDS_TV, 'token-ann'));
+      assert.equal(ann.status, 200);
+      assert.deepEqual(ann.json().map((user) => user.Id), [ANN]);
+      // Another household's member gets the same fixed answer there as before.
+      assert.equal((await get(app.port, '/Users', on(KIDS_TV, 'token-bob'))).status, 401);
+      await setKids(app, false);
+      const alice = await get(app.port, '/Users', on(KIDS_TV, 'token-alice'));
+      assert.equal(alice.status, 200);
+      assert.deepEqual(alice.json().map((user) => user.Id), [ALICE, ANN]);
+    });
+
+    it('judges a request with no DeviceId by its token against every member', async (t) => {
+      const { app } = await boundApp(t);
+      for (const enabled of [true, false]) {
+        await setKids(app, enabled);
+        for (const headers of [{ 'X-Emby-Token': 'token-alice' }, { Authorization: 'MediaBrowser Token="token-alice"' }]) {
+          const answer = await get(app.port, '/Users', { Host: HOST_A, ...headers });
+          assert.equal(answer.status, 200, `${enabled} ${JSON.stringify(headers)}`);
+          assert.deepEqual(answer.json().map((user) => user.Id), [ALICE, ANN]);
+        }
+        assert.equal((await get(app.port, '/Users?api_key=token-alice', { Host: HOST_A })).status, 200);
+      }
+    });
+  });
+
+  describe('user- and item-scoped routes, user lists and images', () => {
+    it('use the scope: a grown-up\'s picture and ID are refused on the bound device while on', async (t) => {
+      const { app } = await boundApp(t);
+      assert.equal((await get(app.port, `/Users/${ALICE}/Images/Primary`, on(KIDS_TV))).text, ITEM_NOT_FOUND);
+      assert.notEqual((await get(app.port, `/Users/${ANN}/Images/Primary`, on(KIDS_TV))).text, ITEM_NOT_FOUND);
+      assert.equal((await get(app.port, `/Users/${ALICE}/Items/Latest`, on(KIDS_TV, 'token-alice'))).text, ITEM_NOT_FOUND);
+      assert.deepEqual((await get(app.port, '/Sessions', on(KIDS_TV, 'token-ann'))).json(), [], 'Alice\'s session is not listed');
+      await setKids(app, false);
+      assert.notEqual((await get(app.port, `/Users/${ALICE}/Images/Primary`, on(KIDS_TV))).text, ITEM_NOT_FOUND);
+      assert.deepEqual((await get(app.port, '/Sessions', on(KIDS_TV, 'token-alice'))).json().map((session) => session.Id), ['session-alice']);
+    });
+  });
+
+  describe('the household app API', () => {
+    it('scopes the bound device, says so in /me, and refuses a kids profile Get this, search and Discover while on', async (t) => {
+      const { app } = await boundApp(t);
+      assert.equal((await get(app.port, `${APP}/me`, on(KIDS_TV, 'token-alice'))).status, 401, 'a grown-up on the bound device');
+      const me = await get(app.port, `${APP}/me`, on(KIDS_TV, 'token-ann'));
+      assert.equal(me.status, 200);
+      assert.deepEqual(me.json().kids, { profile: true, device: true });
+      assert.equal(me.json().apiVersion, 7);
+      // A kids profile on an unbound device is still one.
+      assert.deepEqual((await get(app.port, `${APP}/me`, on(OTHER_DEVICE, 'token-ann'))).json().kids, { profile: true, device: false });
+      assert.deepEqual((await get(app.port, `${APP}/me`, on(OTHER_DEVICE, 'token-alice'))).json().kids, { profile: false, device: false });
+      for (const [method, pathname] of [['GET', `${APP}/search?q=synthetic`], ['GET', `${APP}/discover/trending`], ['GET', `${APP}/discover/sources`], ['POST', `${APP}/movie/900001/get`]]) {
+        const answer = await get(app.port, pathname, { ...on(OTHER_DEVICE, 'token-ann'), 'Content-Type': 'application/json' }, { method, body: method === 'POST' ? '{}' : undefined });
+        assert.equal(answer.status, 403, pathname);
+        assert.equal(answer.text, '{"error":"kids_restricted"}', pathname);
+      }
+      assert.equal(await metric(app, 'app_search'), 1);
+      assert.equal(await metric(app, 'app_discover'), 2);
+      assert.equal(await metric(app, 'app_get_this'), 1);
+      // A grown-up searches as before.
+      assert.equal((await get(app.port, `${APP}/search?q=synthetic`, on(OTHER_DEVICE, 'token-alice'))).status, 200);
+      await setKids(app, false);
+      assert.deepEqual((await get(app.port, `${APP}/me`, on(KIDS_TV, 'token-ann'))).json().kids, { profile: false, device: false });
+      assert.equal((await get(app.port, `${APP}/me`, on(KIDS_TV, 'token-alice'))).status, 200);
+      assert.equal((await get(app.port, `${APP}/search?q=synthetic`, on(KIDS_TV, 'token-ann'))).status, 200);
+    });
+  });
+
+  describe('WebSocket /socket', () => {
+    it('refuses a grown-up token with the bound deviceId (401) while on, relays a kids profile\'s and a tokenless one', async (t) => {
+      const { app } = await boundApp(t);
+      assert.match(await upgrade(app.port, `/socket?api_key=token-alice&deviceId=${KIDS_TV}`), /^HTTP\/1\.1 401 /);
+      assert.match(await upgrade(app.port, `/socket?api_key=token-alice&DEVICEID=${KIDS_TV}`), /^HTTP\/1\.1 401 /);
+      assert.ok(await metric(app, 'websocket') >= 1);
+      // Refused ones never reach Jellyfin; a kids profile's, and a tokenless one (Jellyfin answers it), are relayed.
+      const relayed = () => app.jellyfin.requests.filter((request) => request.pathname === '/socket').map((request) => request.path);
+      assert.deepEqual(relayed(), []);
+      await upgrade(app.port, `/socket?api_key=token-ann&deviceId=${KIDS_TV}`);
+      await upgrade(app.port, `/socket?deviceId=${KIDS_TV}`);
+      assert.deepEqual(relayed(), [`/socket?api_key=token-ann&deviceId=${KIDS_TV}`, `/socket?deviceId=${KIDS_TV}`]);
+      await setKids(app, false);
+      await upgrade(app.port, `/socket?api_key=token-alice&deviceId=${KIDS_TV}`);
+      assert.equal(relayed().at(-1), `/socket?api_key=token-alice&deviceId=${KIDS_TV}`);
+    });
+  });
+
+  describe('sign-out', () => {
+    it('signs a grown-up\'s token out on the bound device, on or off (the full household)', async (t) => {
+      const { app } = await boundApp(t);
+      for (const enabled of [false, true]) {
+        await setKids(app, false);
+        const signedIn = await signIn(app, KIDS_TV, 'Alice', 'alice-pass');
+        assert.equal(signedIn.status, 200);
+        const token = signedIn.json().AccessToken;
+        await setKids(app, enabled);
+        const answer = await get(app.port, '/Sessions/Logout', on(KIDS_TV, token), { method: 'POST' });
+        assert.equal(answer.status, 204, `${enabled}`);
+        assert.ok(app.jellyfin.logouts.includes(token));
+      }
+      // Bob, another household's member, still cannot sign out there.
+      assert.equal((await get(app.port, '/Sessions/Logout', on(KIDS_TV, 'token-bob'), { method: 'POST' })).status, 401);
+    });
+  });
+
+  describe('the toggle', () => {
+    it('turned off restores every member and keeps the profiles and bindings; on again restores the scope', async (t) => {
+      const { app } = await boundApp(t);
+      const before = (await admin(app, 'GET', '/v1/groups/grove/kids')).json();
+      await setKids(app, false);
+      const off = (await admin(app, 'GET', '/v1/groups/grove/kids')).json();
+      assert.equal(off.enabled, false);
+      assert.deepEqual(off.profileIds, before.profileIds);
+      assert.deepEqual(off.devices, before.devices);
+      assert.deepEqual(await publicIds(app, KIDS_TV), [ALICE, ANN]);
+      assert.equal((await get(app.port, '/Users', on(KIDS_TV, 'token-alice'))).status, 200);
+      const groups = (await admin(app, 'GET', '/v1/groups')).json().groups;
+      assert.deepEqual(groups.find((group) => group.id === 'grove').kids, { enabled: false, profiles: 1, devices: 1 });
+      await setKids(app, true);
+      assert.deepEqual(await publicIds(app, KIDS_TV), [ANN]);
+      // Another household's address is not affected by grove's binding.
+      assert.deepEqual((await get(app.port, '/Users/Public', { Host: HOST_B, Authorization: header(KIDS_TV) })).json().map((user) => user.Id), [BOB]);
+    });
+  });
+});
+
+describe('Kids mode state (grants.json)', () => {
+  const V9 = { version: 9, grants: {}, groups: { grove: { id: 'grove', name: 'Grove', userIds: [ALICE, ANN], appEnabled: true, tvAddonEnabled: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }, mill: { id: 'mill', name: 'Mill', userIds: [BOB], appEnabled: true, tvAddonEnabled: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } }, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
+
+  it('loads a 4.6.0-shaped state unchanged, without writing it', async (t) => {
+    const file = path.join(await makeTempDir(t, 'jfa-kids-'), 'grants.json');
+    const text = `${JSON.stringify(V9, null, 2)}\n`;
+    await writeFile(file, text);
+    const store = new GrantStore(file);
+    await store.load();
+    assert.equal(store.getHouseholdKids('grove'), undefined);
+    assert.equal(await readFile(file, 'utf8'), text);
+  });
+
+  it('keeps the map through group saves and a reload, prunes a member who leaves and drops it with its group', async (t) => {
+    const file = path.join(await makeTempDir(t, 'jfa-kids-'), 'grants.json');
+    await writeFile(file, JSON.stringify(V9));
+    const store = new GrantStore(file);
+    await store.load();
+    await store.setHouseholdKids('grove', { enabled: true, profileIds: [ANN.toUpperCase()] }, { kind: 'root' });
+    await store.addKidsDevice('grove', { id: 'b1', deviceId: KIDS_TV, scope: 'kids', label: 'TV', client: 'c', deviceName: 'd', appVersion: '1', method: 'recent_device', boundAt: '2026-12-11T00:00:00.000Z', boundBy: { kind: 'root' } });
+    await assert.rejects(store.addKidsDevice('grove', { id: 'b2', deviceId: KIDS_TV, scope: 'kids', label: 'TV', client: 'c', deviceName: 'd', appVersion: '1', method: 'recent_device', boundAt: '2026-12-11T00:00:00.000Z', boundBy: { kind: 'root' } }), /already in use/);
+    // A group save (rename) and another group's save keep it; it is never a field of the group.
+    await store.upsertGroup({ id: 'grove', name: 'Grove renamed', userIds: [ALICE, ANN] });
+    await store.upsertGroup({ id: 'mill', name: 'Mill', userIds: [BOB] });
+    assert.equal(Object.hasOwn(store.getGroup('grove'), 'kids'), false);
+    const reloaded = new GrantStore(file);
+    await reloaded.load();
+    assert.deepEqual({ ...reloaded.getHouseholdKids('grove'), updatedAt: 'x' }, { enabled: true, profileIds: [ANN], unknownDevices: 'all_profiles', devices: { b1: { id: 'b1', deviceId: KIDS_TV, scope: 'kids', label: 'TV', client: 'c', deviceName: 'd', appVersion: '1', method: 'recent_device', boundAt: '2026-12-11T00:00:00.000Z', boundBy: { kind: 'root' } } }, updatedAt: 'x', updatedBy: { kind: 'root' } });
+    assert.ok(Object.isFrozen(reloaded.getHouseholdKids('grove')));
+    // A member who leaves stops being a kids profile; the bindings stay.
+    await reloaded.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE] });
+    assert.deepEqual(reloaded.getHouseholdKids('grove').profileIds, []);
+    assert.deepEqual(Object.keys(reloaded.getHouseholdKids('grove').devices), ['b1']);
+    await reloaded.deleteGroup('grove');
+    assert.equal(reloaded.getHouseholdKids('grove'), undefined);
+    assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'householdKids'), false);
+  });
+
+  it('prunes, at load, Kids mode of a household an older build removed and kids profiles it took out of the household', async (t) => {
+    const file = path.join(await makeTempDir(t, 'jfa-kids-'), 'grants.json');
+    const kids = (profileIds) => ({ enabled: true, profileIds, unknownDevices: 'all_profiles', devices: {}, updatedAt: '2026-12-11T00:00:00.000Z', updatedBy: { kind: 'root' } });
+    await writeFile(file, JSON.stringify({ ...V9, householdKids: { grove: kids([ANN, BOB]), gone: kids([]) } }));
+    const store = new GrantStore(file);
+    await store.load();
+    assert.deepEqual(store.getHouseholdKids('grove').profileIds, [ANN]);
+    assert.equal(store.getHouseholdKids('gone'), undefined);
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(file, 'utf8')).householdKids), ['grove']);
+    // An invalid map stops the load, as any other invalid field does.
+    await writeFile(file, JSON.stringify({ ...V9, householdKids: { grove: { ...kids([]), unknownDevices: 'kids_only' } } }));
+    await assert.rejects(new GrantStore(file).load(), /invalid householdKids/);
+  });
+});
+
+/** The first answer line and headers to a WebSocket upgrade of `pathname` on grove's address. */
+function upgrade(port, pathname) {
+  return new Promise((resolve, reject) => {
+    let answer = '';
+    const socket = connect(port, '127.0.0.1');
+    socket.once('connect', () => socket.write(`GET ${pathname} HTTP/1.1\r\nHost: ${HOST_A}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGVzdA==\r\nSec-WebSocket-Version: 13\r\n\r\n`));
+    socket.on('data', (chunk) => {
+      answer += chunk.toString('utf8');
+      if (answer.includes('\r\n\r\n')) {
+        socket.destroy();
+        resolve(answer);
+      }
+    });
+    socket.once('end', () => resolve(answer));
+    socket.once('error', reject);
+  });
+}
+
+describe('Kids mode: deleting a device at Jellyfin', () => {
+  // Jellyfin 10.11 answers a device it does not have 404; Jellyfin 12 answers it 400 (see test:real).
+  it('counts a 400 as no such device only when GET /Devices does not list it, and never names the DeviceId in an error', async (t) => {
+    let listed = [];
+    let status = 400;
+    const server = createServer((request, response) => {
+      response.setHeader('Content-Type', 'application/json');
+      if (request.method === 'GET' && request.url === '/Devices') return response.end(JSON.stringify({ Items: listed }));
+      response.statusCode = status;
+      response.end(JSON.stringify({ message: `no device ${KIDS_TV}` }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const client = new JellyfinClient(`http://127.0.0.1:${server.address().port}`, 'example-api-key');
+    assert.equal(await client.deleteDevice(KIDS_TV), false);
+    listed = [{ Id: KIDS_TV }];
+    const refused = await client.deleteDevice(KIDS_TV).then(() => undefined, (error) => error);
+    assert.equal(refused?.status, 400);
+    assert.doesNotMatch(refused.message, /kids-tv/);
+    status = 500;
+    listed = [];
+    assert.equal((await client.deleteDevice(KIDS_TV).then(() => undefined, (error) => error))?.status, 500);
+    status = 404;
+    assert.equal(await client.deleteDevice(KIDS_TV), false);
+  });
+});

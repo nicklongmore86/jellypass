@@ -888,6 +888,118 @@ describe('household feature controls', () => {
   });
 });
 
+describe('Kids mode controls', () => {
+  const KIDS = {
+    groupId: 'grove', enabled: false, unknownDevices: 'all_profiles', profileIds: [], updatedAt: null,
+    members: [
+      { id: 'a11ce000a11ce000a11ce000a11ce000', name: 'Alice', isAdministrator: false, kidsProfile: false },
+      { id: 'a2200000a2200000a2200000a2200000', name: 'Ann', isAdministrator: false, kidsProfile: false },
+      { id: 'ad000000ad000000ad000000ad000000', name: 'Admin', isAdministrator: true, kidsProfile: false },
+    ],
+    devices: [],
+  };
+  const RECENT = { devices: [{ key: '0123456789abcdef', client: 'Jellyfin Tizen', deviceName: 'Living room TV', appVersion: '10.11.0', lastUserId: 'a11ce000a11ce000a11ce000a11ce000', lastUserName: 'Alice', lastActivity: '2026-12-10T19:00:00Z', seenHere: true }] };
+  const BINDING = { id: 'b1', scope: 'kids', label: 'Kids TV', client: 'Jellyfin Tizen', deviceName: 'Living room TV', appVersion: '10.11.0', method: 'recent_device', boundAt: '2026-12-11T00:00:00Z', boundBy: { kind: 'root' }, device: '0123456789abcdef' };
+
+  function kidsPage() {
+    const group = { id: 'grove', name: 'Grove', userIds: [], appEnabled: true, tvAddonEnabled: false, kids: { enabled: false, profiles: 0, devices: 0 } };
+    const sent = [];
+    let kids = structuredClone(KIDS);
+    const page = adminPage((path, init) => {
+      const method = init?.method ?? 'GET';
+      if (path === '/v1/groups') return { status: 200, body: { groups: [group] } };
+      if (path.startsWith('/v1/groups/grove/kids')) {
+        sent.push([method, path, init?.body ? JSON.parse(init.body) : undefined]);
+        if (path === '/v1/groups/grove/kids' && method === 'GET') return { status: 200, body: kids };
+        if (path === '/v1/groups/grove/kids' && method === 'PUT') {
+          const body = JSON.parse(init.body);
+          kids = { ...kids, ...(body.enabled === undefined ? {} : { enabled: body.enabled }), ...(body.profileIds ? { profileIds: body.profileIds, members: kids.members.map((member) => ({ ...member, kidsProfile: body.profileIds.includes(member.id) })) } : {}) };
+          return { status: 200, body: { status: 'saved', kids } };
+        }
+        if (path === '/v1/groups/grove/kids/recent-devices') return { status: 200, body: kids.devices.length ? { devices: [] } : RECENT };
+        if (path === '/v1/groups/grove/kids/devices' && method === 'POST') {
+          kids = { ...kids, devices: [{ ...BINDING, label: JSON.parse(init.body).label }] };
+          return { status: 200, body: { status: 'bound', binding: kids.devices[0], signOut: 'revoked', kids } };
+        }
+        if (path === '/v1/groups/grove/kids/devices/b1?signOut=true' && method === 'DELETE') {
+          kids = { ...kids, devices: [] };
+          return { status: 200, body: { status: 'unbound', binding: BINDING, signOut: 'revoked' } };
+        }
+      }
+      return DATA[path];
+    });
+    return { page, sent, byId: (id) => page.document.getElementById(id) };
+  }
+
+  it('turns Kids mode on and off from the group card, keeping the last saved value on refusal', async () => {
+    const { page, sent } = kidsPage();
+    await page.settle();
+    const toggle = page.document.querySelector('input[aria-label="Kids mode"]');
+    assert.ok(toggle, 'the card has a Kids mode switch');
+    assert.equal(toggle.checked, false);
+    assert.match(toggle.closest('label').textContent, /0 kids profiles · 0 bound devices/);
+    toggle.checked = true;
+    toggle.dispatchEvent(new page.window.Event('change'));
+    await page.settle();
+    assert.deepEqual(sent, [['PUT', '/v1/groups/grove/kids', { enabled: true }]]);
+    assert.equal(toggle.checked, true);
+    assert.equal(page.toast(), 'Kids mode on');
+    toggle.checked = false;
+    toggle.dispatchEvent(new page.window.Event('change'));
+    await page.settle();
+    assert.equal(page.toast(), 'Kids mode off: bound devices see every profile again');
+  });
+
+  it('has no Kids controls on a JellyPass without Kids mode', async () => {
+    const group = { id: 'grove', name: 'Grove', userIds: [], appEnabled: true, tvAddonEnabled: false };
+    const page = adminPage((path) => (path === '/v1/groups' ? { status: 200, body: { groups: [group] } } : DATA[path]));
+    await page.settle();
+    assert.equal(page.document.querySelector('input[aria-label="Kids mode"]'), null);
+    assert.equal([...page.document.querySelectorAll('.group-card button')].some((button) => button.textContent === 'Kids…'), false);
+  });
+
+  it('saves kids profiles in the Profiles tab, and binds and unbinds a recent device in the Devices tab', async () => {
+    const { page, sent, byId } = kidsPage();
+    await page.settle();
+    const open = [...page.document.querySelectorAll('.group-card button')].find((button) => button.textContent === 'Kids…');
+    open.dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.equal(page.open('kids-dialog'), true);
+    assert.equal(byId('kids-title').textContent, 'Grove · Kids');
+    assert.equal(byId('kids-profiles-form').hidden, false);
+    assert.equal(byId('kids-devices-panel').hidden, true);
+    const boxes = [...byId('kids-profile-options').querySelectorAll('input')];
+    assert.deepEqual(boxes.map((box) => [box.value, box.disabled]), [[KIDS.members[0].id, false], [KIDS.members[1].id, false], [KIDS.members[2].id, true]]);
+    assert.match(byId('kids-profile-options').textContent, /Jellyfin administrator: cannot be a kids profile/);
+    boxes[1].checked = true;
+    byId('kids-profiles-form').dispatchEvent(new page.window.Event('submit'));
+    await page.settle();
+    assert.deepEqual(sent.at(-1), ['PUT', '/v1/groups/grove/kids', { profileIds: [KIDS.members[1].id] }]);
+    assert.equal(page.toast(), 'Kids profiles saved');
+    byId('kids-tab-devices').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.equal(byId('kids-devices-panel').hidden, false);
+    assert.equal(byId('kids-tab-devices').getAttribute('aria-selected'), 'true');
+    assert.deepEqual(sent.at(-1), ['GET', '/v1/groups/grove/kids/recent-devices', undefined]);
+    const row = byId('kids-recent-list').querySelector('[data-recent="0123456789abcdef"]');
+    assert.match(row.textContent, /Living room TV/);
+    assert.match(row.textContent, /last used by Alice/);
+    row.querySelector('input').value = 'Kids TV';
+    [...row.querySelectorAll('button')].find((button) => button.textContent === 'Bind').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.deepEqual(sent.find(([method]) => method === 'POST'), ['POST', '/v1/groups/grove/kids/devices', { recentDevice: '0123456789abcdef', label: 'Kids TV' }]);
+    assert.equal(page.toast(), 'Device bound: its grown-up session was signed out');
+    assert.match(byId('kids-bound-list').textContent, /Kids TV/);
+    const unbind = [...byId('kids-bound-list').querySelectorAll('button')].find((button) => button.textContent === 'Unbind and sign out');
+    unbind.dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    await page.accept('confirm-dialog');
+    assert.deepEqual(sent.at(-1), ['DELETE', '/v1/groups/grove/kids/devices/b1?signOut=true', undefined]);
+    assert.match(byId('kids-bound-list').textContent, /No device is bound yet/);
+    assert.equal(page.toast(), 'Device unbound: its session was signed out');
+  });
+});
+
 describe('admin UI dashboard and copy', () => {
   it('shows the deployment self-check on the Dashboard tab only, styled by the stylesheet (the CSP allows no inline style)', async () => {
     const { document } = parseHTML(ADMIN_HTML);

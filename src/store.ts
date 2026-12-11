@@ -13,6 +13,9 @@ import type {
   AppWithdrawal,
   GrantRecord,
   GrantState,
+  HouseholdKids,
+  KidsActor,
+  KidsDeviceBinding,
   LibraryCatalogItem,
   LibraryJoin,
   RevokeResult,
@@ -86,6 +89,8 @@ export class GrantStore {
   readonly #tvAddonHouseholds: readonly string[] | 'all' | undefined;
   /** See getHouseholdAddresses; dropped whenever the map changes. */
   #addressesSnapshot: Readonly<Record<string, Readonly<HouseholdAddressEntry>>> | undefined;
+  /** See getHouseholdKids; dropped whenever the map changes. */
+  #kidsSnapshot: Readonly<Record<string, Readonly<HouseholdKids>>> | undefined;
 
   /**
    * `limitHouseholds` (set when the household app is enabled) refuses new groups beyond {@link MAX_HOUSEHOLDS}.
@@ -138,12 +143,14 @@ export class GrantStore {
     }
     this.#state = migrated.state;
     this.#addressesSnapshot = undefined;
+    this.#kidsSnapshot = undefined;
     this.#durableIntents = new Set(Object.keys(this.#state.appRequestIntents ?? {}));
     // Written only by unreleased builds of "Get this" that counted quotas; dropped with the next write.
     delete (this.#state as { appQuotaLedger?: unknown }).appQuotaLedger;
     this.#appIndexCache = undefined;
     const lifted = liftRemovals(this.#state);
     const prunedHidden = this.#pruneHiddenTitles();
+    const prunedKids = this.#pruneHouseholdKids();
     let tvSynced = false;
     for (const group of Object.values(this.#state.groups)) {
       const selected = this.#tvAddonSelected(group.id);
@@ -158,7 +165,7 @@ export class GrantStore {
     for (const grant of Object.values(this.#state.grants)) Object.keys(grant.requests).forEach((id) => handled.add(id));
     const seeded = this.#state.handledRequestIds === undefined || handled.size !== before;
     if (seeded) this.#state.handledRequestIds = [...handled];
-    if (migrated.changed || lifted || seeded || prunedHidden || tvSynced) await this.#save();
+    if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || tvSynced) await this.#save();
     if (migrated.seedCounts) {
       const { on, total, unmatched } = migrated.seedCounts;
       console.info(JSON.stringify({ level: 'info', message: `seeded TV on for ${on} of ${total} households, ${unmatched} entries unmatched` }));
@@ -229,6 +236,99 @@ export class GrantStore {
     else delete this.#state.householdAddresses;
     this.#addressesSnapshot = undefined;
     await this.#save();
+  }
+
+  /**
+   * A household's Kids mode (see GrantState.householdKids), or undefined when it has never had one. Frozen and the same
+   * object until the map changes, so the household gateway reads it on every request without copying it.
+   */
+  public getHouseholdKids(groupIdInput: string): Readonly<HouseholdKids> | undefined {
+    this.#kidsSnapshot ??= deepFreeze(clone(this.#state.householdKids ?? {}));
+    return this.#kidsSnapshot[normalizeId(groupIdInput)];
+  }
+
+  /**
+   * Changes a household's Kids switch and kids profiles, creating its Kids mode (off, no profiles, no devices) if it has
+   * none. Every kids profile must be a member of the household now and in no other household's kids profiles; whether it
+   * is a Jellyfin administrator is the caller's to check. Bindings are kept whatever changes.
+   */
+  public async setHouseholdKids(groupIdInput: string, change: { enabled?: boolean; profileIds?: string[] }, actor: KidsActor): Promise<HouseholdKids> {
+    this.#assertOpen();
+    const groupId = normalizeId(groupIdInput);
+    if (!this.#state.groups[groupId]) throw new Error('group not found');
+    const current = this.#state.householdKids?.[groupId] ?? emptyKids(actor);
+    let profileIds = current.profileIds;
+    if (change.profileIds !== undefined) {
+      profileIds = [...new Set(change.profileIds.map(normalizeId))].sort();
+      const outsider = profileIds.find((id) => !this.#isMember(groupId, memberKey(id)));
+      if (outsider) throw new Error(`profileIds must contain only members of the household: ${outsider} is not one`);
+      for (const [otherId, other] of Object.entries(this.#state.householdKids ?? {})) {
+        const shared = otherId === groupId ? undefined : profileIds.find((id) => other.profileIds.some((otherProfile) => memberKey(otherProfile) === memberKey(id)));
+        if (shared) throw new Error(`profileIds must contain only profiles that are no other household's kids profile: ${shared} is one of ${otherId}`);
+      }
+    }
+    const next: HouseholdKids = { ...current, enabled: change.enabled ?? current.enabled, profileIds, updatedAt: new Date().toISOString(), updatedBy: actor };
+    this.#setKids(groupId, next);
+    await this.#save();
+    return clone(next);
+  }
+
+  /**
+   * Binds a device to a household's Kids mode (creating it, off, if the household has none). A device already bound to
+   * this household is refused.
+   */
+  public async addKidsDevice(groupIdInput: string, binding: KidsDeviceBinding): Promise<HouseholdKids> {
+    this.#assertOpen();
+    const groupId = normalizeId(groupIdInput);
+    if (!this.#state.groups[groupId]) throw new Error('group not found');
+    const current = this.#state.householdKids?.[groupId] ?? emptyKids(binding.boundBy);
+    if (Object.values(current.devices).some((existing) => existing.deviceId === binding.deviceId)) throw new Error('device is already in use as a kids device of this household');
+    if (Object.hasOwn(current.devices, binding.id)) throw new Error('binding ID is already in use');
+    const next: HouseholdKids = { ...current, devices: { ...current.devices, [binding.id]: clone(binding) }, updatedAt: binding.boundAt, updatedBy: binding.boundBy };
+    this.#setKids(groupId, next);
+    await this.#save();
+    return clone(next);
+  }
+
+  /** Unbinds a device from a household's Kids mode: the binding removed, or undefined (nothing written) if there was none. */
+  public async removeKidsDevice(groupIdInput: string, bindingId: string, actor: KidsActor): Promise<KidsDeviceBinding | undefined> {
+    this.#assertOpen();
+    const groupId = normalizeId(groupIdInput);
+    const current = this.#state.householdKids?.[groupId];
+    if (!current || !Object.hasOwn(current.devices, bindingId)) return undefined;
+    const { [bindingId]: removed, ...devices } = current.devices;
+    this.#setKids(groupId, { ...current, devices, updatedAt: new Date().toISOString(), updatedBy: actor });
+    await this.#save();
+    return clone(removed as KidsDeviceBinding);
+  }
+
+  /** Replaces (or, with undefined, removes) one household's Kids mode in memory. */
+  #setKids(groupId: string, kids: HouseholdKids | undefined): void {
+    const { [groupId]: _, ...others } = this.#state.householdKids ?? {};
+    const next = kids ? { ...others, [groupId]: kids } : others;
+    if (Object.keys(next).length > 0) this.#state.householdKids = next;
+    else delete this.#state.householdKids;
+    this.#kidsSnapshot = undefined;
+  }
+
+  /**
+   * Drops Kids mode of households that no longer exist and kids profiles that are no longer members (a state file an
+   * earlier build changed groups in). Returns whether anything was dropped.
+   */
+  #pruneHouseholdKids(): boolean {
+    let pruned = false;
+    for (const [groupId, kids] of Object.entries(this.#state.householdKids ?? {})) {
+      if (!this.#state.groups[groupId]) {
+        this.#setKids(groupId, undefined);
+        pruned = true;
+        continue;
+      }
+      const profileIds = kids.profileIds.filter((id) => this.#isMember(groupId, memberKey(id)));
+      if (profileIds.length === kids.profileIds.length) continue;
+      this.#setKids(groupId, { ...kids, profileIds });
+      pruned = true;
+    }
+    return pruned;
   }
 
   /**
@@ -569,6 +669,8 @@ export class GrantStore {
     for (const member of Object.keys(this.#state.appHiddenTitles?.[id] ?? {})) {
       if (!this.#isMember(id, member)) this.#setHiddenTitles(id, member, {});
     }
+    // ...and stops being one of its kids profiles; its Kids mode and bound devices are kept.
+    this.#pruneHouseholdKids();
     for (const grant of Object.values(this.#state.grants)) {
       if (grant.groupIds.includes(id)) {
         grant.owners = this.resolveOwners(grant);
@@ -598,6 +700,8 @@ export class GrantStore {
       if (Object.keys(hidden).length > 0) this.#state.appHiddenTitles = hidden;
       else delete this.#state.appHiddenTitles;
     }
+    // Its Kids mode goes with it: a group created later under the same ID starts without one.
+    if (this.#state.householdKids?.[groupId]) this.#setKids(groupId, undefined);
     // A group created later under the same ID is a different household, with a new epoch.
     const { [groupId]: _, ...epochs } = this.#state.householdEpochs ?? {};
     if (Object.keys(epochs).length > 0) this.#state.householdEpochs = epochs;
@@ -1467,6 +1571,32 @@ export interface GrantRemainder {
 /** Audit fields to set on a rebuilt grant; a field that is absent is carried over from the previous grant. */
 type GrantAudit = Partial<Pick<GrantRecord, 'joins'>>;
 
+/** A household's Kids mode before anything is set: off, with no profiles and no devices. */
+function emptyKids(actor: KidsActor): HouseholdKids {
+  return { enabled: false, profileIds: [], unknownDevices: 'all_profiles', devices: {}, updatedAt: new Date().toISOString(), updatedBy: actor };
+}
+
+/** Whether a state file's householdKids is a map of HouseholdKids, each binding a DeviceId as a non-empty string. */
+function validHouseholdKids(value: unknown): boolean {
+  const record = (entry: unknown): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
+  if (!record(value)) return false;
+  return Object.values(value).every((kids) => record(kids)
+    && typeof kids.enabled === 'boolean'
+    && Array.isArray(kids.profileIds) && kids.profileIds.every((id) => typeof id === 'string')
+    && kids.unknownDevices === 'all_profiles'
+    && record(kids.devices)
+    && Object.values(kids.devices).every((binding) => record(binding) && typeof binding.id === 'string'
+      && typeof binding.deviceId === 'string' && binding.deviceId !== '' && binding.scope === 'kids'));
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object') {
+    for (const nested of Object.values(value)) deepFreeze(nested);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 export function normalizeId(value: string): string {
   return value.trim().toLowerCase();
 }
@@ -1608,6 +1738,8 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   }
   const hidden = (value as { appHiddenTitles?: unknown }).appHiddenTitles;
   if (hidden !== undefined && !validHiddenTitles(hidden)) throw new Error('state file has an invalid appHiddenTitles');
+  const kids = (value as { householdKids?: unknown }).householdKids;
+  if (kids !== undefined && !validHouseholdKids(kids)) throw new Error('state file has an invalid householdKids');
   if (candidate.version !== 9) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();

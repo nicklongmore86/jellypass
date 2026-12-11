@@ -94,6 +94,7 @@ export const ADMIN_HTML = `<!doctype html>
   <dialog id="plan-dialog"><div class="dialog-head"><div><div class="eyebrow">Dry-run</div><h2 id="plan-title">Change plan</h2></div><button class="dialog-close icon button" aria-label="Close">×</button></div><div id="plan-content" class="plan-content"></div><form id="plan-form" class="plan-actions" hidden><p id="plan-question"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button id="plan-apply" class="button primary" type="submit">Apply</button></div></form></dialog>
   <dialog id="group-dialog"><form id="group-form"><div class="dialog-head"><div><div class="eyebrow">Shared access</div><h2 id="group-title">New group</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><label>Group ID<input id="group-id" required pattern="[a-zA-Z0-9_-]{1,128}" placeholder="household"></label><label>Display name<input id="group-name" required placeholder="Household"></label><fieldset><legend>Jellyfin users</legend><div id="user-options" class="check-list"></div></fieldset><fieldset><legend>One-tap sign-in</legend><p class="hint">Mark users whose Jellyfin account has no password, so their profile signs in with one tap. The mark only changes the profile picker. With or without it, anyone who can reach this household's address can sign in as any member with no password by typing their name. Hiding a profile does not protect it; give the account a password. If a marked user has a password, tapping their profile fails. The household and mobile apps then ask for it; on Jellyfin's own login page they must use Manual Login.</p><div id="passwordless-options" class="check-list"></div></fieldset><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Save group</button></div></form></dialog>
   <dialog id="address-dialog" aria-labelledby="address-title"><form id="address-form" class="address-form"><div class="dialog-head"><div><div class="eyebrow">Household address</div><h2 id="address-title">Addresses</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="address-gateway-off" class="hint" hidden>Household addresses are off: they are saved, and served once household addresses are turned on.</p><label>Address<input id="address-origin" type="url" placeholder="https://media.example.com" autocomplete="off" spellcheck="false" aria-describedby="address-warning"></label><label>Other addresses for the same household · one per line<textarea id="address-aliases" aria-describedby="address-warning" placeholder="https://films.example.net:8443" spellcheck="false"></textarea></label><p id="address-legacy" class="legacy" hidden></p><p class="hint">Any HTTPS hostname works, with an optional port: no path, query or user name. Each address belongs to one household only. Your reverse proxy must send these addresses to JellyPass's member listener with their original Host.</p><p id="address-warning" class="address-warning" role="status"></p><p id="address-error" class="form-error" role="alert"></p><div class="dialog-actions"><button id="address-remove" type="button" class="button danger">Remove addresses</button><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Save addresses</button></div></form></dialog>
+  <dialog id="kids-dialog" aria-labelledby="kids-title"><div class="dialog-head"><div><div class="eyebrow">Kids mode</div><h2 id="kids-title">Kids</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><div class="kids-tabs" role="tablist" aria-label="Kids mode"><button type="button" role="tab" id="kids-tab-profiles" data-kids-tab="profiles" aria-controls="kids-profiles-form" aria-selected="true" class="active">Profiles</button><button type="button" role="tab" id="kids-tab-devices" data-kids-tab="devices" aria-controls="kids-devices-panel" aria-selected="false">Devices</button></div><p id="kids-state" class="hint"></p><form id="kids-profiles-form" role="tabpanel" aria-labelledby="kids-tab-profiles"><p class="hint">On a device bound to Kids mode, while it is on, only these profiles are listed and can sign in. A kids profile is a member of this household, is never a Jellyfin administrator, and is a kids profile of one household only. Kids profiles get no Get this, search or Discover in the app.</p><fieldset><legend>Kids profiles</legend><div id="kids-profile-options" class="check-list"></div></fieldset><p id="kids-error" class="form-error" role="alert"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Close</button><button class="button primary" type="submit">Save profiles</button></div></form><section id="kids-devices-panel" role="tabpanel" aria-labelledby="kids-tab-devices" hidden><h3 class="kids-heading">Bound devices</h3><div id="kids-bound-list" class="kids-list"></div><h3 class="kids-heading">Recently used devices</h3><p class="hint">Devices a member of this household used recently. Binding one signs out a grown-up's session on it.</p><div id="kids-recent-list" class="kids-list"></div><p id="kids-device-error" class="form-error" role="alert"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Close</button><button id="kids-recent-refresh" type="button" class="button quiet">Refresh devices</button></div></section></dialog>
   <dialog id="user-dialog"><form id="user-form"><div class="dialog-head"><div><div class="eyebrow">Household member</div><h2>Create Jellyfin user</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><label>Username<input id="new-username" name="new-username" maxlength="128" autocomplete="off" required></label><label>Password · optional<input id="new-password" name="new-password" type="password" maxlength="256" autocomplete="new-password"></label><label>Confirm password<input id="confirm-password" name="confirm-password" type="password" maxlength="256" autocomplete="new-password"></label><p class="hint">Leave both password fields blank to create a passwordless Jellyfin account. Anyone who can reach Jellyfin and knows the username can sign in to it. It is also automatically marked, so anyone who can reach this group's household address can pick its profile, with no username.</p><label>Household or access group<select id="new-user-group" required></select></label><label class="check"><input id="import-to-seerr" type="checkbox"><span><strong>Import into Seerr</strong><small id="seerr-import-help">Link this Jellyfin identity so the user can own requests.</small></span></label><p class="hint">This creates a real non-administrator Jellyfin account and adds it to the selected group. <span id="seerr-defaults-hint">Seerr gives imported users its defaults for new users.</span> <button id="seerr-defaults-link" type="button" class="link-button">Change Seerr defaults</button></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Create user</button></div></form></dialog>
   <dialog id="access-dialog"><form id="access-form"><div class="dialog-head"><div><div class="eyebrow">Grant access</div><h2>Shared groups</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="access-item" class="dialog-item"></p><fieldset><legend>Groups with access</legend><div id="group-options" class="check-list"></div></fieldset><input id="access-item-id" type="hidden"><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Preview changes</button></div></form></dialog>
   <dialog id="requests-dialog" aria-labelledby="requests-dialog-title"><div class="dialog-head"><div><div class="eyebrow">Direct access</div><h2 id="requests-dialog-title">Request grants</h2></div><button class="dialog-close icon button" aria-label="Close">×</button></div><p class="hint">Seerr requests that give their requester access to this title. Revoking one takes that access away; other requests, manual users and groups keep theirs.</p><p id="requests-item" class="dialog-item"></p><div id="requests-list" class="request-list"></div></dialog>
@@ -162,13 +163,15 @@ body{background:radial-gradient(circle at 14% 4%,rgba(170,92,195,.2) 0,transpare
 .seerr-switches{display:flex;flex-wrap:wrap;gap:10px 22px}.seerr-switches .check{min-width:0}.seerr-switches .check small{font:12px/1.4 Inter,ui-sans-serif,system-ui,sans-serif;white-space:normal;margin-top:2px}.seerr-switches .check.read-only{opacity:.8}
 .request-rows>.request-row.seerr-user{grid-template-columns:minmax(0,1fr) auto}.seerr-user .not-in-seerr{justify-self:end}
 .link-button{background:none;border:0;padding:0;color:#70dfff;font:inherit;text-decoration:underline;cursor:pointer}
+.kids-tabs{display:flex;gap:22px;border-bottom:1px solid var(--line);margin-bottom:6px}.kids-tabs button{position:relative;border:0;background:transparent;color:var(--muted);padding:0 1px 12px;font-weight:750;cursor:pointer}.kids-tabs button.active{color:var(--text)}.kids-tabs button.active:after{content:"";position:absolute;height:2px;left:0;right:0;bottom:-1px;background:var(--cyan)}
+.kids-heading{font-size:14px;margin:18px 0 8px}.kids-list{display:grid;gap:8px}.kids-device{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;background:#0a111b;border:1px solid var(--line);border-radius:9px;padding:10px 11px}.kids-device strong,.kids-device small{display:block;overflow:hidden;text-overflow:ellipsis}.kids-device small{color:var(--muted);font-size:11px}.kids-device .card-actions{flex-wrap:wrap}.kids-device input{width:180px;padding:8px 10px}
 @media(max-width:620px){.request-rows>.request-row.seerr-user{grid-template-columns:minmax(0,1fr)}.seerr-user .not-in-seerr{justify-self:start}}
 `;
 
 export const ADMIN_APP_JS = `
 (() => {
   'use strict';
-  const state = { lastRemovedFormAt: null, jellyfinVersion: null, grants: [], groups: [], users: [], seerrImportAvailable: false, catalog: [], catalogSyncedAt: null, recentRequests: [], recentRequestsUnavailable: false, selectedItems: new Set(), catalogPage: 1, catalogPageSize: 25, activeTab: 'dashboard', appRequests: [], heldTitles: [], requestsLoaded: false, requestsUnavailable: '', requestsOff: false, pendingAction: null, pendingRelease: null, addressGroup: null, seerrPermissions: null, seerrPermissionsError: '', seerrPermissionsOff: false };
+  const state = { lastRemovedFormAt: null, jellyfinVersion: null, grants: [], groups: [], users: [], seerrImportAvailable: false, catalog: [], catalogSyncedAt: null, recentRequests: [], recentRequestsUnavailable: false, selectedItems: new Set(), catalogPage: 1, catalogPageSize: 25, activeTab: 'dashboard', appRequests: [], heldTitles: [], requestsLoaded: false, requestsUnavailable: '', requestsOff: false, pendingAction: null, pendingRelease: null, addressGroup: null, kidsGroup: null, kids: null, seerrPermissions: null, seerrPermissionsError: '', seerrPermissionsOff: false };
   const byId = (id) => document.getElementById(id);
   const loginView = byId('login-view');
   const appView = byId('app-view');
@@ -645,6 +648,9 @@ export const ADMIN_APP_JS = `
       remove.addEventListener('click', () => deleteGroup(group));
       const editAddresses = node('button', { class: 'button quiet', text: 'Addresses' });
       editAddresses.addEventListener('click', () => openAddresses(group));
+      // Kids mode (only from a JellyPass that has it, which lists each group's kids summary).
+      const kidsButton = group.kids ? node('button', { class: 'button quiet', text: 'Kids…' }) : null;
+      if (kidsButton) kidsButton.addEventListener('click', () => openKids(group));
       // Every address the household is reached at, the canonical one first (GET /v1/groups householdAddresses).
       const addresses = group.householdAddresses && group.householdAddresses.length ? group.householdAddresses : group.householdUrl ? [group.householdUrl] : [];
       const route = addresses.length
@@ -675,7 +681,172 @@ export const ADMIN_APP_JS = `
         });
         switches.append(node('label', lockedBy ? { class: 'check', title: lockedText } : { class: 'check' }, [input, node('span', {}, [node('strong', { text: label })].concat(lockedBy ? [node('small', { class: 'meta', text: lockedText })] : []))]));
       });
-      list.append(node('article', { class: 'group-card' }, [node('div', { class: 'mono', text: group.id }), node('h3', { text: group.name }), node('p', { text: group.userIds.map(userName).join(', ') || 'No users in this group' }), route, switches, node('footer', {}, [node('span', { text: group.userIds.length + ' member' + (group.userIds.length === 1 ? '' : 's') }), node('div', { class: 'card-actions' }, [addUser, editAddresses, edit, remove])])]));
+      if (group.kids) switches.append(kidsSwitch(group));
+      list.append(node('article', { class: 'group-card' }, [node('div', { class: 'mono', text: group.id }), node('h3', { text: group.name }), node('p', { text: group.userIds.map(userName).join(', ') || 'No users in this group' }), route, switches, node('footer', {}, [node('span', { text: group.userIds.length + ' member' + (group.userIds.length === 1 ? '' : 's') }), node('div', { class: 'card-actions' }, [addUser, editAddresses].concat(kidsButton ? [kidsButton] : [], [edit, remove]))])]));
+    });
+  }
+
+  // Kids mode: PUT /v1/groups/<id>/kids turns it on or off (bindings and profiles are kept either way).
+  function kidsSwitch(group) {
+    const input = node('input', { type: 'checkbox' });
+    input.setAttribute('role', 'switch');
+    input.setAttribute('aria-label', 'Kids mode');
+    input.checked = group.kids.enabled === true;
+    const detail = () => group.kids.profiles + ' kids profile' + (group.kids.profiles === 1 ? '' : 's') + ' · ' + group.kids.devices + ' bound device' + (group.kids.devices === 1 ? '' : 's');
+    const small = node('small', { class: 'meta', text: detail() });
+    input.addEventListener('change', async () => {
+      input.disabled = true;
+      try {
+        const result = await api('/v1/groups/' + encodeURIComponent(group.id) + '/kids', { method: 'PUT', body: JSON.stringify({ enabled: input.checked }) });
+        group.kids = { enabled: result.kids.enabled, profiles: result.kids.profileIds.length, devices: result.kids.devices.length };
+        input.checked = group.kids.enabled;
+        small.textContent = detail();
+        toast(group.kids.enabled ? 'Kids mode on' : 'Kids mode off: bound devices see every profile again');
+      } catch (error) { input.checked = group.kids.enabled === true; if (!error.stale) toast(error.message, true, error.detail); }
+      finally { input.disabled = false; }
+    });
+    return node('label', { class: 'check' }, [input, node('span', {}, [node('strong', { text: 'Kids mode' }), small])]);
+  }
+
+  async function openKids(group) {
+    await busy(async (live) => {
+      const kids = await api('/v1/groups/' + encodeURIComponent(group.id) + '/kids');
+      live();
+      state.kidsGroup = group.id;
+      state.kids = kids;
+      byId('kids-title').textContent = group.name + ' · Kids';
+      byId('kids-error').textContent = '';
+      byId('kids-device-error').textContent = '';
+      renderKids();
+      showKidsTab('profiles');
+      byId('kids-dialog').showModal();
+    });
+  }
+
+  function showKidsTab(tab) {
+    document.querySelectorAll('[data-kids-tab]').forEach((button) => {
+      const active = button.dataset.kidsTab === tab;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    byId('kids-profiles-form').hidden = tab !== 'profiles';
+    byId('kids-devices-panel').hidden = tab !== 'devices';
+    if (tab === 'devices') loadRecentDevices();
+  }
+
+  function renderKids() {
+    const kids = state.kids;
+    byId('kids-state').textContent = kids.enabled ? 'Kids mode is on for this household.' : 'Kids mode is off: bound devices see every profile. Profiles and devices are kept.';
+    const options = byId('kids-profile-options');
+    options.replaceChildren();
+    if (!kids.members.length) options.append(node('p', { class: 'hint', text: 'This household has no members yet.' }));
+    kids.members.forEach((member) => {
+      const input = node('input', { type: 'checkbox', value: member.id });
+      input.checked = member.kidsProfile === true;
+      const reason = member.isAdministrator ? 'Jellyfin administrator: cannot be a kids profile' : member.kidsProfileElsewhere ? 'Already a kids profile of ' + member.kidsProfileElsewhere : '';
+      input.disabled = Boolean(reason) && !input.checked;
+      options.append(node('label', { class: 'check' }, [input, node('span', {}, [node('strong', { text: member.name || member.id })].concat(reason ? [node('small', { text: reason })] : []))]));
+    });
+    const bound = byId('kids-bound-list');
+    bound.replaceChildren();
+    if (!kids.devices.length) bound.append(node('p', { class: 'hint', text: 'No device is bound yet: bind one of the recently used devices below.' }));
+    kids.devices.forEach((device) => {
+      const unbind = node('button', { type: 'button', class: 'button quiet', text: 'Unbind' });
+      unbind.addEventListener('click', () => unbindKidsDevice(device, false));
+      const unbindSignOut = node('button', { type: 'button', class: 'button danger', text: 'Unbind and sign out' });
+      unbindSignOut.addEventListener('click', () => unbindKidsDevice(device, true));
+      bound.append(node('div', { class: 'kids-device', 'data-binding': device.id }, [node('div', {}, [node('strong', { text: device.label }), node('small', { text: [device.client, device.deviceName, device.appVersion].filter(Boolean).join(' · ') })]), node('div', { class: 'card-actions' }, [unbind, unbindSignOut])]));
+    });
+  }
+
+  async function saveKidsProfiles(event) {
+    event.preventDefault();
+    const groupId = state.kidsGroup;
+    const profileIds = Array.from(byId('kids-profile-options').querySelectorAll('input')).filter((input) => input.checked).map((input) => input.value);
+    byId('kids-error').textContent = '';
+    await busy(async (live) => {
+      let result;
+      try {
+        result = await api('/v1/groups/' + encodeURIComponent(groupId) + '/kids', { method: 'PUT', body: JSON.stringify({ profileIds }) });
+      } catch (error) {
+        if (error.stale) throw error;
+        byId('kids-error').textContent = error.message;
+        return;
+      }
+      live();
+      state.kids = result.kids;
+      renderKids();
+      updateKidsSummary(groupId);
+      toast('Kids profiles saved');
+    });
+  }
+
+  function updateKidsSummary(groupId) {
+    const group = state.groups.find((entry) => entry.id === groupId);
+    if (group && group.kids && state.kids) group.kids = { enabled: state.kids.enabled, profiles: state.kids.profileIds.length, devices: state.kids.devices.length };
+    renderGroups();
+  }
+
+  async function loadRecentDevices() {
+    const groupId = state.kidsGroup;
+    const list = byId('kids-recent-list');
+    list.replaceChildren(node('p', { class: 'hint', text: 'Loading devices…' }));
+    let answer;
+    try {
+      answer = await api('/v1/groups/' + encodeURIComponent(groupId) + '/kids/recent-devices');
+    } catch (error) {
+      if (error.stale) return;
+      list.replaceChildren(node('p', { class: 'form-error', text: error.message }));
+      return;
+    }
+    if (groupId !== state.kidsGroup) return;
+    list.replaceChildren();
+    if (!answer.devices.length) list.append(node('p', { class: 'hint', text: 'No recently used device of a member of this household.' }));
+    answer.devices.forEach((device) => {
+      const label = node('input', { type: 'text', value: device.deviceName || device.client || 'Kids device', maxLength: 64 });
+      label.setAttribute('aria-label', 'Label for ' + (device.deviceName || device.client || 'device'));
+      const bind = node('button', { type: 'button', class: 'button primary', text: 'Bind' });
+      bind.addEventListener('click', () => bindKidsDevice(device, label.value));
+      const used = [device.client, device.appVersion, device.lastUserName ? 'last used by ' + device.lastUserName : ''].filter(Boolean).join(' · ');
+      list.append(node('div', { class: 'kids-device', 'data-recent': device.key }, [node('div', {}, [node('strong', { text: device.deviceName || device.client || device.key }), node('small', { text: used })]), node('div', { class: 'card-actions' }, [label, bind])]));
+    });
+  }
+
+  const KIDS_SIGN_OUT = { revoked: 'its grown-up session was signed out', not_needed: 'a kids profile was signed in on it', not_found: 'Jellyfin had no session for it', failed: 'Jellyfin could not sign it out: sign it out in Jellyfin', not_requested: 'its session was kept' };
+
+  async function bindKidsDevice(device, label) {
+    const groupId = state.kidsGroup;
+    byId('kids-device-error').textContent = '';
+    await busy(async (live) => {
+      let result;
+      try {
+        result = await api('/v1/groups/' + encodeURIComponent(groupId) + '/kids/devices', { method: 'POST', body: JSON.stringify({ recentDevice: device.key, label }) });
+      } catch (error) {
+        if (error.stale) throw error;
+        byId('kids-device-error').textContent = error.message;
+        return;
+      }
+      live();
+      state.kids = result.kids;
+      renderKids();
+      updateKidsSummary(groupId);
+      toast('Device bound: ' + (KIDS_SIGN_OUT[result.signOut] || result.signOut), result.signOut === 'failed');
+      await loadRecentDevices();
+    });
+  }
+
+  async function unbindKidsDevice(device, signOut) {
+    const groupId = state.kidsGroup;
+    const epoch = sessionEpoch;
+    const confirmed = await confirmAction({ eyebrow: 'Kids mode', title: signOut ? 'Unbind and sign out?' : 'Unbind device?', text: 'Unbind ' + device.label + '? It then lists every profile of the household again' + (signOut ? ', and its current session is signed out.' : '.'), confirm: signOut ? 'Unbind and sign out' : 'Unbind' });
+    if (!confirmed || epoch !== sessionEpoch) return;
+    await busy(async (live) => {
+      const result = await api('/v1/groups/' + encodeURIComponent(groupId) + '/kids/devices/' + encodeURIComponent(device.id) + '?signOut=' + (signOut ? 'true' : 'false'), { method: 'DELETE' });
+      live();
+      state.kids = Object.assign({}, state.kids, { devices: state.kids.devices.filter((entry) => entry.id !== device.id) });
+      renderKids();
+      updateKidsSummary(groupId);
+      toast('Device unbound: ' + (result.signOut === 'revoked' ? 'its session was signed out' : KIDS_SIGN_OUT[result.signOut] || result.signOut), result.signOut === 'failed');
     });
   }
 
@@ -1493,6 +1664,9 @@ export const ADMIN_APP_JS = `
   byId('address-aliases').addEventListener('input', updateAddressWarning);
   byId('address-form').addEventListener('submit', saveAddresses);
   byId('address-remove').addEventListener('click', removeAddresses);
+  byId('kids-profiles-form').addEventListener('submit', saveKidsProfiles);
+  byId('kids-recent-refresh').addEventListener('click', loadRecentDevices);
+  document.querySelectorAll('[data-kids-tab]').forEach((button) => button.addEventListener('click', () => showKidsTab(button.dataset.kidsTab)));
   byId('user-form').addEventListener('submit', createUser);
   byId('access-form').addEventListener('submit', previewAccess);
   byId('move-form').addEventListener('submit', submitMove);

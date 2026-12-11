@@ -50,7 +50,7 @@ export const APP_API_PREFIX = '/jellypass/app/v1';
  * an endpoint to v1, never lowered. v1 only ever gains (see docs/app-design.md, "Native clients (contract)"); anything
  * else is a new path, `/jellypass/app/v2`.
  */
-export const APP_API_VERSION = 6;
+export const APP_API_VERSION = 7;
 /** How long a verified Jellyfin token is trusted without asking Jellyfin again (at most 5 minutes). */
 export const APP_SESSION_TTL_MS = 5 * 60 * 1000;
 /** How long after a sign-out through the household host its tokens are still never kept as verified. */
@@ -136,7 +136,7 @@ const SEERR_REQUEST_MOVIE = 262_144;
 const SEERR_REQUEST_TV = 524_288;
 
 export type AppEndpoint = 'me' | 'search' | 'discover' | 'movie' | 'collection' | 'tv' | 'season' | 'get' | 'requests' | 'cancel' | 'hide' | 'unhide' | 'hidden' | 'unknown';
-export type AppOutcome = 'ok' | 'app_disabled' | 'unauthorized' | 'rate_limited' | 'invalid' | 'not_found' | 'hidden_limit' | 'unavailable';
+export type AppOutcome = 'ok' | 'app_disabled' | 'unauthorized' | 'rate_limited' | 'invalid' | 'not_found' | 'hidden_limit' | 'unavailable' | 'kids_restricted';
 
 /**
  * The only error answers, the same for every endpoint and every title. `unauthorized` covers a missing, invalid or
@@ -151,6 +151,14 @@ const APP_ERRORS: Record<Exclude<AppOutcome, 'ok'>, { status: number; body: { er
   /** Only from hiding a new title past MAX_HIDDEN_TITLES_PER_MEMBER: decided by the caller's own hidden titles alone. */
   hidden_limit: { status: 409, body: { error: 'hidden_limit_reached' } },
   unavailable: { status: 502, body: { error: 'unavailable' } },
+  /** A kids profile (see KidsScope) asked for "Get this", search or Discover, none of which Kids mode offers. */
+  kids_restricted: { status: 403, body: { error: 'kids_restricted' } },
+};
+/** The endpoints a kids profile is refused, with the path jfa_kids_refusals_total counts each under. */
+const KIDS_REFUSED: Partial<Record<AppEndpoint, 'app_get_this' | 'app_search' | 'app_discover'>> = {
+  get: 'app_get_this',
+  search: 'app_search',
+  discover: 'app_discover',
 };
 
 /** The discover lists the app offers, by their path segment, with the media type of lists that hold only one. */
@@ -205,6 +213,12 @@ export interface HouseholdAppRequest {
   currentUser(): Promise<JellyfinCaller | undefined>;
   /** A Jellyfin GET with the caller's own credentials. Throws unless Jellyfin answers 2xx with JSON. */
   getAsCaller(pathname: string, query: URLSearchParams): Promise<unknown>;
+  /**
+   * The household's Kids mode for this request (see kids-scope.ts), when the server has Kids mode: its kids profiles
+   * while it is on (empty while off), whether the request's device is bound, and where a refusal is counted. `memberIds`
+   * is already the request's scope.
+   */
+  kids?: { profileIds: readonly string[]; deviceBound: boolean; refused(path: 'app_get_this' | 'app_search' | 'app_discover'): void };
 }
 
 export interface HouseholdAppHandler {
@@ -699,6 +713,12 @@ export class HouseholdApp implements HouseholdAppHandler {
     // Counted only for the household's own members, so no one else can use up its burst.
     if (this.#byHousehold.increment(context.householdId) > MAX_APP_REQUESTS_PER_HOUSEHOLD_BURST) return answer('rate_limited');
     if (!route) return answer('not_found');
+    // Kids profiles get no "Get this", search or Discover (until per-household switches decide it).
+    const kidsRefusal = KIDS_REFUSED[route.endpoint];
+    if (kidsRefusal && isKidsCaller(context, caller)) {
+      context.kids?.refused(kidsRefusal);
+      return answer('kids_restricted');
+    }
     let body: unknown;
     try {
       body = await route.run(caller, context, url, request);
@@ -808,7 +828,12 @@ export class HouseholdApp implements HouseholdAppHandler {
   }
 
   async #me(caller: JellyfinCaller, context: HouseholdAppRequest): Promise<MeDto> {
-    return { name: caller.name, household: this.#householdName(context.householdId) ?? '', apiVersion: APP_API_VERSION };
+    return {
+      name: caller.name,
+      household: this.#householdName(context.householdId) ?? '',
+      apiVersion: APP_API_VERSION,
+      kids: { profile: isKidsCaller(context, caller), device: context.kids?.deviceBound === true },
+    };
   }
 
   async #search(caller: JellyfinCaller, context: HouseholdAppRequest, url: URL): Promise<PageDto> {
@@ -1219,6 +1244,11 @@ export interface MeDto {
   household: string;
   /** {@link APP_API_VERSION}. */
   apiVersion: number;
+  /**
+   * Kids mode, as it applies to this request (since apiVersion 7): `profile`, the caller is one of the household's kids
+   * profiles while Kids mode is on; `device`, the request came from a device bound to it. Both false while it is off.
+   */
+  kids: { profile: boolean; device: boolean };
 }
 
 export interface PlayDto {
@@ -1591,6 +1621,12 @@ function titleKey(mediaType: MediaType, tmdbId: number): string {
 
 function normalizedUserId(id: string): string {
   return id.replace(/-/g, '').toLowerCase();
+}
+
+/** Whether the caller is one of the household's kids profiles while its Kids mode is on. */
+function isKidsCaller(context: HouseholdAppRequest, caller: JellyfinCaller): boolean {
+  const id = normalizedUserId(caller.id);
+  return context.kids?.profileIds.some((profile) => normalizedUserId(profile) === id) === true;
 }
 
 function isMember(context: HouseholdAppRequest, caller: JellyfinCaller): boolean {

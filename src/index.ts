@@ -5,6 +5,7 @@ import { WebAuth } from './auth.js';
 import { loadConfig, type Config } from './config.js';
 import { JellyfinClient } from './jellyfin.js';
 import { JellyfinVersionGate } from './jellyfin-version.js';
+import { KidsAdmin } from './kids-admin.js';
 import { makeServers, makeSetupServer } from './server.js';
 import { SeerrClient } from './seerr.js';
 import { SeerrPermissions } from './seerr-permissions.js';
@@ -194,6 +195,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
       adminRequests: new AdminRequests({ store, seerr, jellyfin, service, requests }),
     } : {}),
     ...(seerr ? { seerrPermissions: new SeerrPermissions({ seerr, users: () => service.listUsers() }) } : {}),
+    kids: new KidsAdmin({ store, jellyfin }),
   });
   const backfillSince = config.requestBackfillEnabled ? config.requestBackfillSince : undefined;
   const backfillRequests = async (signal: AbortSignal) => {

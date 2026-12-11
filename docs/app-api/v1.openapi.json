@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "JellyPass household app API",
-    "version": "6",
+    "version": "7",
     "description": "The household app API, /jellypass/app/v1, on household hosts only. info.version is GET /me's apiVersion. v1 only ever gains fields and endpoints; see docs/app-design.md, \"Native clients (contract)\". Schemas are closed (additionalProperties false) so the server's own test catches an undeclared field; a client decodes leniently and ignores fields it does not know. Every answer is Cache-Control: no-store."
   },
   "servers": [
@@ -1233,7 +1233,7 @@
         }
       },
       "AppAccessDisabled": {
-        "description": "403 app_access_disabled: authenticated member of this household, whose administrator disabled app access. Contact the administrator. Added in apiVersion 4.",
+        "description": "403 app_access_disabled: authenticated member of this household, whose administrator disabled app access. Contact the administrator. Added in apiVersion 4. 403 kids_restricted: a kids profile (Me.kids.profile) asked for Get this, search or Discover, none of which Kids mode offers. Added in apiVersion 7.",
         "content": {
           "application/json": {
             "schema": {
@@ -1262,7 +1262,8 @@
               "hidden_limit_reached",
               "too_many_requests",
               "unavailable",
-              "app_access_disabled"
+              "app_access_disabled",
+              "kids_restricted"
             ]
           }
         }
@@ -1411,7 +1412,8 @@
         "required": [
           "name",
           "household",
-          "apiVersion"
+          "apiVersion",
+          "kids"
         ],
         "additionalProperties": false,
         "properties": {
@@ -1425,6 +1427,25 @@
             "type": "integer",
             "minimum": 1,
             "description": "The revision of the v1 contract the server speaks: one more with each release that adds a field or endpoint, never lower. Absent before it existed (revision 0)."
+          },
+          "kids": {
+            "description": "Kids mode, as it applies to this request. Added in apiVersion 7: absent from an older server, which a client reads as Kids mode unavailable.",
+            "type": "object",
+            "required": [
+              "profile",
+              "device"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "profile": {
+                "type": "boolean",
+                "description": "The caller is one of the household's kids profiles and its Kids mode is on: Get this, search and Discover answer 403 kids_restricted."
+              },
+              "device": {
+                "type": "boolean",
+                "description": "The request came from a device bound to the household's Kids mode while it is on: only kids profiles can sign in on it."
+              }
+            }
           }
         }
       },
@@ -2357,7 +2378,10 @@
         "properties": {
           "error": {
             "type": "string",
-            "const": "app_access_disabled"
+            "enum": [
+              "app_access_disabled",
+              "kids_restricted"
+            ]
           }
         }
       }

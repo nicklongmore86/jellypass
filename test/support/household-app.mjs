@@ -11,6 +11,7 @@ import { performance } from 'node:perf_hooks';
 import { AccessService } from '../../dist/access-service.js';
 import { AdminRequests } from '../../dist/admin-requests.js';
 import { JellyfinClient } from '../../dist/jellyfin.js';
+import { KidsAdmin } from '../../dist/kids-admin.js';
 import { SeerrClient } from '../../dist/seerr.js';
 import { SeerrPermissions } from '../../dist/seerr-permissions.js';
 import { HouseholdRequests } from '../../dist/household-requests.js';
@@ -742,7 +743,7 @@ export async function createFakeJellyfinForApp(state) {
     // JellyPass's own API key: users and every item, as an administrator sees them, and the updates reconciliation makes.
     if (token === 'jellyfin-key') return administer(request, response, url);
     const userId = minted_.find((entry) => entry.token === token && !entry.revoked)?.userId
-      ?? Object.entries(state.tokens ?? TOKENS).find(([, value]) => value === token)?.[0];
+      ?? (state.revokedTokens?.includes(token) ? undefined : Object.entries(state.tokens ?? TOKENS).find(([, value]) => value === token)?.[0]);
     const user = userId && state.jellyfinUsers[userId];
     if (!user) return send(response, 401, {});
     if (url.pathname === '/Users/Me') {
@@ -878,6 +879,31 @@ export async function createFakeJellyfinForApp(state) {
       return found ? send(response, 200, itemOf(found)) : send(response, 404, {});
     }
     if (request.method === 'GET' && /^\/Items\/[0-9a-f]{32}\/LocalTrailers$/.test(url.pathname)) return send(response, 200, []);
+    // Jellyfin's devices (`state.devices`, as its admin GET /Devices lists them), and deleting one (DELETE /Devices?id=),
+    // which signs out every session of that DeviceId: tokens it minted for it, and `state.tokenDevices` (token → DeviceId).
+    if (request.method === 'GET' && url.pathname === '/Devices') return send(response, 200, { Items: state.devices ?? [], TotalRecordCount: (state.devices ?? []).length });
+    if (request.method === 'DELETE' && url.pathname === '/Devices') {
+      const id = url.searchParams.get('id') ?? '';
+      (state.deviceDeletes ??= []).push(id);
+      if (state.failDeviceDeletes) return send(response, 500, { message: 'canary failure' });
+      const known = (state.devices ?? []).some((device) => device.Id === id);
+      let revoked = 0;
+      for (const entry of minted_) {
+        if (!entry.revoked && entry.header.includes(`DeviceId="${id}"`)) {
+          entry.revoked = true;
+          revoked += 1;
+        }
+      }
+      for (const [token, deviceId] of Object.entries(state.tokenDevices ?? {})) {
+        if (deviceId === id) {
+          (state.revokedTokens ??= []).push(token);
+          revoked += 1;
+        }
+      }
+      if (!known && !revoked) return send(response, 404, {});
+      state.devices = (state.devices ?? []).filter((device) => device.Id !== id);
+      return send(response, 204);
+    }
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
@@ -989,7 +1015,7 @@ function sees(user, item) {
  * the world's grants to Jellyfin first, `recordDelayMs` to delay "Get this" records (none by default),
  * `requests: false` to serve no "Get this", `loginFailureDelayMs` for the least time a refused household sign-in
  * takes (default 0, so tests not about it never wait), `loginTimeoutMs` for how long a sign-in waits for Jellyfin,
- * `addresses` for the address map (household → `{ origin, aliases }`) and `memberWebhook` for
+ * `addresses` for the address map (household → `{ origin, aliases }`), `kids` for Kids mode, and `memberWebhook` for
  * LEGACY_WEBHOOK_ON_MEMBER_PORT, `tvEnvHouseholds` for TV_ADDON_HOUSEHOLDS, `getThisLimits` for the "Get this" budgets. The member listener is at `port`, the admin listener at `adminPort`.
  */
 export async function startApp(t, state = world(), options = {}) {
@@ -1060,8 +1086,11 @@ export async function startApp(t, state = world(), options = {}) {
     ...(options.now ? { now: options.now } : {}),
     recordDelayMs: options.recordDelayMs ?? 0,
   });
+  // Kids mode (`kids: true`), managed through the admin listener's /v1/groups/{id}/kids.
+  const kids = options.kids ? new KidsAdmin({ store, jellyfin: jellyfinClient }) : undefined;
   const servers = makeServers(service, { webhook: 'webhook-secret', admin: 'admin-secret' }, undefined, {
     background,
+    ...(kids ? { kids } : {}),
     ...(options.trustedProxies ? { trustedProxies: options.trustedProxies } : {}),
     ...(options.memberWebhook ? { memberWebhook: true } : {}),
     householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) },
@@ -1114,6 +1143,8 @@ export async function startApp(t, state = world(), options = {}) {
     service,
     requests,
     background,
+    /** Kids mode, with `kids: true`. */
+    kids,
     /** GET `pathname` on `host` as `user` (a Jellyfin ID, or null for no credentials, or a header object). */
     get: (pathname, { host = HOST_A, user = ALICE, headers } = {}) => get(portFor(host), pathname, {
       Host: host,
