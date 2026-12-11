@@ -8,6 +8,11 @@ import type { HouseholdKids, KidsActor, KidsDeviceBinding } from './types.js';
 export const MAX_RECENT_DEVICES = 50;
 /** The longest label a bound device may have. */
 export const MAX_KIDS_LABEL_LENGTH = 64;
+/**
+ * How long Jellyfin's list of administrators is reused by Kids mode's scope (see KidsAdmin.scope): a user promoted to
+ * administrator stops being a kids profile within this time. Every change made on the admin site reads it afresh.
+ */
+export const KIDS_ADMINISTRATORS_TTL_MS = 10_000;
 const ROOT: KidsActor = { kind: 'root' };
 
 /** A device as a household's address saw it: the client metadata of its last request there. */
@@ -41,6 +46,8 @@ export interface KidsAdminOptions {
   store: Pick<GrantStore, 'getGroup' | 'listGroups' | 'getHouseholdKids' | 'setHouseholdKids' | 'addKidsDevice' | 'removeKidsDevice'>;
   jellyfin: Pick<JellyfinClient, 'getUsers' | 'getDevices' | 'deleteDevice'>;
   now?: () => Date;
+  /** How long Jellyfin's administrators are reused (default KIDS_ADMINISTRATORS_TTL_MS). */
+  administratorsTtlMs?: number;
 }
 
 /**
@@ -56,16 +63,65 @@ export class KidsAdmin {
   readonly #seen = new Map<string, Map<string, SeenDevice & { seenAt: string }>>();
   readonly #refusals = new Map<KidsRefusalPath, number>();
   #queue: Promise<unknown> = Promise.resolve();
+  readonly #administratorsTtlMs: number;
+  #administrators: { ids: Promise<string[]>; expires: number } | undefined;
 
   public constructor(options: KidsAdminOptions) {
     this.#store = options.store;
     this.#jellyfin = options.jellyfin;
     this.#now = options.now ?? (() => new Date());
+    this.#administratorsTtlMs = options.administratorsTtlMs ?? KIDS_ADMINISTRATORS_TTL_MS;
   }
 
-  /** The scope of a request to a household's address that carries these DeviceIds (see kidsScope). */
-  public scope(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): KidsScope {
-    return kidsScope(memberIds, this.#store.getHouseholdKids(householdId), deviceIds);
+  /**
+   * The scope of a request to a household's address that carries these DeviceIds (see kidsScope). While the household's
+   * Kids mode is on, Jellyfin's administrators now (reused for KIDS_ADMINISTRATORS_TTL_MS) are never kids profiles; if
+   * Jellyfin cannot list them, the scope fails closed (see kidsScope). Never throws.
+   */
+  public async scope(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): Promise<KidsScope> {
+    const kids = this.#store.getHouseholdKids(householdId);
+    if (!kids?.enabled) return kidsScope(memberIds, kids, deviceIds, []);
+    const administrators = await this.#administratorIds().catch(() => undefined);
+    return kidsScope(memberIds, this.#store.getHouseholdKids(householdId), deviceIds, administrators);
+  }
+
+  /**
+   * Jellyfin's administrators, reused for KIDS_ADMINISTRATORS_TTL_MS unless `users` were just read. A kids profile found
+   * to be an administrator (promoted after it was chosen) is taken out of its household's kids profiles, with a warning.
+   */
+  #administratorIds(users?: ReadonlyArray<{ Id: string; Policy?: { IsAdministrator?: boolean } }>): Promise<string[]> {
+    const now = Date.now();
+    if (!users && this.#administrators && now < this.#administrators.expires) return this.#administrators.ids;
+    const ids = (users ? Promise.resolve(users) : this.#jellyfin.getUsers()).then((list) => {
+      if (!Array.isArray(list)) throw new Error('Jellyfin users must be an array');
+      return list.filter((user) => user?.Policy?.IsAdministrator === true && typeof user.Id === 'string').map((user) => user.Id);
+    });
+    const entry = { ids, expires: now + this.#administratorsTtlMs };
+    this.#administrators = entry;
+    ids.then((administrators) => this.#pruneAdministrators(administrators), () => {
+      if (this.#administrators === entry) this.#administrators = undefined;
+    });
+    return ids;
+  }
+
+  /** Takes Jellyfin administrators out of every household's kids profiles (see #administratorIds). */
+  #pruneAdministrators(administrators: readonly string[]): void {
+    if (!administrators.length) return;
+    for (const group of this.#store.listGroups()) {
+      const kids = this.#store.getHouseholdKids(group.id);
+      const promoted = kids?.profileIds.filter((id) => administrators.some((administrator) => sameUser(administrator, id))) ?? [];
+      if (!kids || !promoted.length) continue;
+      void this.#serialized(async () => {
+        const current = this.#store.getHouseholdKids(group.id);
+        if (!current) return;
+        const profileIds = current.profileIds.filter((id) => !promoted.some((administrator) => sameUser(administrator, id)));
+        if (profileIds.length === current.profileIds.length) return;
+        await this.#store.setHouseholdKids(group.id, { profileIds }, ROOT);
+        log('kids profile removed: the user is now a Jellyfin administrator', { householdId: group.id, userIds: promoted }, 'warn');
+      }).catch((error: unknown) => {
+        log('kids profile removal failed', { householdId: group.id, error: error instanceof Error ? error.message : String(error) }, 'warn');
+      });
+    }
   }
 
   /** Remembers that a household's address saw this device just now. */
@@ -106,19 +162,25 @@ export class KidsAdmin {
 
   /**
    * Turns a household's Kids mode on or off, or replaces its kids profiles. A kids profile must be a member of the
-   * household, must not be a Jellyfin administrator (checked with Jellyfin now) and must not be another household's.
-   * Bindings are kept whatever changes, so turning Kids mode off and on again restores it as it was.
+   * household, must not be a Jellyfin administrator (checked with Jellyfin now, on every change that leaves Kids mode on
+   * or sets profiles: turning it on included) and must not be another household's. Turning Kids mode off is never
+   * refused. Bindings are kept whatever changes, so turning Kids mode off and on again restores it as it was.
    */
   public update(groupId: string, change: { enabled?: boolean; profileIds?: string[] }): Promise<KidsView> {
     return this.#serialized(async () => {
       const group = this.#store.getGroup(groupId);
       if (!group) throw new Error('group not found');
       const users = await this.#jellyfin.getUsers();
-      if (change.profileIds !== undefined) {
-        const administrator = change.profileIds.find((id) => users.some((user) => sameUser(user.Id, id) && user.Policy?.IsAdministrator === true));
+      const current = this.#store.getHouseholdKids(group.id);
+      const profileIds = change.profileIds ?? current?.profileIds ?? [];
+      if (change.profileIds !== undefined || (change.enabled ?? current?.enabled) === true) {
+        const administrator = profileIds.find((id) => users.some((user) => sameUser(user.Id, id) && user.Policy?.IsAdministrator === true));
         if (administrator) throw new Error(`profileIds must contain only profiles that are not a Jellyfin administrator: ${administrator} is one`);
+        const outsider = profileIds.find((id) => !group.userIds.some((member) => sameUser(member, id)));
+        if (outsider) throw new Error(`profileIds must contain only members of the household: ${outsider} is not one`);
       }
       await this.#store.setHouseholdKids(group.id, change, ROOT);
+      void this.#administratorIds(users).catch(() => undefined);
       return this.#view(group.id, group.userIds, users);
     });
   }

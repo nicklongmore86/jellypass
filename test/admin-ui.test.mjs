@@ -901,10 +901,11 @@ describe('Kids mode controls', () => {
   const RECENT = { devices: [{ key: '0123456789abcdef', client: 'Jellyfin Tizen', deviceName: 'Living room TV', appVersion: '10.11.0', lastUserId: 'a11ce000a11ce000a11ce000a11ce000', lastUserName: 'Alice', lastActivity: '2026-12-10T19:00:00Z', seenHere: true }] };
   const BINDING = { id: 'b1', scope: 'kids', label: 'Kids TV', client: 'Jellyfin Tizen', deviceName: 'Living room TV', appVersion: '10.11.0', method: 'recent_device', boundAt: '2026-12-11T00:00:00Z', boundBy: { kind: 'root' }, device: '0123456789abcdef' };
 
-  function kidsPage() {
+  function kidsPage(initial = KIDS, recent = RECENT) {
     const group = { id: 'grove', name: 'Grove', userIds: [], appEnabled: true, tvAddonEnabled: false, kids: { enabled: false, profiles: 0, devices: 0 } };
     const sent = [];
-    let kids = structuredClone(KIDS);
+    let kids = structuredClone(initial);
+    let boundHere = false;
     const page = adminPage((path, init) => {
       const method = init?.method ?? 'GET';
       if (path === '/v1/groups') return { status: 200, body: { groups: [group] } };
@@ -916,8 +917,9 @@ describe('Kids mode controls', () => {
           kids = { ...kids, ...(body.enabled === undefined ? {} : { enabled: body.enabled }), ...(body.profileIds ? { profileIds: body.profileIds, members: kids.members.map((member) => ({ ...member, kidsProfile: body.profileIds.includes(member.id) })) } : {}) };
           return { status: 200, body: { status: 'saved', kids } };
         }
-        if (path === '/v1/groups/grove/kids/recent-devices') return { status: 200, body: kids.devices.length ? { devices: [] } : RECENT };
+        if (path === '/v1/groups/grove/kids/recent-devices') return { status: 200, body: boundHere ? { devices: [] } : recent };
         if (path === '/v1/groups/grove/kids/devices' && method === 'POST') {
+          boundHere = true;
           kids = { ...kids, devices: [{ ...BINDING, label: JSON.parse(init.body).label }] };
           return { status: 200, body: { status: 'bound', binding: kids.devices[0], signOut: 'revoked', kids } };
         }
@@ -948,6 +950,30 @@ describe('Kids mode controls', () => {
     toggle.dispatchEvent(new page.window.Event('change'));
     await page.settle();
     assert.equal(page.toast(), 'Kids mode off: bound devices see every profile again');
+  });
+
+  it('shows profile names, device metadata and labels as literal text, never as markup', async () => {
+    const MARKUP = '<img src=x onerror="window.pwned=1"><b>bold</b><script>window.pwned=1</script>';
+    const kids = {
+      ...KIDS,
+      members: KIDS.members.map((member, index) => ({ ...member, name: `${MARKUP}${index}`, ...(index === 1 ? { kidsProfileElsewhere: `<i>Mill</i>${MARKUP}` } : {}) })),
+      devices: [{ ...BINDING, label: `${MARKUP}label`, client: `${MARKUP}client`, deviceName: `${MARKUP}device`, appVersion: `${MARKUP}version` }],
+    };
+    const recent = { devices: [{ ...RECENT.devices[0], client: `${MARKUP}rclient`, deviceName: `${MARKUP}rdevice`, appVersion: `${MARKUP}rversion`, lastUserName: `${MARKUP}ruser` }] };
+    const { page, byId } = kidsPage(kids, recent);
+    await page.settle();
+    [...page.document.querySelectorAll('.group-card button')].find((button) => button.textContent === 'Kids…').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    byId('kids-tab-devices').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    const dialog = byId('kids-dialog');
+    assert.equal(dialog.querySelectorAll('img, b, i, script').length, 0, 'no element came from the data');
+    assert.equal(page.window.pwned, undefined);
+    const text = dialog.textContent;
+    for (const literal of [`${MARKUP}0`, `${MARKUP}1`, `<i>Mill</i>${MARKUP}`, `${MARKUP}label`, `${MARKUP}client`, `${MARKUP}device`, `${MARKUP}version`, `${MARKUP}rdevice`]) {
+      assert.ok(text.includes(literal), literal);
+    }
+    assert.ok(byId('kids-recent-list').textContent.includes(`${MARKUP}ruser`));
   });
 
   it('has no Kids controls on a JellyPass without Kids mode', async () => {

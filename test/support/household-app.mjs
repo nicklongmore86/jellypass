@@ -855,6 +855,7 @@ export async function createFakeJellyfinForApp(state) {
     const parameter = (name) => [...url.searchParams].find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
     const itemOf = (item) => ({ Id: item.Id, Name: item.Name, Type: item.Type, ProviderIds: item.ProviderIds, ProductionYear: item.ProductionYear, Tags: item.Tags ?? [] });
     if (request.method === 'GET' && url.pathname === '/Users') {
+      if (state.failAdminUsers) return send(response, 500, { message: 'canary failure' });
       return send(response, 200, Object.entries(state.jellyfinUsers).map(([Id, user]) => ({ Id, Name: user.Name, Policy: user.Policy })));
     }
     if (request.method === 'GET' && url.pathname === '/Items' && !parameter('userId')) {
@@ -1087,7 +1088,8 @@ export async function startApp(t, state = world(), options = {}) {
     recordDelayMs: options.recordDelayMs ?? 0,
   });
   // Kids mode (`kids: true`), managed through the admin listener's /v1/groups/{id}/kids.
-  const kids = options.kids ? new KidsAdmin({ store, jellyfin: jellyfinClient }) : undefined;
+  // `kids` may also be KidsAdmin's options (such as `administratorsTtlMs`).
+  const kids = options.kids ? new KidsAdmin({ store, jellyfin: jellyfinClient, ...(typeof options.kids === 'object' ? options.kids : {}) }) : undefined;
   const servers = makeServers(service, { webhook: 'webhook-secret', admin: 'admin-secret' }, undefined, {
     background,
     ...(kids ? { kids } : {}),

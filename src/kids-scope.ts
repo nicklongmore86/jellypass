@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { IncomingHttpHeaders } from 'node:http';
 import type { HouseholdKids } from './types.js';
 
 /**
@@ -24,14 +23,26 @@ export interface KidsScope {
  * this Kids mode. Fails closed: if ANY of the request's DeviceIds is bound, the request is bound. DeviceIds are compared
  * trimmed and case-insensitively, so a client cannot step out of a binding by changing their case. A request with no
  * DeviceId is never bound: its token alone is judged, against every member.
+ *
+ * `administratorIds` are Jellyfin's administrators now, or undefined when Jellyfin could not say. An administrator is
+ * never a kids profile, whatever the stored profiles say (one promoted after they were chosen included). Not knowing who
+ * the administrators are also fails closed: a bound device then accepts no one, and the kids profiles stay as stored
+ * (so the app's kids refusals still apply to every one of them).
  */
-export function kidsScope(memberIds: readonly string[], kids: Readonly<HouseholdKids> | undefined, deviceIds: readonly string[]): KidsScope {
+export function kidsScope(
+  memberIds: readonly string[],
+  kids: Readonly<HouseholdKids> | undefined,
+  deviceIds: readonly string[],
+  administratorIds: readonly string[] | undefined,
+): KidsScope {
   if (!kids?.enabled) return { householdMemberIds: memberIds, effectiveMemberIds: memberIds, deviceBound: false, kidsProfileIds: [] };
   const profiles = new Set(kids.profileIds.map(userKey));
-  const kidsProfileIds = memberIds.filter((id) => profiles.has(userKey(id)));
+  const administrators = new Set((administratorIds ?? []).map(userKey));
+  const kidsProfileIds = memberIds.filter((id) => profiles.has(userKey(id)) && !administrators.has(userKey(id)));
   const bound = new Set(Object.values(kids.devices).map((binding) => deviceKey(binding.deviceId)));
   const deviceBound = deviceIds.some((id) => bound.has(deviceKey(id)));
-  return { householdMemberIds: memberIds, effectiveMemberIds: deviceBound ? kidsProfileIds : memberIds, deviceBound, kidsProfileIds };
+  const effectiveMemberIds = !deviceBound ? memberIds : administratorIds === undefined ? [] : kidsProfileIds;
+  return { householdMemberIds: memberIds, effectiveMemberIds, deviceBound, kidsProfileIds };
 }
 
 /** Whether `userId` is one of `profileIds`, compared as Jellyfin reads user IDs. */
@@ -40,18 +51,31 @@ export function isKidsProfile(profileIds: readonly string[], userId: string): bo
   return key !== '' && profileIds.some((id) => userKey(id) === key);
 }
 
+/** The request headers a DeviceId can come in, in lower case: the two authorization headers and X-Emby-Device-Id. */
+const DEVICE_ID_HEADERS = new Set(['authorization', 'x-emby-authorization', 'x-emby-device-id']);
+
 /**
- * Every DeviceId a request carries, however it gives one: `DeviceId` in its `Authorization` and `X-Emby-Authorization`
- * headers (every value of each, the MediaBrowser or Emby scheme, percent-decoded as Jellyfin decodes them) and every
- * `deviceId` query parameter in any letter case. Empty values are left out; duplicates are kept once.
+ * Every DeviceId a request carries, however it gives one, so that a request is bound if any of them is (see
+ * {@link kidsScope}):
+ * - every `DeviceId` field (repeated ones included) of every `Authorization` and `X-Emby-Authorization` line, whatever
+ *   its scheme, quoted values that hold commas included (see {@link authorizationFieldList});
+ * - every `X-Emby-Device-Id` line;
+ * - every `deviceId` query parameter, in any letter case.
+ * `rawHeaders` are Node's `request.rawHeaders` (name, value, name, value…): unlike `request.headers`, they keep every line
+ * of a repeated header, which Node otherwise drops (`Authorization`) or joins. A header value is taken both as given and
+ * percent-decoded, as Jellyfin decodes it. Empty values are left out; duplicates are kept once.
  */
-export function requestDeviceIds(headers: IncomingHttpHeaders, query: Iterable<[string, string]>): string[] {
+export function requestDeviceIds(rawHeaders: readonly string[], query: Iterable<[string, string]>): string[] {
   const ids = new Set<string>();
-  for (const value of [headers.authorization, headers['x-emby-authorization']].flat()) {
-    if (typeof value !== 'string') continue;
-    const raw = authorizationFields(value)?.get('deviceid');
-    const id = raw === undefined ? '' : urlDecode(raw).trim();
-    if (id) ids.add(id);
+  const add = (value: string) => {
+    for (const id of [value.trim(), urlDecode(value).trim()]) if (id) ids.add(id);
+  };
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    const name = (rawHeaders[index] as string).toLowerCase();
+    const value = rawHeaders[index + 1] as string;
+    if (!DEVICE_ID_HEADERS.has(name)) continue;
+    if (name === 'x-emby-device-id') add(value);
+    else for (const [field, fieldValue] of authorizationFieldList(value)) if (field === 'deviceid') add(fieldValue);
   }
   for (const [name, value] of query) {
     if (name.toLowerCase() === 'deviceid' && value.trim()) ids.add(value.trim());
@@ -60,18 +84,42 @@ export function requestDeviceIds(headers: IncomingHttpHeaders, query: Iterable<[
 }
 
 /**
- * The fields of a `MediaBrowser` (or `Emby`) authorization header, by lower-case name, each value unquoted and trimmed
- * but still percent-encoded (see {@link urlDecode}); undefined for another scheme.
+ * Every field of an authorization header value, in order and repeated ones included, as `[lower-case name, value]`: the
+ * value unquoted and trimmed but still percent-encoded (see {@link urlDecode}). Fields are split on commas outside double
+ * quotes, as Jellyfin splits them, so a quoted value may hold commas. A scheme (`MediaBrowser `, `Emby `), or anything
+ * else before a field's name (such as a second scheme where two header lines were joined), is not part of the name.
  */
-export function authorizationFields(value: string): Map<string, string> | undefined {
-  const match = /^\s*(mediabrowser|emby)\s+(.*)$/is.exec(value);
-  if (!match) return undefined;
-  const fields = new Map<string, string>();
-  for (const part of (match[2] as string).split(',')) {
-    const field = /^\s*([a-z]+)\s*=\s*"?([^"]*)"?\s*$/i.exec(part);
-    if (field) fields.set((field[1] as string).toLowerCase(), (field[2] as string).trim());
+export function authorizationFieldList(value: string): Array<[string, string]> {
+  const parts: string[] = [];
+  let part = '';
+  let quoted = false;
+  for (const character of value) {
+    if (character === '"') quoted = !quoted;
+    if (character === ',' && !quoted) {
+      parts.push(part);
+      part = '';
+    } else part += character;
+  }
+  parts.push(part);
+  const fields: Array<[string, string]> = [];
+  for (const entry of parts) {
+    const equals = entry.indexOf('=');
+    if (equals < 0) continue;
+    const name = entry.slice(0, equals).trim().split(/\s+/).at(-1)?.toLowerCase() ?? '';
+    let fieldValue = entry.slice(equals + 1).trim();
+    if (fieldValue.startsWith('"')) fieldValue = fieldValue.slice(1, fieldValue.endsWith('"') && fieldValue.length > 1 ? -1 : undefined);
+    if (/^[a-z_-]+$/i.test(name)) fields.push([name, fieldValue.trim()]);
   }
   return fields;
+}
+
+/**
+ * The fields of a `MediaBrowser` (or `Emby`) authorization header, by lower-case name (the last of a repeated one), each
+ * value unquoted and trimmed but still percent-encoded (see {@link urlDecode}); undefined for another scheme.
+ */
+export function authorizationFields(value: string): Map<string, string> | undefined {
+  if (!/^\s*(mediabrowser|emby)\s+/i.test(value)) return undefined;
+  return new Map(authorizationFieldList(value));
 }
 
 /**

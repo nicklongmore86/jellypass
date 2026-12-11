@@ -30,7 +30,11 @@ listed at the top of the release notes.
   device lists and signs in only the kids profiles on the household's
   address: a grown-up's name is refused there exactly like an unknown name,
   and a grown-up's token used with that device's DeviceId is refused (401) on
-  HTTP and on the WebSocket. Binding a device that a grown-up used last
+  HTTP and on the WebSocket. Any bound DeviceId binds the request: every
+  `DeviceId` in every `Authorization` and `X-Emby-Authorization` line,
+  `X-Emby-Device-Id`, and the `deviceId` query parameter. A Jellyfin
+  administrator is never a kids profile, even one promoted after being
+  chosen. Binding a device that a grown-up used last
   signs that session out at Jellyfin (`DELETE /Devices?id=`). Turning Kids
   mode off ignores bindings and keeps all the configuration. Sign-out works
   for every member on every device. Kids profiles get no Get this, search or

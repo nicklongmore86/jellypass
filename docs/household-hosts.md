@@ -269,11 +269,16 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   `unavailable`, `kids_restricted`); no label names a title.
 - **Kids mode.** While a household's Kids mode is on, its kids profiles get
   `403 {"error":"kids_restricted"}` from Get this, search and Discover. On a
-  device bound to it (any DeviceId the request carries: in `Authorization`,
-  `X-Emby-Authorization` or a `deviceId` query parameter), only kids profiles
-  are listed, sign in, and are accepted, on HTTP and on the WebSocket; a
-  request with no DeviceId is judged by its token alone. Sign-out works for
-  every member. `jfa_kids_refusals_total{path}` counts what Kids mode refused
+  device bound to it, only kids profiles are listed, sign in, and are
+  accepted, on HTTP and on the WebSocket. A request is on a bound device if
+  any DeviceId it carries is bound: every `DeviceId` field of every
+  `Authorization` and `X-Emby-Authorization` line, `X-Emby-Device-Id`, and
+  every `deviceId` query parameter. A request with no DeviceId is judged by
+  its token alone. A Jellyfin administrator is never a kids profile: one
+  promoted after being chosen drops out within 10 seconds (and out of the
+  saved kids profiles, with a warning in the log), and while Jellyfin cannot
+  list its users a bound device accepts no one. Sign-out works for every
+  member. `jfa_kids_refusals_total{path}` counts what Kids mode refused
   (`sign_in`, `token`, `websocket`, `app_get_this`, `app_search`,
   `app_discover`).
 

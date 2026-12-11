@@ -130,7 +130,7 @@ export interface HouseholdGatewayOptions {
    * refusals Kids mode makes. Without it every request is scoped to every member, as before Kids mode existed.
    */
   kids?: {
-    scope(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): KidsScope;
+    scope(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): Promise<KidsScope>;
     seen(householdId: string, device: SeenDevice): void;
     refused(path: KidsRefusalPath): void;
   };
@@ -228,7 +228,7 @@ export class HouseholdGateway {
     }
     // Every membership check below but sign-out's uses the request's scope: on a device bound to the household's Kids
     // mode, the kids profiles alone (see kids-scope.ts).
-    const scope = this.#scopeOf(request, requestUrl, householdId, householdMemberIds, true);
+    const scope = await this.#scopeOf(request, requestUrl, householdId, householdMemberIds, true);
     const memberIds = [...scope.effectiveMemberIds];
     const tv = this.#tvAssetsFor(householdId);
     const decision = route === undefined ? undefined : this.#decide(request.method, route, requestUrl.searchParams, tv !== undefined);
@@ -432,19 +432,19 @@ export class HouseholdGateway {
       return;
     }
     const requestUrl = new URL(request.url ?? '/', 'http://localhost');
-    // The same scope as any other request's (see #handle): on a bound device, the kids profiles' tokens alone.
-    const scope = this.#scopeOf(request, requestUrl, householdId, householdMemberIds, false);
-    const memberIds = [...scope.effectiveMemberIds];
     const credentials = this.#credentials(request, requestUrl);
     if (!carriesToken(credentials)) {
       this.#relayUpgrade(request, socket, head, exchange);
       return;
     }
-    // As for any other request (see #handle), a token that is not a member's gets one fixed answer. Shutdown closes an
-    // upgrade still being checked like any other.
+    // As for any other request (see #handle), a token that is not a member's gets one fixed answer, with the same scope
+    // (on a bound device, the kids profiles' tokens alone). Shutdown closes an upgrade still being checked like any other.
     this.#webSockets.set(socket, () => socket.destroy());
     socket.once('close', () => this.#webSockets.delete(socket));
-    this.#tokenIsMember(credentials, memberIds).then((member) => {
+    this.#scopeOf(request, requestUrl, householdId, householdMemberIds, false).then(async (scope) => ({
+      scope,
+      member: await this.#tokenIsMember(credentials, [...scope.effectiveMemberIds]),
+    })).then(({ scope, member }) => {
       if (socket.destroyed) return;
       if (this.#closing) socket.end(`HTTP/1.1 503 Service Unavailable\r\n${neverStoreHeaders()}Connection: close\r\n\r\n`);
       else if (!member) {
@@ -574,9 +574,11 @@ export class HouseholdGateway {
    * The request's Kids scope (see kids-scope.ts), from every DeviceId it carries; every member when Kids mode is not
    * configured. With `remember`, the household's address is noted as having seen the request's device.
    */
-  #scopeOf(request: IncomingMessage, requestUrl: URL, householdId: string, memberIds: readonly string[], remember: boolean): KidsScope {
-    if (!this.#kids) return kidsScope(memberIds, undefined, []);
-    const deviceIds = requestDeviceIds(request.headers, jellyfinQueryPairs(requestUrl.searchParams));
+  async #scopeOf(request: IncomingMessage, requestUrl: URL, householdId: string, memberIds: readonly string[], remember: boolean): Promise<KidsScope> {
+    if (!this.#kids) return kidsScope(memberIds, undefined, [], []);
+    // Every line of every header a DeviceId can come in, from the raw headers: request.headers keeps only the first
+    // Authorization line and joins the others' repeats.
+    const deviceIds = requestDeviceIds(request.rawHeaders, jellyfinQueryPairs(requestUrl.searchParams));
     if (remember && deviceIds.length) {
       const fields = [request.headers.authorization, request.headers['x-emby-authorization']].flat()
         .map((value) => (typeof value === 'string' ? authorizationFields(value) : undefined))
@@ -690,7 +692,7 @@ export class HouseholdGateway {
     }
     const started = performance.now();
     const fail = async (status: number, error: string) => {
-      await delay(Math.max(0, this.#loginFailureDelayMs - (performance.now() - started)));
+      await atLeastSince(started, this.#loginFailureDelayMs);
       writeJson(response, status, { error });
     };
     const refuse = () => fail(401, 'invalid_credentials');
@@ -749,7 +751,7 @@ export class HouseholdGateway {
     const started = performance.now();
     // Read (and drop) the body as a sign-in by name does, so the two take the same course.
     await readLimitedBody(request, MAX_LOGIN_BODY_BYTES).catch(() => undefined);
-    await delay(Math.max(0, this.#loginFailureDelayMs - (performance.now() - started)));
+    await atLeastSince(started, this.#loginFailureDelayMs);
     writeJson(response, 401, { error: 'invalid_credentials' });
   }
 
@@ -1945,6 +1947,16 @@ function hasLoginClient(headers: IncomingHttpHeaders): boolean {
     const fields = authorizationFields(value);
     return fields !== undefined && LOGIN_CLIENT_FIELDS.every((name) => Boolean(fields.get(name)));
   });
+}
+
+/**
+ * Waits until at least `ms` milliseconds have passed since `started` (a performance.now() reading). A timer may fire a
+ * fraction of a millisecond early on the monotonic clock, so it is waited on again until the time has truly passed.
+ */
+async function atLeastSince(started: number, ms: number): Promise<void> {
+  for (let left = ms - (performance.now() - started); left > 0; left = ms - (performance.now() - started)) {
+    await delay(Math.max(1, Math.ceil(left)));
+  }
 }
 
 function neverStoreHeaders(): string {
