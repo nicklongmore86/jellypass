@@ -228,7 +228,9 @@ export class GrantStore {
   }
   public async dismissKidsNotice(groupId: string, libraryId: string): Promise<void> {
     this.#assertOpen(); ids([libraryId]); this.getKidsRestrictions(groupId);
-    const notice = this.#state.kidsLibraryNotices?.[normalizeId(groupId)]?.[libraryId];
+    const notices = this.#state.kidsLibraryNotices?.[normalizeId(groupId)];
+    const key = Object.keys(notices ?? {}).find(id => libraryKey(id) === libraryKey(libraryId));
+    const notice = key ? notices?.[key] : undefined;
     if (!notice) throw new Error('library notice not found');
     notice.dismissedAt = new Date().toISOString(); await this.#save();
   }

@@ -34,6 +34,7 @@ it('import then preview is empty; all-libraries conversion has only its expected
   f.users.kid.EnabledFolders = ['ABCDEF'];
   assert.deepEqual((await f.service.previewKidsSync('house')).profiles[0].diff, []);
   f.users.kid.EnableAllFolders = true;
+  f.users.kid.EnabledFolders = []; // Jellyfin ignores this list for all-library users.
   await f.service.importKidsRestrictions('house', 'kid');
   const preview = (await f.service.previewKidsSync('house')).profiles[0];
   assert.deepEqual(preview.diff.map(d => d.field), ['EnableAllFolders']);
@@ -95,7 +96,7 @@ it('notices exclude new libraries, dismiss hides and review clears them', async 
   await f.service.syncKidsLibraryNotices(); assert.equal(f.service.kidsStatus('house').libraryNotices.length, 1);
   assert.ok(f.service.kidsWarnings().some(w => /libraries/.test(w.explanation)));
   await f.service.applyKidsSync('house'); assert.deepEqual(f.users.kid.EnabledFolders, ['abc-def']);
-  await f.service.dismissKidsNotice('house', 'new-lib'); assert.equal(f.service.kidsStatus('house').libraryNotices.length, 0);
+  await f.service.dismissKidsNotice('house', 'NEWLIB'); assert.equal(f.service.kidsStatus('house').libraryNotices.length, 0);
   const r = f.service.getKidsRestrictions('house'); r.libraries.reviewed['new-lib'] = { name: 'New', included: false, decidedAt: new Date().toISOString() };
   await f.service.saveKidsRestrictions('house', r); assert.deepEqual(f.store.getKidsNotices('house'), {});
 });
@@ -135,9 +136,9 @@ it('root API routes validate input, expose status and delegate explicit actions'
     return { status: response.status, body: await response.json() };
   };
   assert.equal((await call('/v1/groups/house/kids/sync/preview')).status, 200);
-  assert.equal((await call('/v1/groups/house/kids/sync/apply')).status, 200);
-  assert.equal((await call('/v1/groups/house/kids/status', 'GET')).body.profiles[0].appliedRevision, 1);
-  for (const action of ['drift/reapply', 'drift/adopt', 'release']) assert.equal((await call('/v1/kids/profiles/kid/' + action)).status, 200);
+  assert.equal((await call('/v1/groups/HOUSE/kids/sync/apply')).status, 200);
+  assert.equal((await call('/v1/groups/HOUSE/kids/status', 'GET')).body.profiles[0].appliedRevision, 1);
+  for (const action of ['drift/reapply', 'drift/adopt', 'release']) assert.equal((await call('/v1/kids/profiles/KID/' + action)).status, 200);
   for (const path of ['/v1/groups/constructor/kids/sync/apply', '/v1/kids/profiles/__proto__/release', '/v1/groups/house/kids/library-notices/prototype/dismiss']) assert.equal((await call(path)).status, 400);
   assert.equal((await call('/v1/groups/house/kids/sync/apply', 'POST', { surprise: true })).status, 400);
 });

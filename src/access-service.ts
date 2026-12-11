@@ -623,6 +623,7 @@ export class AccessService {
     return survey(await this.#surveySnapshot(), maxScore, blocked);
   }
   public async importKidsRestrictions(groupId: string, userId: string) {
+    userId = normalizeId(userId);
     this.#store.getKidsRestrictions(groupId);
     const [user, survey] = await Promise.all([this.#jellyfin.getUser(userId), this.#surveySnapshot()]);
     const value = importPolicy(userId, user.Policy, survey);
@@ -630,6 +631,7 @@ export class AccessService {
   }
 
   public kidsStatus(groupId: string) {
+    groupId = normalizeId(groupId);
     const restrictions = this.#store.getKidsRestrictions(groupId);
     const kids = this.#store.getHouseholdKids(groupId);
     const policies = this.#store.getKidsPolicies();
@@ -651,13 +653,18 @@ export class AccessService {
     });
   }
   public async previewKidsSync(groupId: string) {
+    groupId = normalizeId(groupId);
     const restrictions = this.#store.getKidsRestrictions(groupId);
     if (!restrictions) throw new Error('restrictions not found');
     const libraries = (await this.#surveySnapshot()).libraries;
     return { profiles: await Promise.all((this.#store.getHouseholdKids(groupId)?.profileIds ?? []).map(async userId => {
       const user = await this.#jellyfin.getUser(userId);
       this.#refuseKidsPolicy(user.Policy);
-      const diff = differences(snapshot(user.Policy), template(restrictions, user.Policy, libraries));
+      const current = snapshot(user.Policy);
+      // EnabledFolders is ignored by Jellyfin while all-folder access is enabled.
+      // Compare effective access so converting an imported all-library user has only the expected switch diff.
+      if (user.Policy.EnableAllFolders === true) current.EnabledFolders = libraries.map(l => l.id);
+      const diff = differences(current, template(restrictions, user.Policy, libraries));
       return { userId, name: user.Name, diff, expectedAllLibrariesConversion: restrictions.basedOn?.importedFromUserId === userId && user.Policy.EnableAllFolders === true };
     })) };
   }
@@ -665,6 +672,7 @@ export class AccessService {
     if (policy.IsAdministrator || policy.IsDisabled) throw new Error('cannot manage an administrator or disabled user');
   }
   public async applyKidsSync(groupId: string) {
+    groupId = normalizeId(groupId);
     this.#store.getKidsRestrictions(groupId);
     if (!this.#store.getHouseholdKids(groupId)?.enabled) throw new Error('Kids mode is off');
     const libraries = (await this.#surveySnapshot()).libraries;
@@ -690,6 +698,7 @@ export class AccessService {
     return { profiles: results };
   }
   public kidsProfileAction(userId: string, action: 'release' | 'reapply' | 'adopt') {
+    userId = normalizeId(userId);
     return this.#exclusive(async () => {
       const state = this.#store.getKidsPolicies()[userId];
       if (!state) throw new Error('policy state not found');
