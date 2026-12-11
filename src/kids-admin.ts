@@ -54,6 +54,7 @@ export interface KidsAdminOptions {
   store: Pick<GrantStore, 'getGroup' | 'listGroups' | 'getHouseholdKids' | 'setHouseholdKids' | 'addKidsDevice' | 'removeKidsDevice'>;
   jellyfin: Pick<JellyfinClient, 'getUsers' | 'getDevices' | 'deleteDevice'>;
   now?: () => Date;
+  onEnabled?: (groupId: string) => Promise<void>;
   /** How long Jellyfin's administrators are reused (default KIDS_ADMINISTRATORS_TTL_MS). */
   administratorsTtlMs?: number;
   /** How long a failed lookup of them is reused (default KIDS_ADMINISTRATORS_FAILURE_TTL_MS). */
@@ -72,6 +73,7 @@ export class KidsAdmin {
   readonly #store: KidsAdminOptions['store'];
   readonly #jellyfin: KidsAdminOptions['jellyfin'];
   readonly #now: () => Date;
+  readonly #onEnabled: KidsAdminOptions['onEnabled'];
   readonly #seen = new Map<string, Map<string, SeenDevice & { seenAt: string }>>();
   readonly #refusals = new Map<KidsRefusalPath, number>();
   #queue: Promise<unknown> = Promise.resolve();
@@ -87,6 +89,7 @@ export class KidsAdmin {
   readonly #lookups = new Set<AbortController>();
 
   public constructor(options: KidsAdminOptions) {
+    this.#onEnabled = options.onEnabled;
     this.#store = options.store;
     this.#jellyfin = options.jellyfin;
     this.#now = options.now ?? (() => new Date());
@@ -269,6 +272,7 @@ export class KidsAdmin {
       const outsider = profileIds.find((id) => !group.userIds.some((member) => sameUser(member, id)));
       if (outsider) throw new Error(`profileIds must contain only members of the household: ${outsider} is not one`);
       await this.#store.setHouseholdKids(group.id, change, ROOT);
+      if (!current?.enabled && change.enabled === true) await this.#onEnabled?.(group.id);
       void this.#administratorIds(users);
       return this.#view(group.id, group.userIds, users);
     });
@@ -276,15 +280,14 @@ export class KidsAdmin {
 
   /** Jellyfin's users if it lists them within VIEW_USERS_TIMEOUT_MS, else none (an answer then names members by ID). */
   async #usersForView(): Promise<readonly JellyfinUserLike[]> {
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<JellyfinUserLike[]>((resolve) => {
-      timer = setTimeout(() => resolve([]), VIEW_USERS_TIMEOUT_MS);
-      timer.unref?.();
-    });
+    const controller = new AbortController();
+    this.#lookups.add(controller);
+    const timer = setTimeout(() => controller.abort(), VIEW_USERS_TIMEOUT_MS);
+    const aborted = new Promise<JellyfinUserLike[]>(resolve => controller.signal.addEventListener('abort', () => resolve([]), { once: true }));
     try {
-      return await Promise.race([this.#jellyfin.getUsers().catch(() => []), timeout]);
+      return await Promise.race([this.#jellyfin.getUsers(controller.signal).catch(() => []), aborted]);
     } finally {
-      clearTimeout(timer);
+      clearTimeout(timer); this.#lookups.delete(controller);
     }
   }
 

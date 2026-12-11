@@ -1,3 +1,5 @@
+import { snapshot, template, differences, looser, mergeManaged, libraryKey, type ManagedPolicy } from './kids-policy.js';
+import { deviceHash } from './kids-scope.js';
 import { importPolicy, presets, survey, type SurveySnapshot } from './kids-restrictions.js';
 import type { LogLevel } from './config.js';
 import type { HouseholdAddressEntry } from './household-addresses.js';
@@ -620,13 +622,127 @@ export class AccessService {
     this.#store.getKidsRestrictions(groupId);
     return survey(await this.#surveySnapshot(), maxScore, blocked);
   }
-  public importKidsRestrictions(groupId: string, userId: string) {
-    return this.#exclusive(async () => {
-      this.#store.getKidsRestrictions(groupId);
-      const user = await this.#jellyfin.getUser(userId);
-      const value = importPolicy(userId, user.Policy, await this.#surveySnapshot());
-      return { restrictions: await this.#store.saveKidsRestrictions(groupId, value), warnings: user.Policy.EnableAllFolders === true ? ['all_libraries_converted'] : [] };
+  public async importKidsRestrictions(groupId: string, userId: string) {
+    this.#store.getKidsRestrictions(groupId);
+    const [user, survey] = await Promise.all([this.#jellyfin.getUser(userId), this.#surveySnapshot()]);
+    const value = importPolicy(userId, user.Policy, survey);
+    return this.#exclusive(async () => ({ restrictions: await this.#store.saveKidsRestrictions(groupId, value), warnings: user.Policy.EnableAllFolders === true ? ['all_libraries_converted'] : [] }));
+  }
+
+  public kidsStatus(groupId: string) {
+    const restrictions = this.#store.getKidsRestrictions(groupId);
+    const kids = this.#store.getHouseholdKids(groupId);
+    const policies = this.#store.getKidsPolicies();
+    const userIds = new Set([...(kids?.profileIds ?? []), ...Object.keys(policies).filter(id => policies[id]?.householdId === groupId)]);
+    return { enabled: kids?.enabled === true, revision: restrictions?.revision ?? null, profiles: [...userIds].map(userId => {
+      const policy = policies[userId];
+      return { userId, appliedRevision: policy?.appliedRevision ?? null, pendingChanges: !!policy && policy.appliedRevision !== restrictions?.revision, neverApplied: !policy?.appliedRevision, removedFromKids: !(kids?.profileIds.includes(userId)), drift: policy?.drift ?? null, adopted: policy?.adopted ?? null };
+    }), libraryNotices: Object.entries(this.#store.getKidsNotices(groupId)).filter(([, v]) => !v.dismissedAt).map(([id, v]) => ({ id, ...v })) };
+  }
+  public dismissKidsNotice(groupId: string, libraryId: string) { return this.#exclusive(() => this.#store.dismissKidsNotice(groupId, libraryId)); }
+  public kidsWarnings() {
+    return this.#store.listGroups().flatMap(group => {
+      const status = this.kidsStatus(group.id);
+      const warnings: string[] = [];
+      if (status.profiles.some(p => p.drift)) warnings.push('Kids profiles have policy drift.');
+      if (status.profiles.some(p => p.neverApplied || p.pendingChanges)) warnings.push('Kids profiles have unapplied restrictions.');
+      if (status.libraryNotices.length) warnings.push('New libraries need Kids review.');
+      return warnings.map(explanation => ({ check: 'kids', status: 'warn' as const, explanation }));
     });
+  }
+  public async previewKidsSync(groupId: string) {
+    const restrictions = this.#store.getKidsRestrictions(groupId);
+    if (!restrictions) throw new Error('restrictions not found');
+    const libraries = (await this.#surveySnapshot()).libraries;
+    return { profiles: await Promise.all((this.#store.getHouseholdKids(groupId)?.profileIds ?? []).map(async userId => {
+      const user = await this.#jellyfin.getUser(userId);
+      this.#refuseKidsPolicy(user.Policy);
+      const diff = differences(snapshot(user.Policy), template(restrictions, user.Policy, libraries));
+      return { userId, name: user.Name, diff, expectedAllLibrariesConversion: restrictions.basedOn?.importedFromUserId === userId && user.Policy.EnableAllFolders === true };
+    })) };
+  }
+  #refuseKidsPolicy(policy: import('./types.js').JellyfinPolicy) {
+    if (policy.IsAdministrator || policy.IsDisabled) throw new Error('cannot manage an administrator or disabled user');
+  }
+  public async applyKidsSync(groupId: string) {
+    this.#store.getKidsRestrictions(groupId);
+    if (!this.#store.getHouseholdKids(groupId)?.enabled) throw new Error('Kids mode is off');
+    const libraries = (await this.#surveySnapshot()).libraries;
+    const results = [];
+    for (const userId of this.#store.getHouseholdKids(groupId)?.profileIds ?? []) {
+      const applied = await this.#exclusive(async () => {
+        if (!this.#store.getHouseholdKids(groupId)?.enabled) throw new Error('Kids mode is off');
+        if (!this.#store.getHouseholdKids(groupId)?.profileIds.includes(userId)) return false;
+        const restrictions = this.#store.getKidsRestrictions(groupId);
+        if (!restrictions) throw new Error('restrictions not found');
+        const user = await this.#jellyfin.getUser(userId); this.#refuseKidsPolicy(user.Policy);
+        const previous = this.#store.getKidsPolicies()[userId];
+        const managed = template(restrictions, user.Policy, libraries);
+        // Persist the first baseline before POST: a failed response may still mean Jellyfin committed it.
+        const state = { householdId: groupId, baseline: previous?.baseline ?? snapshot(user.Policy), applied: managed, appliedRevision: restrictions.revision, appliedAt: new Date().toISOString() };
+        if (!previous) await this.#store.setKidsPolicy(userId, { ...state, appliedRevision: 0, applied: snapshot(user.Policy) });
+        await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, managed));
+        await this.#store.setKidsPolicy(userId, state);
+        return true;
+      });
+      if (applied) results.push({ userId, visibleCounts: await Promise.all(libraries.map(async l => ({ libraryId: l.id, count: await this.#jellyfin.kidsVisibleCount(userId, l.id) }))) });
+    }
+    return { profiles: results };
+  }
+  public kidsProfileAction(userId: string, action: 'release' | 'reapply' | 'adopt') {
+    return this.#exclusive(async () => {
+      const state = this.#store.getKidsPolicies()[userId];
+      if (!state) throw new Error('policy state not found');
+      if (action !== 'release' && !this.#store.getHouseholdKids(state.householdId)?.enabled) throw new Error('Kids mode is off');
+      const user = await this.#jellyfin.getUser(userId); this.#refuseKidsPolicy(user.Policy);
+      if (action === 'adopt') {
+        const current = snapshot(user.Policy);
+        if (differences(current, state.applied).some(d => looser(d.field, d.current, d.target))) throw new Error('cannot adopt looser policy');
+        state.applied = current; state.adopted = { at: new Date().toISOString(), by: { kind: 'root' } }; delete state.drift;
+        await this.#store.setKidsPolicy(userId, state);
+      } else {
+        await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, action === 'release' ? state.baseline : state.applied));
+        delete state.drift;
+        await this.#store.setKidsPolicy(userId, action === 'release' ? undefined : state);
+      }
+    });
+  }
+  public async reconcileKidsPolicies(groupId?: string, reapply = false) {
+    for (const [userId, saved] of Object.entries(this.#store.getKidsPolicies())) {
+      if (groupId && saved.householdId !== groupId) continue;
+      try {
+        await this.#exclusive(async () => {
+          const state = this.#store.getKidsPolicies()[userId];
+          const kids = state && this.#store.getHouseholdKids(state.householdId);
+          if (!state || !state.appliedRevision || !kids?.enabled || (!reapply && !kids.profileIds.includes(userId))) return;
+          const user = await this.#jellyfin.getUser(userId); this.#refuseKidsPolicy(user.Policy);
+          let current = snapshot(user.Policy);
+          if (reapply) { await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, state.applied)); current = snapshot((await this.#jellyfin.getUser(userId)).Policy); }
+          const diff = differences(current, state.applied);
+          const loose = diff.filter(d => looser(d.field, d.current, d.target));
+          if (loose.length) {
+            const corrected: ManagedPolicy = { ...current };
+            for (const d of loose) {
+              const key = d.field;
+              if (key === 'EnabledFolders' && Array.isArray(d.current) && Array.isArray(d.target)) corrected[key] = d.current.filter(id => (d.target as unknown[]).some(v => libraryKey(String(v)) === libraryKey(String(id))));
+              else if (key === 'BlockUnratedItems' && Array.isArray(d.current) && Array.isArray(d.target)) corrected[key] = [...new Set([...d.current, ...d.target])];
+              else if (Object.hasOwn(state.applied, key)) corrected[key] = d.target;
+              else delete corrected[key];
+            }
+            await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, corrected)); current = corrected;
+            console.warn(JSON.stringify({ level: 'warn', message: 'Kids looser policy drift corrected', profile: deviceHash(userId), fields: loose.map(d => d.field) }));
+          }
+          const remaining = differences(current, state.applied);
+          if (remaining.length) state.drift = { fields: remaining.map(d => d.field), looser: false, detectedAt: new Date().toISOString() };
+          else delete state.drift;
+          await this.#store.setKidsPolicy(userId, state);
+        });
+      } catch { /* Offline or refused profiles are retried on the next tick. */ }
+    }
+  }
+  public async syncKidsLibraryNotices() {
+    const libraries = await this.#jellyfin.getVirtualFolders();
+    await this.#exclusive(() => this.#store.updateKidsNotices(libraries.map(l => ({ id: l.ItemId, name: l.Name }))));
   }
 
   public getLibraryCatalog(): { lastSyncedAt?: string; items: Array<LibraryCatalogItem & { managed: boolean; managedAt?: string }> } {

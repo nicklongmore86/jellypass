@@ -2163,3 +2163,33 @@ it('Kids restrictions imports a non-admin user and retains its reviewed library 
   assert.equal(page.document.querySelector('select[aria-label="Maximum rating"]').querySelectorAll('option').length, 3); // no unscored option
   await click('Cancel');
 });
+
+it('Kids Status renders literal names, previews diffs, confirms writes and offers drift and library actions', async () => {
+  const literal = '<img src=x onerror=alert(1)>';
+  const status = { enabled: true, profiles: [{ userId: 'kid', appliedRevision: 1, pendingChanges: true, neverApplied: false, removedFromKids: true, drift: { fields: ['MaxParentalRating'] } }, { userId: 'new', neverApplied: true }], libraryNotices: [{ id: 'new-lib', name: literal }] };
+  const sent = [];
+  const page = adminPage((path, init) => {
+    if (path === '/v1/groups') return { status: 200, body: { groups: [{ id: 'grove', name: 'Grove', userIds: ['kid'], kids: { enabled: true, profiles: 1, devices: 0 } }] } };
+    if (path === '/v1/groups/grove/kids') return { status: 200, body: { enabled: true, members: [{ id: 'kid', name: literal }], devices: [], profileIds: ['kid'] } };
+    if (path.endsWith('/status')) return { status: 200, body: status };
+    if (init?.method === 'POST') {
+      sent.push(path);
+      if (path.endsWith('/preview')) return { status: 200, body: { profiles: [{ name: literal, diff: [{ field: 'MaxParentalRating', current: 18, target: 7 }] }] } };
+      return { status: 200, body: {} };
+    }
+    return DATA[path];
+  });
+  await page.settle();
+  [...page.document.querySelectorAll('.group-card button')].find(b => b.textContent === 'Kids mode…').dispatchEvent(new page.window.Event('click'));
+  await page.settle(); page.click('kids-tab-status'); await page.settle();
+  const panel = page.document.getElementById('kids-status-panel');
+  assert.ok(panel.textContent.includes(literal)); assert.equal(panel.querySelector('img'), null);
+  assert.match(panel.textContent, /Removed from Kids, release available/); assert.match(panel.textContent, /Not applied/);
+  const click = async text => { [...panel.querySelectorAll('button')].find(b => b.textContent === text).dispatchEvent(new page.window.Event('click')); await page.settle(); };
+  await click('Preview'); assert.match(panel.textContent, /MaxParentalRating: 18 → 7/); assert.equal(panel.querySelector('img'), null);
+  await click('Apply'); assert.equal(sent.some(p => p.endsWith('/apply')), false); await page.accept('confirm-dialog'); assert.ok(sent.some(p => p.endsWith('/apply')));
+  await click('Release'); await page.accept('confirm-dialog'); assert.ok(sent.includes('/v1/kids/profiles/kid/release'));
+  await click('Re-apply'); await click('Adopt'); await click('Dismiss');
+  for (const suffix of ['/drift/reapply', '/drift/adopt', '/library-notices/new-lib/dismiss']) assert.ok(sent.some(p => p.endsWith(suffix)));
+  assert.ok([...panel.querySelectorAll('button')].some(b => b.textContent === 'Review'));
+});

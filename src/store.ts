@@ -1,4 +1,5 @@
-import { validateRestrictions, type KidsRestrictions } from './kids-restrictions.js';
+import { validPolicyState, validLibraryNotices, type KidsProfilePolicyState, type LibraryNotices, libraryKey } from './kids-policy.js';
+import { ids, validateRestrictions, type KidsRestrictions } from './kids-restrictions.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -203,8 +204,33 @@ export class GrantStore {
     value.revision = (previous?.revision ?? 0) + 1;
     value.updatedAt = new Date().toISOString();
     (this.#state.kidsRestrictions ??= {})[id] = value;
-    await this.#save();
+    await this.updateKidsNotices([]);
     return structuredClone(value);
+  }
+
+  public getKidsPolicies(): Record<string, KidsProfilePolicyState> { return clone(this.#state.kidsProfilePolicies ?? {}); }
+  public async setKidsPolicy(userId: string, value?: KidsProfilePolicyState): Promise<void> {
+    this.#assertOpen(); ids([userId]);
+    if (value) (this.#state.kidsProfilePolicies ??= {})[userId] = clone(value);
+    else if (this.#state.kidsProfilePolicies) delete this.#state.kidsProfilePolicies[userId];
+    await this.#save();
+  }
+  public getKidsNotices(groupId: string): LibraryNotices { this.getKidsRestrictions(groupId); return clone(this.#state.kidsLibraryNotices?.[normalizeId(groupId)] ?? {}); }
+  public async updateKidsNotices(libraries: { id: string; name: string }[]): Promise<void> {
+    this.#assertOpen();
+    for (const [groupId, restrictions] of Object.entries(this.#state.kidsRestrictions ?? {})) {
+      const notices = (this.#state.kidsLibraryNotices ??= {})[groupId] ??= {};
+      const reviewed = new Set(Object.keys(restrictions.libraries.reviewed).map(libraryKey));
+      for (const id of Object.keys(notices)) if (reviewed.has(libraryKey(id))) delete notices[id];
+      for (const library of libraries) if (!reviewed.has(libraryKey(library.id)) && !Object.keys(notices).some(id => libraryKey(id) === libraryKey(library.id))) notices[library.id] = { name: library.name, firstSeenAt: new Date().toISOString() };
+    }
+    await this.#save();
+  }
+  public async dismissKidsNotice(groupId: string, libraryId: string): Promise<void> {
+    this.#assertOpen(); ids([libraryId]); this.getKidsRestrictions(groupId);
+    const notice = this.#state.kidsLibraryNotices?.[normalizeId(groupId)]?.[libraryId];
+    if (!notice) throw new Error('library notice not found');
+    notice.dismissedAt = new Date().toISOString(); await this.#save();
   }
 
   public listGroups(): AccessGroup[] {
@@ -336,6 +362,10 @@ export class GrantStore {
    */
   #pruneHouseholdKids(): boolean {
     let pruned = false;
+    for (const [userId, policy] of Object.entries(this.#state.kidsProfilePolicies ?? {})) {
+      if (!this.#state.groups[policy.householdId] || !this.#isMember(policy.householdId, memberKey(userId))) { delete this.#state.kidsProfilePolicies![userId]; pruned = true; }
+    }
+    for (const groupId of Object.keys(this.#state.kidsLibraryNotices ?? {})) if (!this.#state.groups[groupId]) { delete this.#state.kidsLibraryNotices![groupId]; pruned = true; }
     for (const [groupId, kids] of Object.entries(this.#state.householdKids ?? {})) {
       if (!this.#state.groups[groupId]) {
         this.#setKids(groupId, undefined);
@@ -706,6 +736,7 @@ export class GrantStore {
     const groupId = normalizeId(groupIdInput);
     if (!this.#state.groups[groupId]) return [];
     delete this.#state.groups[groupId];
+    this.#pruneHouseholdKids();
     if (this.#state.kidsRestrictions) {
       delete this.#state.kidsRestrictions[groupId];
       if (!Object.keys(this.#state.kidsRestrictions).length) delete this.#state.kidsRestrictions;
@@ -1761,6 +1792,20 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   }
   const hidden = (value as { appHiddenTitles?: unknown }).appHiddenTitles;
   if (hidden !== undefined && !validHiddenTitles(hidden)) throw new Error('state file has an invalid appHiddenTitles');
+  const extra = value as GrantState;
+  const safeMap = (v: unknown): v is Record<string, unknown> => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    try { ids(Object.keys(v)); return true; } catch { return false; }
+  };
+  if (extra.kidsRestrictions !== undefined) {
+    if (!safeMap(extra.kidsRestrictions)) throw new Error('invalid kidsRestrictions');
+    for (const r of Object.values(extra.kidsRestrictions)) {
+      validateRestrictions(r);
+      if (!Number.isSafeInteger(r.revision) || r.revision < 1 || !Number.isFinite(Date.parse(r.updatedAt))) throw new Error('invalid kidsRestrictions metadata');
+    }
+  }
+  if (extra.kidsProfilePolicies !== undefined && (!safeMap(extra.kidsProfilePolicies) || !Object.values(extra.kidsProfilePolicies).every(validPolicyState))) throw new Error('invalid kidsProfilePolicies');
+  if (extra.kidsLibraryNotices !== undefined && (!safeMap(extra.kidsLibraryNotices) || !Object.values(extra.kidsLibraryNotices).every(validLibraryNotices))) throw new Error('invalid kidsLibraryNotices');
   const kids = (value as { householdKids?: unknown }).householdKids;
   if (kids !== undefined && !validHouseholdKids(kids)) throw new Error('state file has an invalid householdKids');
   if (candidate.version !== 9) {

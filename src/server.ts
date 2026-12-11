@@ -326,6 +326,7 @@ export function makeServers(
       if (request.method === 'POST' && url.pathname === '/v1/self-check') {
         requireJsonIfBody(request);
         const results = await options?.selfCheck?.run();
+        if (results) results.push(...(service.kidsWarnings?.() ?? []));
         if (!options?.selfCheck) return json(response, 404, { error: 'self_check_not_configured' });
         if (!results) { response.setHeader('Retry-After', '60'); return json(response, 429, { error: 'too_many_requests' }); }
         response.setHeader('Cache-Control', 'no-store');
@@ -408,8 +409,23 @@ export function makeServers(
       }
       if (request.method === 'GET' && url.pathname === '/v1/kids/presets') return json(response, 200, { presets: await service.kidsPresets() });
       if (request.method === 'GET' && url.pathname === '/v1/kids/parental-ratings') return json(response, 200, { ratings: await service.kidsParentalRatings() });
+      if (segments[0] === 'v1' && segments[1] === 'kids' && segments[2] === 'profiles' && request.method === 'POST') {
+        const userId = ids([segments[3]])[0]!;
+        const action = segments.length === 5 && segments[4] === 'release' ? 'release' : segments.length === 6 && segments[4] === 'drift' && ['reapply', 'adopt'].includes(segments[5]!) ? segments[5] as 'reapply' | 'adopt' : undefined;
+        if (action) { const body = recordBody(await readJson(request)); if (Object.keys(body).length) throw new Error('body must be empty'); await service.kidsProfileAction(userId, action); return json(response, 200, { status: action }); }
+      }
       if (segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'kids') {
         const id = ids([validId(segments[2], 'groupId')])[0]!;
+        if (segments.length === 5 && segments[4] === 'status' && request.method === 'GET') return json(response, 200, service.kidsStatus(id));
+        if (segments.length === 6 && segments[4] === 'sync' && request.method === 'POST' && ['preview', 'apply'].includes(segments[5]!)) {
+          const body = recordBody(await readJson(request));
+          if (Object.keys(body).length) throw new Error('body must be empty');
+          return json(response, 200, segments[5] === 'preview' ? await service.previewKidsSync(id) : await service.applyKidsSync(id));
+        }
+        if (segments.length === 7 && segments[4] === 'library-notices' && segments[6] === 'dismiss' && request.method === 'POST') {
+          const body = recordBody(await readJson(request)); if (Object.keys(body).length) throw new Error('body must be empty');
+          await service.dismissKidsNotice(id, ids([segments[5]])[0]!); return json(response, 200, { status: 'dismissed' });
+        }
         if (request.method === 'GET' && segments.length === 6 && segments[4] === 'libraries' && segments[5] === 'survey') {
           if ([...url.searchParams.keys()].some(k => !['maxScore', 'blockUnrated'].includes(k))) throw new Error('invalid survey parameter');
           const raw = url.searchParams.get('maxScore');

@@ -271,6 +271,26 @@ The authenticated admin listener exposes `GET /v1/kids/presets`,
   and stamps the root actor and update time.
 - `POST /restrictions/import` accepts `{ "userId": "synthetic-user" }`.
 
+Open **Kids mode… → Status** to preview the current template against each profile,
+then explicitly **Apply** it. Saving the wizard never writes Jellyfin policies.
+Apply preserves all unmanaged policy fields, records the original managed values
+once, and returns visible Movie/Series counts per library. **Release** restores
+those original values, including for a profile removed from Kids.
+
+While Kids mode is on, reconciliation automatically corrects looser restrictions.
+Tighter changes are reported for **Re-apply** or **Adopt**; adoption accepts only
+tighter values. Mixed drift corrects the looser values and keeps the tighter ones.
+Turning Kids off retains policies and pauses correction. Turning it back on
+restores the last applied snapshots. New libraries remain excluded until reviewed;
+the Status tab offers Review and Dismiss for their notices.
+
+Additional root admin routes (POST bodies are empty JSON objects):
+
+- `POST /sync/preview`, `POST /sync/apply`, and `GET /status` under the group prefix above.
+- `POST /library-notices/{libraryId}/dismiss` under that group prefix.
+- `POST /v1/kids/profiles/{userId}/release`.
+- `POST /v1/kids/profiles/{userId}/drift/reapply` and `POST /v1/kids/profiles/{userId}/drift/adopt`.
+
 Presets contain no library IDs. Suggestions exclude live TV, sports-like and
 adult-like libraries; review the estimates before saving. NR and unscored
 ratings count as unrated even when Jellyfin supplies a numeric value for NR.

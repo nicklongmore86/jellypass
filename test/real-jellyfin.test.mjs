@@ -42,6 +42,34 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     if (server) await new Promise((resolve) => server.close(resolve));
   });
 
+  it('Kids template changes managed policy, preserves tags, and releases the baseline', async t => {
+    const user = await client.createUser('Kids Sync Fixture', 'synthetic-password');
+    t.after(() => request(baseUrl, `/Users/${user.Id}`, { method: 'DELETE', token: fixture.token }));
+    const original = await client.getUser(user.Id);
+    await client.updatePolicy(user.Id, { ...original.Policy, BlockedTags: ['keep-kids-sync'] });
+    const baseline = (await client.getUser(user.Id)).Policy;
+    const local = new GrantStore(path.join(await makeTempDir(t, 'kids-real-'), 'grants.json'));
+    await local.load(); t.after(() => local.close());
+    await local.upsertGroup({ id: 'kids-sync', name: 'Kids Sync', userIds: [user.Id] });
+    await local.setHouseholdKids('kids-sync', { enabled: true, profileIds: [user.Id] }, { kind: 'root' });
+    const service = new AccessService(client, local);
+    await service.importKidsRestrictions('kids-sync', user.Id);
+    const restrictions = service.getKidsRestrictions('kids-sync');
+    restrictions.maxParentalRating = { score: 7, label: 'Synthetic rating' };
+    restrictions.blockUnratedItems = ['Movie', 'Series'];
+    for (const key of Object.keys(restrictions.switches)) restrictions.switches[key] = false;
+    await service.saveKidsRestrictions('kids-sync', restrictions);
+    await service.applyKidsSync('kids-sync');
+    const applied = (await client.getUser(user.Id)).Policy;
+    assert.equal(applied.EnableAllFolders, false); assert.equal(applied.MaxParentalRating, 7);
+    assert.deepEqual(applied.BlockUnratedItems, ['Movie', 'Series']); assert.deepEqual(applied.BlockedTags, ['keep-kids-sync']);
+    for (const key of Object.keys(restrictions.switches)) assert.equal(applied[key], false, key);
+    await service.kidsProfileAction(user.Id, 'release');
+    const restored = (await client.getUser(user.Id)).Policy;
+    for (const key of ['EnableAllFolders', 'EnabledFolders', 'MaxParentalRating', 'MaxParentalSubRating', 'BlockUnratedItems', ...Object.keys(restrictions.switches)]) assert.deepEqual(restored[key], baseline[key], key);
+    assert.deepEqual(restored.BlockedTags, baseline.BlockedTags);
+  });
+
   const available = (requestId, event) => ({
     notificationType: 'MEDIA_AVAILABLE',
     ...(event === undefined ? {} : { event }),
