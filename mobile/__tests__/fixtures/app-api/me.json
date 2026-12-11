@@ -1,5 +1,6 @@
 {
   "name": "Synthetic Member",
   "household": "Synthetic Household",
-  "apiVersion": 1
+  "apiVersion": 1,
+  "kids": { "profile": false, "device": false }
 }

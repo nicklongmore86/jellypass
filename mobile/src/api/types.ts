@@ -29,7 +29,7 @@ export const DISCOVER_LISTS = [
 export type DiscoverList = (typeof DISCOVER_LISTS)[number];
 
 /** The error codes the API sends, each always with its own status. */
-export const ERROR_CODES = ['app_access_disabled', 'invalid_request', 'unauthorized', 'not_found', 'household_not_found', 'hidden_limit_reached', 'too_many_requests', 'unavailable'] as const;
+export const ERROR_CODES = ['app_access_disabled', 'invalid_request', 'unauthorized', 'not_found', 'household_not_found', 'hidden_limit_reached', 'kids_restricted', 'too_many_requests', 'unavailable'] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
 export interface Me {
@@ -37,6 +37,15 @@ export interface Me {
   household: string;
   /** The v1 revision the server speaks; 0 when it does not say (3.1.1 and earlier). */
   apiVersion: number;
+  /** Kids mode as it applies to this request (apiVersion 7); null from an older server: Kids mode unavailable. */
+  kids: MeKids | null;
+}
+
+export interface MeKids {
+  /** The caller is one of the household's kids profiles, and its Kids mode is on. */
+  profile: boolean;
+  /** The request came from a device bound to the household's Kids mode while it is on. */
+  device: boolean;
 }
 
 export interface Play {
