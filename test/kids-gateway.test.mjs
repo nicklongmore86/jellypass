@@ -937,6 +937,23 @@ describe('Kids mode: the administrators lookup, on a controlled clock', () => {
     });
     return { promise, resolve, reject };
   };
+  /**
+   * A users request to a Jellyfin that never answers. Like a real stalled request (an open socket), it keeps the event
+   * loop alive until its signal aborts it. The lookup's own deadline timer is unref'd, as it must be for shutdown, so a
+   * bare never-settling promise would leave nothing pending and Node would end the run before the test settles. As a
+   * guard, it gives up by itself after 5 seconds, so a lookup that never aborts fails the test rather than hanging it.
+   */
+  const hanging = (signal) => new Promise((_, reject) => {
+    const open = setInterval(() => {}, 1_000);
+    const guard = setTimeout(() => stop(new Error('the users request was never aborted')), 5_000);
+    function stop(reason) {
+      clearInterval(open);
+      clearTimeout(guard);
+      reject(reason);
+    }
+    if (signal.aborted) stop(signal.reason);
+    else signal.addEventListener('abort', () => stop(signal.reason), { once: true });
+  });
 
   it('reuses a lookup for the default 10 seconds, then asks Jellyfin again', async () => {
     assert.equal(KIDS_ADMINISTRATORS_TTL_MS, 10_000);
@@ -999,7 +1016,7 @@ describe('Kids mode: the administrators lookup, on a controlled clock', () => {
 
   it('gives a lookup up after its timeout, which counts as a failure', async () => {
     const { jellyfin, bound } = lookup({ administratorsTimeoutMs: 20 });
-    jellyfin.next = () => new Promise(() => {});
+    jellyfin.next = hanging;
     assert.deepEqual(await bound(), []);
     assert.deepEqual(await bound(), [], 'the failure is reused');
     assert.equal(jellyfin.calls, 1);
@@ -1062,11 +1079,11 @@ describe('Kids mode: the administrators lookup, on a controlled clock', () => {
 
   it('aborts the users request it gave up on, at its timeout and on close()', async () => {
     const timedOut = lookup({ administratorsTimeoutMs: 20 });
-    timedOut.jellyfin.next = () => new Promise(() => {});
+    timedOut.jellyfin.next = hanging;
     assert.deepEqual(await timedOut.bound(), []);
     assert.equal(timedOut.jellyfin.signals[0].aborted, true, 'aborted at the timeout');
     const closing = lookup({ administratorsTimeoutMs: 60_000 });
-    closing.jellyfin.next = () => new Promise(() => {});
+    closing.jellyfin.next = hanging;
     const waiting = closing.bound();
     assert.equal(closing.jellyfin.signals[0].aborted, false);
     closing.kids.close();
