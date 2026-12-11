@@ -213,8 +213,10 @@ export class GrantStore {
   public async setKidsPolicy(userId: string, value?: KidsProfilePolicyState): Promise<void> {
     this.#assertOpen(); ids([userId]);
     if (value && !validPolicyState(value)) throw new Error('invalid kids policy state');
-    if (JSON.stringify(this.#state.kidsProfilePolicies?.[userId]) === JSON.stringify(value)) return;
-    if (value) (this.#state.kidsProfilePolicies ??= {})[userId] = clone(value);
+    const next = value && clone(value);
+    if (next?.drift && !this.#state.householdKids?.[next.householdId]?.profileIds.some(id => memberKey(id) === memberKey(userId))) delete next.drift;
+    if (JSON.stringify(this.#state.kidsProfilePolicies?.[userId]) === JSON.stringify(next)) return;
+    if (next) (this.#state.kidsProfilePolicies ??= {})[userId] = next;
     else if (this.#state.kidsProfilePolicies) delete this.#state.kidsProfilePolicies[userId];
     await this.#save();
   }
@@ -377,6 +379,16 @@ export class GrantStore {
     if (Object.keys(next).length > 0) this.#state.householdKids = next;
     else delete this.#state.householdKids;
     this.#kidsSnapshot = undefined;
+    this.#clearRemovedKidsDrift();
+  }
+
+  #clearRemovedKidsDrift(): boolean {
+    let changed = false;
+    for (const [id, policy] of Object.entries(this.#state.kidsProfilePolicies ?? {})) {
+      const kids = this.#state.householdKids?.[policy.householdId];
+      if (policy.drift && !kids?.profileIds.some(profile => memberKey(profile) === memberKey(id))) { delete policy.drift; changed = true; }
+    }
+    return changed;
   }
 
   /**
@@ -384,7 +396,7 @@ export class GrantStore {
    * earlier build changed groups in). Returns whether anything was dropped.
    */
   #pruneHouseholdKids(): boolean {
-    let pruned = false;
+    let pruned = this.#clearRemovedKidsDrift();
     for (const groupId of Object.keys(this.#state.kidsLibraryNotices ?? {})) if (!this.#state.groups[groupId]) { delete this.#state.kidsLibraryNotices![groupId]; pruned = true; }
     for (const [groupId, kids] of Object.entries(this.#state.householdKids ?? {})) {
       if (!this.#state.groups[groupId]) {

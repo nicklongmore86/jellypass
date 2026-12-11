@@ -13,7 +13,8 @@ export interface KidsProfilePolicyState {
   adopted?: { at: string; by: { kind: 'root' } };
 }
 export type LibraryNotices = Record<string, { name: string; firstSeenAt: string; dismissedAt?: string }>;
-export const libraryKey = (id: string) => id.replace(/-/g, '').toLowerCase();
+export const normalizedIdKey = (id: string) => id.replace(/-/g, '').toLowerCase();
+export const libraryKey = normalizedIdKey;
 export function snapshot(policy: JellyfinPolicy): ManagedPolicy {
   return structuredClone(Object.fromEntries(MANAGED_KEYS.filter(k => Object.hasOwn(policy, k)).map(k => [k, policy[k]])));
 }

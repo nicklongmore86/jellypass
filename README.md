@@ -281,11 +281,16 @@ once, and returns visible Movie/Series counts per library. **Release** restores
 those original values, including for a profile removed from Kids. Baselines also
 survive household membership removal and group deletion. Open **Kids policy
 status** above the group list to release retained policies for detached profiles.
-State is removed only after successful release or a confirmed missing Jellyfin user.
-A failed first apply offers **Retry apply**, which retries the current template.
+State is removed only after successful release or deletion confirmed on two
+consecutive reconcile ticks. A per-user 404 alone never removes a baseline:
+each confirmation also needs a successful, non-empty user list that lacks the
+profile and still includes another known JellyPass member. Unconfirmed missing
+users and detached baselines produce self-check warnings.
+A failed first apply offers **Retry apply**, which asks for confirmation before retrying the current template.
 
 While Kids mode is on, reconciliation automatically corrects looser restrictions.
-Tighter changes are reported for **Re-apply** or **Adopt**; adoption accepts only
+Tighter changes are reported for **Re-apply** or **Adopt**; these actions are
+refused once the profile leaves Kids, and its saved drift is cleared. Adoption accepts only
 tighter values. Mixed drift corrects the looser values and keeps the tighter ones.
 Turning Kids off retains policies and pauses correction. Turning it back on
 restores the last applied snapshots. New libraries remain excluded until reviewed;

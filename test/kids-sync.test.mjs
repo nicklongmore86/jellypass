@@ -19,6 +19,7 @@ async function fixture(t, policy = original()) {
   const users = { kid: structuredClone(policy), second: original() };
   const client = {
     getServerVersion: async () => '12.4.0',
+    getUsers: async () => Object.entries(users).map(([Id, Policy]) => ({ Id, Name: Id, Policy })),
     getUser: async id => ({ Id: id, Name: '<img src=x>', Policy: structuredClone(users[id]) }),
     fetchKidsSurvey: async () => ({ libraries, ratings: [{ Name: 'PG', Value: 10 }] }),
     getVirtualFolders: async () => libraries.map(l => ({ ItemId: l.id, Name: l.name })),
@@ -217,11 +218,18 @@ it('ON and ticks skip removed Kids profiles while their baseline remains releasa
   const reloaded = new GrantStore(f.file); await reloaded.load(); t.after(() => reloaded.close()); assert.ok(reloaded.getKidsPolicies().kid);
   await f.service.kidsProfileAction('kid', 'release'); assert.deepEqual(f.store.getKidsPolicies(), {});
 });
-it('prunes retained state only for a confirmed Jellyfin 404, not an offline user', async t => {
+it('prunes a genuinely deleted user only after two healthy list-confirmed ticks', async t => {
   const { JellyfinError } = await import('../dist/jellyfin.js');
-  const f = await fixture(t); await f.service.applyKidsSync('house'); await f.store.deleteGroup('house');
+  const f = await fixture(t); await f.service.applyKidsSync('house');
+  await f.store.upsertGroup({ id: 'other', name: 'Other', userIds: ['second'] }); await f.store.deleteGroup('house');
+  assert.ok(f.service.kidsWarnings().some(w => /no household/.test(w.explanation)));
   f.client.getUser = async () => { throw new Error('offline'); }; await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid);
-  f.client.getUser = async () => { throw new JellyfinError('gone', 404); }; await f.service.reconcileKidsPolicies(); assert.deepEqual(f.store.getKidsPolicies(), {});
+  f.client.getUser = async () => { throw new JellyfinError('gone', 404); };
+  f.client.getUsers = async () => [{ Id: 'SECOND', Name: 'Second', Policy: {} }];
+  await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid);
+  await assert.rejects(f.service.kidsProfileAction('kid', 'release'), /gone/); assert.ok(f.store.getKidsPolicies().kid);
+  await f.service.reconcileKidsPolicies(undefined, true); assert.ok(f.store.getKidsPolicies().kid);
+  await f.service.reconcileKidsPolicies(); assert.deepEqual(f.store.getKidsPolicies(), {});
 });
 it('unchanged tighter drift retains detectedAt and does not save grants.json', async t => {
   const f = await fixture(t); await f.service.applyKidsSync('house'); f.users.kid.MaxParentalRating = 7;
@@ -286,6 +294,8 @@ it('root refusals use 409 and per-profile conflicts preserve their status; detac
   await f.store.setHouseholdKids('house', { enabled: false }, { kind: 'root' });
   assert.equal((await call('/v1/groups/house/kids/sync/apply')).status, 409);
   assert.equal((await call('/v1/kids/profiles/kid/drift/reapply')).status, 409);
+  await f.store.setHouseholdKids('house', { profileIds: [] }, { kind: 'root' });
+  for (const action of ['reapply', 'adopt']) { const answer = await call('/v1/kids/profiles/kid/drift/' + action); assert.equal(answer.status, 409); assert.equal(answer.body.code, 'kids_profile_removed'); }
   await f.store.deleteGroup('house'); const global = await call('/v1/kids/status', 'GET'); assert.equal(global.status, 200); assert.equal(global.body.profiles[0].notInHousehold, true);
   assert.equal((await call('/v1/kids/profiles/kid/release')).status, 200);
 });
@@ -303,4 +313,64 @@ it('invalid live unrated values cannot corrupt adopted or reconciled state', asy
   await assert.rejects(f.service.kidsProfileAction('kid', 'adopt'), /invalid/);
   await f.service.reconcileKidsPolicies();
   assert.equal(f.writes.length, n); assert.equal(await readFile(f.file, 'utf8'), before);
+});
+
+it('all-404 misconfiguration never prunes baselines without a healthy corroborating user list', async t => {
+  const { JellyfinError } = await import('../dist/jellyfin.js');
+  const f = await fixture(t); await f.store.setHouseholdKids('house', { profileIds: ['kid', 'second'] }, { kind: 'root' }); await f.service.applyKidsSync('house');
+  const before = f.store.getKidsPolicies();
+  f.client.getUser = async () => { throw new JellyfinError('misrouted', 404); };
+  for (const getUsers of [async () => { throw new JellyfinError('wrong prefix', 404); }, async () => [], async () => [{ Id: 'stranger', Policy: {} }], async () => [{ Id: 'kid', Policy: {} }, { Id: 'second', Policy: {} }]]) {
+    f.client.getUsers = getUsers;
+    await f.service.reconcileKidsPolicies(); await f.service.reconcileKidsPolicies();
+    assert.deepEqual(f.store.getKidsPolicies(), before);
+    assert.ok(f.service.kidsWarnings().some(w => /independently confirmed/.test(w.explanation)));
+  }
+});
+it('failed or contradictory deletion confirmation resets the two-tick evidence', async t => {
+  const { JellyfinError } = await import('../dist/jellyfin.js');
+  const f = await fixture(t); await f.service.applyKidsSync('house'); const getUser = f.client.getUser;
+  f.client.getUser = async () => { throw new JellyfinError('gone', 404); };
+  f.client.getUsers = async () => [{ Id: 'second', Policy: {} }];
+  await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid);
+  f.client.getUsers = async () => []; await f.service.reconcileKidsPolicies();
+  f.client.getUsers = async () => [{ Id: 'second', Policy: {} }]; await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid);
+  f.client.getUser = getUser; await f.service.reconcileKidsPolicies();
+  f.client.getUser = async () => { throw new JellyfinError('gone', 404); }; await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid);
+  await f.service.reconcileKidsPolicies(); assert.equal(f.store.getKidsPolicies().kid, undefined);
+});
+for (const version of ['10.11', '10.11.11', '12.4.0', '13.0.0', '10.10.99', 'future', '13.0-preview']) {
+  it(`sub-score support is numeric or positively evidenced for ${version}`, async t => {
+    const f = await fixture(t); f.client.getServerVersion = async () => version;
+    f.client.getUsers = async () => [{ Id: 'second', Policy: {} }];
+    const restrictions = f.service.getKidsRestrictions('house'); restrictions.maxParentalRating.subScore = 3;
+    await f.service.saveKidsRestrictions('house', restrictions);
+    const knownNumeric = ['10.11', '10.11.11', '12.4.0', '13.0.0'].includes(version);
+    const preview = (await f.service.previewKidsSync('house')).profiles[0];
+    const applied = (await f.service.applyKidsSync('house')).profiles[0];
+    assert.equal(applied.ok, knownNumeric); assert.equal(preview.ok, knownNumeric);
+    if (knownNumeric) assert.equal(f.users.kid.MaxParentalSubRating, 3);
+    else { assert.equal(applied.status, 409); assert.match(applied.error, /sub-rating support is not confirmed/); assert.equal(f.writes.length, 0); assert.deepEqual(f.store.getKidsPolicies(), {}); }
+  });
+}
+it('an unparseable version can confirm support through another user policy without unconditional writes', async t => {
+  const f = await fixture(t); f.client.getServerVersion = async () => 'future';
+  f.client.getUsers = async () => [{ Id: 'second', Policy: { MaxParentalSubRating: null } }];
+  const r = f.service.getKidsRestrictions('house'); r.maxParentalRating.subScore = 3; await f.service.saveKidsRestrictions('house', r);
+  assert.equal((await f.service.applyKidsSync('house')).profiles[0].ok, true); assert.equal(f.users.kid.MaxParentalSubRating, 3);
+  f.client.getUsers = async () => [{ Id: 'second', Policy: {} }];
+  r.maxParentalRating.subScore = null; await f.service.saveKidsRestrictions('house', r); await f.service.applyKidsSync('house');
+  assert.equal(Object.hasOwn(f.writes.at(-1), 'MaxParentalSubRating'), false);
+});
+it('removed Kids profiles reject Re-apply and Adopt and clear drift on removal, membership changes, and reload', async t => {
+  const f = await fixture(t); await f.service.applyKidsSync('house'); f.users.kid.MaxParentalRating = 7; await f.service.reconcileKidsPolicies();
+  assert.ok(f.store.getKidsPolicies().kid.drift);
+  await f.store.setHouseholdKids('house', { profileIds: [] }, { kind: 'root' }); assert.equal(f.store.getKidsPolicies().kid.drift, undefined);
+  const n = f.writes.length;
+  for (const action of ['reapply', 'adopt']) await assert.rejects(f.service.kidsProfileAction('kid', action), e => e.code === 'kids_profile_removed');
+  assert.equal(f.writes.length, n);
+  await f.store.setHouseholdKids('house', { profileIds: ['kid'] }, { kind: 'root' }); await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid.drift);
+  await f.store.upsertGroup({ id: 'house', name: 'House', userIds: ['second'] }); assert.equal(f.store.getKidsPolicies().kid.drift, undefined);
+  const raw = JSON.parse(await readFile(f.file, 'utf8')); raw.kidsProfilePolicies.kid.drift = { fields: ['MaxParentalRating'], looser: false, detectedAt: new Date().toISOString() }; await writeFile(f.file, JSON.stringify(raw));
+  const reload = new GrantStore(f.file); await reload.load(); t.after(() => reload.close()); assert.equal(reload.getKidsPolicies().kid.drift, undefined);
 });

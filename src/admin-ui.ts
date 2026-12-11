@@ -784,8 +784,8 @@ export const ADMIN_APP_JS = `
         const row = node('div', {}, [node('strong', { text: name }), node('p', { text })]);
         const profileBase = '/v1/kids/profiles/' + encodeURIComponent(profile.userId);
         if (profile.appliedRevision !== null && profile.appliedRevision !== undefined) row.append(action('Release', profileBase + '/release', 'Restore this profile’s original restrictions?'));
-        if (profile.appliedRevision === 0 && !profile.removedFromKids) row.append(action('Retry apply', profileBase + '/drift/reapply'));
-        if (profile.drift) row.append(node('p', { text: 'Drift: ' + profile.drift.fields.join(', ') }), action('Re-apply', profileBase + '/drift/reapply'), action('Adopt', profileBase + '/drift/adopt'));
+        if (profile.appliedRevision === 0 && !profile.removedFromKids) row.append(action('Retry apply', profileBase + '/drift/reapply', 'Apply the current restrictions to this Kids profile?'));
+        if (profile.drift && !profile.removedFromKids) row.append(node('p', { text: 'Drift: ' + profile.drift.fields.join(', ') }), action('Re-apply', profileBase + '/drift/reapply'), action('Adopt', profileBase + '/drift/adopt'));
         panel.append(row);
       });
       status.libraryNotices.forEach(notice => {

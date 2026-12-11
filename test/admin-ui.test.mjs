@@ -2166,7 +2166,7 @@ it('Kids restrictions imports a non-admin user and retains its reviewed library 
 
 it('Kids Status renders literal names, previews diffs, confirms writes and offers drift and library actions', async () => {
   const literal = '<img src=x onerror=alert(1)>';
-  const status = { enabled: true, profiles: [{ userId: 'kid', appliedRevision: 1, pendingChanges: true, neverApplied: false, removedFromKids: true, drift: { fields: ['MaxParentalRating'] } }, { userId: 'new', neverApplied: true }], libraryNotices: [{ id: 'new-lib', name: literal }] };
+  const status = { enabled: true, profiles: [{ userId: 'kid', appliedRevision: 1, pendingChanges: true, neverApplied: false, removedFromKids: false, drift: { fields: ['MaxParentalRating'] } }, { userId: 'removed', appliedRevision: 1, removedFromKids: true }, { userId: 'new', neverApplied: true }], libraryNotices: [{ id: 'new-lib', name: literal }] };
   const sent = [];
   const page = adminPage((path, init) => {
     if (path === '/v1/groups') return { status: 200, body: { groups: [{ id: 'grove', name: 'Grove', userIds: ['kid'], kids: { enabled: true, profiles: 1, devices: 0 } }] } };
@@ -2221,4 +2221,25 @@ it('Kids previews and apply surface per-profile and count errors as literal text
   const click = async text => { [...panel.querySelectorAll('button')].find(b => b.textContent === text).dispatchEvent(new page.window.Event('click')); await page.settle(); };
   await click('Preview'); assert.ok(panel.textContent.includes(literal)); assert.equal(panel.querySelector('img'), null);
   await click('Apply'); await page.accept('confirm-dialog'); assert.ok(panel.textContent.includes(literal)); assert.match(panel.textContent, /Counts unavailable/); assert.equal(panel.querySelector('img'), null);
+});
+
+it('Retry apply uses the Apply confirmation dialog and sends nothing until accepted', async () => {
+  const writes = [];
+  const page = adminPage((path, init) => {
+    if (path === '/v1/kids/status') return { status: 200, body: { enabled: true, profiles: [{ userId: 'pending', appliedRevision: 0, neverApplied: true, removedFromKids: false }], libraryNotices: [] } };
+    if (init?.method === 'POST' && path === '/v1/kids/profiles/pending/drift/reapply') { writes.push(path); return { status: 200, body: {} }; }
+    return DATA[path];
+  });
+  await page.settle(); page.click('kids-policy-status'); await page.settle();
+  const panel = page.document.getElementById('kids-status-panel');
+  const retry = () => [...panel.querySelectorAll('button')].find(b => b.textContent === 'Retry apply').dispatchEvent(new page.window.Event('click'));
+  retry(); await page.settle(); assert.equal(page.open('confirm-dialog'), true); assert.equal(writes.length, 0);
+  page.escape('confirm-dialog'); await page.settle(); assert.equal(writes.length, 0);
+  retry(); await page.settle(); await page.accept('confirm-dialog'); assert.equal(writes.length, 1);
+});
+it('removed Kids profiles offer Release without Re-apply or Adopt even for stale drift data', async () => {
+  const page = adminPage(path => path === '/v1/kids/status' ? { status: 200, body: { enabled: false, profiles: [{ userId: 'removed', appliedRevision: 1, removedFromKids: true, drift: { fields: ['MaxParentalRating'] } }], libraryNotices: [] } } : DATA[path]);
+  await page.settle(); page.click('kids-policy-status'); await page.settle();
+  const buttons = [...page.document.getElementById('kids-status-panel').querySelectorAll('button')].map(b => b.textContent);
+  assert.ok(buttons.includes('Release')); assert.equal(buttons.includes('Re-apply'), false); assert.equal(buttons.includes('Adopt'), false);
 });

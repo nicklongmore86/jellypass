@@ -54,7 +54,11 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     await client.updatePolicy(user.Id, { ...unlimited, MaxParentalRating: 7, MaxParentalSubRating: 3 });
     const limited = (await client.getUser(user.Id)).Policy;
     console.log('KIDS_READBACK ' + JSON.stringify({ version: process.env.JELLYFIN_REAL_VERSION, nullRating: Object.hasOwn(unlimited, 'MaxParentalRating') ? unlimited.MaxParentalRating : 'omitted', nullSubRating: Object.hasOwn(unlimited, 'MaxParentalSubRating') ? unlimited.MaxParentalSubRating : 'omitted', nonNullSubRating: Object.hasOwn(limited, 'MaxParentalSubRating') ? limited.MaxParentalSubRating : 'omitted', folders: { preservesDashedUppercase: unlimited.EnabledFolders[0] === dashed, lowercase: unlimited.EnabledFolders[0] === unlimited.EnabledFolders[0].toLowerCase(), dashed: unlimited.EnabledFolders[0].includes('-') } }));
-    assert.equal(unlimited.MaxParentalRating ?? null, null);
+    assert.equal(Object.hasOwn(unlimited, 'MaxParentalRating'), false);
+    assert.equal(Object.hasOwn(unlimited, 'MaxParentalSubRating'), false);
+    assert.equal(limited.MaxParentalSubRating, 3);
+    assert.deepEqual(unlimited.EnabledFolders, [id.toLowerCase()]);
+    assert.equal(unlimited.EnabledFolders[0].includes('-'), false);
     assert.equal(limited.MaxParentalRating, 7);
   });
 
