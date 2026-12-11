@@ -172,7 +172,7 @@ and nowhere else (on the administrator host they do not exist). The
 
 | Method | Path | Answer |
 | --- | --- | --- |
-| `GET` | `/jellypass/app/v1/me` | `{"name", "household", "apiVersion"}`: the caller's Jellyfin display name and household name, and the revision of the `v1` API the server speaks (an integer, `6` today; it goes up by one with each release that adds a field or endpoint, and never down). `v1` only ever gains fields and endpoints: a breaking change would be `/jellypass/app/v2`. |
+| `GET` | `/jellypass/app/v1/me` | `{"name", "household", "apiVersion", "kids"}`: the caller's Jellyfin display name and household name, the revision of the `v1` API the server speaks (an integer, `7` today; it goes up by one with each release that adds a field or endpoint, and never down), and Kids mode as it applies to the call (`{"profile", "device"}`: the caller is a kids profile, the device is bound; both false while Kids mode is off; since `7`). `v1` only ever gains fields and endpoints: a breaking change would be `/jellypass/app/v2`. |
 | `GET` | `/jellypass/app/v1/search?q=...&page=N` | A page of title cards. `q` is 1 to 100 characters; `page` 1 to 500, default 1. |
 | `GET` | `/jellypass/app/v1/discover/{list}?page=N` | A page of title cards; `list` is `trending`, `trending-movies`, `trending-tv`, `popular-movies`, `popular-tv`, `new-movies` (films that opened in US theatres in the last 60 days), `upcoming` (upcoming movies), `upcoming-tv` (upcoming series), `top-movies` or `top-tv` (TMDB's top rated). |
 | `GET` | `/jellypass/app/v1/discover/sources` | The streaming services (networks) and studios the app offers, with their TMDB logos; no TMDB call. |
@@ -266,7 +266,22 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   (`me`, `search`, `discover`, `movie`, `tv`, `season`, `get`, `requests`,
   `cancel`, `hide`, `unhide`, `hidden`, `unknown`) and outcome (`ok`,
   `unauthorized`, `rate_limited`, `invalid`, `not_found`, `hidden_limit`,
-  `unavailable`); no label names a title.
+  `unavailable`, `kids_restricted`); no label names a title.
+- **Kids mode.** While a household's Kids mode is on, its kids profiles get
+  `403 {"error":"kids_restricted"}` from Get this, search and Discover. On a
+  device bound to it, only kids profiles are listed, sign in, and are
+  accepted, on HTTP and on the WebSocket. A request is on a bound device if
+  any DeviceId it carries is bound: every `DeviceId` field of every
+  `Authorization` and `X-Emby-Authorization` line, `X-Emby-Device-Id`, and
+  every `deviceId` query parameter. A request with no DeviceId is judged by
+  its token alone. A Jellyfin administrator is never a kids profile: one
+  promoted after being chosen drops out within 10 seconds (and out of the
+  saved kids profiles, with a warning in the log), and while Jellyfin cannot
+  list its users a bound device accepts no one (turning Kids mode off needs
+  no Jellyfin). Only a request from a bound device waits for that list;
+  sign-out works for every member and never waits for it. `jfa_kids_refusals_total{path}` counts what Kids mode refused
+  (`sign_in`, `token`, `websocket`, `app_get_this`, `app_search`,
+  `app_discover`).
 
 #### Get this
 

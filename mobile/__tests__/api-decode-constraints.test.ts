@@ -64,6 +64,8 @@ const LENIENT: Record<string, (decoded: unknown, path: Path) => void> = {
   'CoarseStatus enum': (decoded, path) => expect(at(decoded, path)).toBe('requested'),
   // "a missing apiVersion is revision 0"
   'Me required apiVersion': (decoded) => expect((decoded as Json).apiVersion).toBe(0),
+  // `kids` on /me, added in apiVersion 7: "absent from an older server, which a client reads as Kids mode unavailable".
+  'Me required kids': (decoded) => expect((decoded as Json).kids).toBeNull(),
   // Request fields added in apiVersion 2: a server before it sends neither (and has no cancel).
   'Request required cancellable': (decoded, path) => expect(at(decoded, path)).toBe(false),
   'Request required requestedOn': (decoded, path) => expect(at(decoded, path)).toBeNull(),

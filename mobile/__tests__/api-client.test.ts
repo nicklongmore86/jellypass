@@ -191,7 +191,15 @@ describe('decoding, lenient only where the contract says', () => {
 
   it('reads a /me without apiVersion as revision 0 (3.1.1 and earlier)', async () => {
     const { api } = clientWith(() => answer(200, { name: 'Synthetic Member', household: 'Synthetic Household' }));
-    expect(await api.me()).toEqual({ name: 'Synthetic Member', household: 'Synthetic Household', apiVersion: 0 });
+    expect(await api.me()).toEqual({ name: 'Synthetic Member', household: 'Synthetic Household', apiVersion: 0, kids: null });
+  });
+
+  it('reads a /me without kids as Kids mode unavailable (before apiVersion 7), and decodes it when sent', async () => {
+    const older = clientWith(() => answer(200, { name: 'Synthetic Member', household: 'Synthetic Household', apiVersion: 6 }));
+    expect(await older.api.me()).toEqual({ name: 'Synthetic Member', household: 'Synthetic Household', apiVersion: 6, kids: null });
+    const kids = { profile: true, device: false };
+    const current = clientWith(() => answer(200, { name: 'Synthetic Member', household: 'Synthetic Household', apiVersion: 7, kids }));
+    expect((await current.api.me()).kids).toEqual(kids);
   });
 
   it('reads a card or title without hidden as not hidden (before apiVersion 3)', async () => {

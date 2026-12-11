@@ -227,6 +227,48 @@ export interface GrantState {
    * a 4.0.0 build without it keeps the field as it is without reading it.
    */
   appHiddenTitles?: Record<string, Record<string, AppHiddenTitles>>;
+  /**
+   * Each household's Kids mode (see HouseholdKids), by household (group) ID. Its own top-level map, never a field of
+   * AccessGroup (upsertGroup rebuilds a group from a fixed field list). Removed with the household; a member who leaves
+   * leaves its kids profiles. Additive in 9: a 4.6.0 build keeps the field as it is without reading it.
+   */
+  householdKids?: Record<string, HouseholdKids>;
+}
+
+/** Who changed Kids mode. Only root (the admin listener) for now; a union so household managers can be added later. */
+export type KidsActor = { kind: 'root' };
+
+/**
+ * A household's Kids mode. While `enabled`, a request to the household's address from a bound device (any DeviceId it
+ * carries is one of `devices`) is scoped to `profileIds` alone: its profile picker, sign-in, tokens and app API. Turned
+ * off, bindings are ignored and everything here is kept.
+ */
+export interface HouseholdKids {
+  enabled: boolean;
+  /** The kids profiles: members of the household, never a Jellyfin administrator, in at most one household's set. */
+  profileIds: string[];
+  /** What a device that is not bound sees: every profile. `'kids_only'` is reserved for later. */
+  unknownDevices: 'all_profiles';
+  /** The bound devices, by binding ID. */
+  devices: Record<string, KidsDeviceBinding>;
+  updatedAt: string;
+  updatedBy: KidsActor;
+}
+
+/** A device bound to a household's Kids mode. */
+export interface KidsDeviceBinding {
+  id: string;
+  /** The client's own DeviceId, as it sends it (needed to sign the device out at Jellyfin). Never logged raw. */
+  deviceId: string;
+  scope: 'kids';
+  label: string;
+  client: string;
+  deviceName: string;
+  appVersion: string;
+  method: 'pairing_code' | 'this_device' | 'recent_device';
+  boundAt: string;
+  boundBy: KidsActor;
+  replaces?: string;
 }
 
 /**

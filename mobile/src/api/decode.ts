@@ -24,6 +24,7 @@ import {
   type HouseholdState,
   type MediaType,
   type Me,
+  type MeKids,
   type Movie,
   type Network,
   type Page,
@@ -193,7 +194,14 @@ export function decodeMe(value: unknown): Me {
     household: string(record, 'household', '$'),
     // Missing before the server sent it: revision 0. Sent, it is 1 or more.
     apiVersion: revision === undefined ? 0 : integer(record, 'apiVersion', '$', { min: 1 }),
+    // Added in apiVersion 7: a server before it sends none, which is Kids mode unavailable.
+    kids: field(record, 'kids') === undefined ? null : decodeMeKids(field(record, 'kids'), '$.kids'),
   };
+}
+
+function decodeMeKids(value: unknown, path: string): MeKids {
+  const record = object(value, path);
+  return { profile: boolean(record, 'profile', path), device: boolean(record, 'device', path) };
 }
 
 function card(record: Fields, path: string, context: DecodeContext, tmdbId: Range): Card {

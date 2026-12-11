@@ -21,6 +21,33 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Kids mode** (first part): each household can turn on Kids mode on the
+  administrator site (a **Kids mode** switch and a **Kids mode…** dialog on the
+  group card). Pick the household's kids profiles, then bind a device from
+  the household's recently used devices. While Kids mode is on, a bound
+  device lists and signs in only the kids profiles on the household's
+  address: a grown-up's name is refused there exactly like an unknown name,
+  and a grown-up's token used with that device's DeviceId is refused (401) on
+  HTTP and on the WebSocket. Any bound DeviceId binds the request: every
+  `DeviceId` in every `Authorization` and `X-Emby-Authorization` line,
+  `X-Emby-Device-Id`, and the `deviceId` query parameter. A Jellyfin
+  administrator is never a kids profile, even one promoted after being
+  chosen. Binding a device that a grown-up used last
+  signs that session out at Jellyfin (`DELETE /Devices?id=`). Turning Kids
+  mode off ignores bindings and keeps all the configuration. Sign-out works
+  for every member on every device. Kids profiles get no Get this, search or
+  Discover in the household app (`403 {"error":"kids_restricted"}`).
+  Administrator API: `GET|PUT /v1/groups/{id}/kids`,
+  `GET /v1/groups/{id}/kids/recent-devices`, `POST /v1/groups/{id}/kids/devices`
+  and `DELETE /v1/groups/{id}/kids/devices/{bindingId}?signOut=`.
+  `GET /v1/groups` lists each group's `kids` summary. New metric
+  `jfa_kids_refusals_total{path}`. The state file stays schema 9, with a
+  new top-level `householdKids` map that 4.6.0 keeps without reading it.
+- The household app API's `GET /me` gains `kids: { profile, device }`, and
+  `apiVersion` is now 7.
+
 ### Changed
 
 - My requests' status filter "Couldn't get this" is now **"Failed"** in the

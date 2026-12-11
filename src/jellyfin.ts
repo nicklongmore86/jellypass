@@ -11,6 +11,18 @@ interface JellyfinAuthenticationResult {
   AccessToken?: string;
 }
 
+/** A device as Jellyfin's admin `GET /Devices` lists it (only the fields JellyPass reads). */
+export interface JellyfinDevice {
+  /** The client's DeviceId. */
+  Id: string;
+  Name?: string;
+  AppName?: string;
+  AppVersion?: string;
+  LastUserId?: string;
+  LastUserName?: string;
+  DateLastActivity?: string;
+}
+
 export class JellyfinError extends Error {
   public constructor(
     message: string,
@@ -40,8 +52,9 @@ export class JellyfinClient {
     return version.trim();
   }
 
-  public getUsers(): Promise<JellyfinUser[]> {
-    return this.#request<JellyfinUser[]>('/Users');
+  /** Every Jellyfin user; `signal` aborts the request (as does the 15-second timeout every request has). */
+  public getUsers(signal?: AbortSignal): Promise<JellyfinUser[]> {
+    return this.#request<JellyfinUser[]>('/Users', signal ? { signal } : {});
   }
 
   /** One user, read with JellyPass's API key; a user Jellyfin does not have throws a JellyfinError with status 404. */
@@ -349,10 +362,38 @@ export class JellyfinClient {
     });
   }
 
+  /** Every device Jellyfin knows (admin `GET /Devices`): its DeviceId, client and the user who last used it. */
+  public async getDevices(): Promise<JellyfinDevice[]> {
+    const answer = await this.#request<{ Items?: unknown } | undefined>('/Devices');
+    if (!Array.isArray(answer?.Items)) throw new JellyfinError('Jellyfin GET /Devices returned no Items', 502);
+    return answer.Items.filter((device): device is JellyfinDevice => Boolean(device) && typeof device === 'object' && typeof (device as JellyfinDevice).Id === 'string');
+  }
+
+  /**
+   * Deletes a device (admin `DELETE /Devices?id=`), which signs out every session Jellyfin has for it and revokes its
+   * tokens. Returns false when Jellyfin has no such device, so there was nothing to sign out: 10.11 answers that 404,
+   * 12 answers it 400, which counts as no such device only once `GET /Devices` confirms it is not listed.
+   */
+  public async deleteDevice(deviceId: string): Promise<boolean> {
+    try {
+      await this.#request(`/Devices?${new URLSearchParams({ id: deviceId }).toString()}`, { method: 'DELETE' });
+      return true;
+    } catch (error) {
+      if (error instanceof JellyfinError && error.status === 404) return false;
+      if (error instanceof JellyfinError && error.status === 400) {
+        const listed = await this.getDevices().then((devices) => devices.some((device) => device.Id === deviceId), () => true);
+        if (!listed) return false;
+      }
+      // Its message would name the DeviceId, which is never logged raw.
+      if (error instanceof JellyfinError) throw new JellyfinError(`Jellyfin DELETE /Devices returned ${error.status}`, error.status);
+      throw error;
+    }
+  }
+
   async #request<T = unknown>(pathname: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(`${this.#baseUrl}${pathname}`, {
       ...init,
-      signal: AbortSignal.timeout(15_000),
+      signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
       headers: {
         Accept: 'application/json',
         Authorization: this.#authorization,

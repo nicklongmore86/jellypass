@@ -15,6 +15,7 @@ import { HouseholdAddresses, HouseholdAddressError, normalizeEntry } from './hou
 import { HouseholdGateway } from './household-gateway.js';
 import type { HouseholdRequests } from './household-requests.js';
 import { writeWhole } from './html-response.js';
+import type { KidsAdmin } from './kids-admin.js';
 import { UNKNOWN_VERSION_MESSAGE, UNTESTED_VERSION_MESSAGE, VersionConfirmationError, type HouseholdDecision, type JellyfinVersionGate } from './jellyfin-version.js';
 import { RECENT_REQUESTS_LIMIT } from './seerr.js';
 import { PermissionsReadOnlyError, SeerrPermissionsError, permissionsChange, type SeerrPermissions } from './seerr-permissions.js';
@@ -113,6 +114,11 @@ export interface ServerOptions {
    * only. Never on the member listener. Without it those paths are 404.
    */
   setup?: SetupWizard;
+  /**
+   * Kids mode (kids-admin.ts): household hosts scope requests from bound devices to the kids profiles, and root manages
+   * it at /v1/groups/{id}/kids on the admin listener. Without it, no request is scoped and those paths are 404.
+   */
+  kids?: Pick<KidsAdmin, 'scope' | 'seen' | 'refused' | 'renderMetrics' | 'summary' | 'get' | 'update' | 'recentDevices' | 'bindRecentDevice' | 'unbind'>;
 }
 
 export interface JellyPassServer extends Server {
@@ -156,6 +162,7 @@ export function makeServers(
         memberIds: (householdId) => service.getHouseholdMemberIds(householdId),
         isPasswordless: (userId) => service.isPasswordless(userId),
         users: () => service.listJellyfinUsers(),
+        ...(options.kids ? { kids: options.kids } : {}),
         ...(options.householdApp ? {
           appAssets: AppAssets.load(),
           app: new HouseholdApp({
@@ -327,7 +334,7 @@ export function makeServers(
 
       if (request.method === 'GET' && url.pathname === '/v1/webhooks/status') return json(response, 200, service.webhookStatus());
       if (request.method === 'GET' && url.pathname === '/metrics') {
-        return text(response, 200, service.renderMetrics() + (jellyfinVersion?.renderMetrics() ?? ''), 'text/plain; version=0.0.4; charset=utf-8');
+        return text(response, 200, service.renderMetrics() + (jellyfinVersion?.renderMetrics() ?? '') + (options?.kids?.renderMetrics() ?? ''), 'text/plain; version=0.0.4; charset=utf-8');
       }
       if (url.pathname === '/v1/jellyfin/version' || url.pathname === '/v1/jellyfin/version/confirmation') {
         if (request.method === 'GET' && url.pathname === '/v1/jellyfin/version') {
@@ -433,6 +440,7 @@ export function makeServers(
             ...(householdUrl ? { householdUrl } : {}),
             // Every address that selects the household, the canonical one first (shown where householdUrl is).
             ...(householdGateway ? { householdAddresses: [origin, ...aliases, legacy].filter((address) => address !== undefined) } : {}),
+            ...(options?.kids ? { kids: options.kids.summary(group.id) } : {}),
           };
         }) });
       }
@@ -442,6 +450,7 @@ export function makeServers(
         const group = await service.setHouseholdFeatures(validId(segments[2], 'groupId'), { ...(typeof body.appEnabled === 'boolean' ? { appEnabled: body.appEnabled } : {}), ...(typeof body.tvAddonEnabled === 'boolean' ? { tvAddonEnabled: body.tvAddonEnabled } : {}) });
         return json(response, 200, { status: 'saved', group: { ...group, ...tvAddonLock() } });
       }
+      if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'kids' && await kidsRoute(request, response, url, segments, options?.kids)) return;
       if (segments.length === 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'addresses') {
         if (request.method === 'GET') {
           const groupId = validId(segments[2], 'groupId').toLowerCase();
@@ -661,6 +670,48 @@ export function makeServers(
     admin: Object.assign(admin, { closeWebSockets: async () => 0 }),
     member: Object.assign(member, { closeWebSockets: () => householdGateway.closeWebSockets() }),
   };
+}
+
+/**
+ * Root's Kids mode API (see KidsAdmin), on the admin listener: `GET|PUT /v1/groups/{id}/kids`,
+ * `GET /v1/groups/{id}/kids/recent-devices`, `POST /v1/groups/{id}/kids/devices` (bind a recent device) and
+ * `DELETE /v1/groups/{id}/kids/devices/{bindingId}?signOut=`. True when it answered; any other path under it is left to
+ * the routes after it.
+ */
+async function kidsRoute(request: IncomingMessage, response: ServerResponse, url: URL, segments: string[], kids: ServerOptions['kids']): Promise<boolean> {
+  const rest = segments.slice(4).join('/');
+  const method = request.method ?? 'GET';
+  const known = (rest === '' && (method === 'GET' || method === 'PUT'))
+    || (rest === 'recent-devices' && method === 'GET')
+    || (rest === 'devices' && method === 'POST')
+    || (segments.length === 6 && segments[4] === 'devices' && method === 'DELETE');
+  if (!known) return false;
+  if (!kids) {
+    json(response, 404, { error: 'kids_not_configured' });
+    return true;
+  }
+  const groupId = validId(segments[2], 'groupId').toLowerCase();
+  if (rest === '' && method === 'GET') {
+    json(response, 200, await kids.get(groupId));
+  } else if (rest === '' && method === 'PUT') {
+    const body = recordBody(await readJson(request));
+    if (!Object.keys(body).length || Object.keys(body).some((key) => key !== 'enabled' && key !== 'profileIds')) throw new Error('body must contain enabled and/or profileIds');
+    if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new Error('enabled must be a boolean');
+    const profileIds = body.profileIds === undefined ? undefined : stringArray(body.profileIds, 'profileIds').map((id) => validId(id, 'profileId'));
+    json(response, 200, { status: 'saved', kids: await kids.update(groupId, { ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}), ...(profileIds ? { profileIds } : {}) }) });
+  } else if (rest === 'recent-devices') {
+    json(response, 200, await kids.recentDevices(groupId));
+  } else if (rest === 'devices') {
+    const body = recordBody(await readJson(request));
+    if (Object.keys(body).some((key) => key !== 'recentDevice' && key !== 'label')) throw new Error('body must contain only recentDevice and label');
+    json(response, 200, { status: 'bound', ...await kids.bindRecentDevice(groupId, { key: nonEmptyString(body.recentDevice, 'recentDevice'), label: nonEmptyString(body.label, 'label') }) });
+  } else {
+    requireJsonIfBody(request);
+    const signOut = url.searchParams.get('signOut');
+    if (signOut !== null && signOut !== 'true' && signOut !== 'false') throw new Error('signOut must be true or false');
+    json(response, 200, { status: 'unbound', ...await kids.unbind(groupId, validId(segments[5], 'bindingId'), signOut === 'true') });
+  }
+  return true;
 }
 
 const SETUP_STEPS = new Set(['jellyfin', 'seerr', 'secrets', 'webhook', 'tmdb', 'backfill', 'household', 'finish']);

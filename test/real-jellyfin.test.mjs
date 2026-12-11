@@ -116,6 +116,29 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     await assert.rejects(client.getUser(randomUUID().replaceAll('-', '')), (error) => error.status === 404);
   });
 
+  it('lists a device with the user who last used it, and signs its session out when Kids mode deletes it (DELETE /Devices?id=)', async () => {
+    // As JellyPass runs: with an API key, not a user's token.
+    await request(baseUrl, '/Auth/Keys?app=jfa-kids-test', { method: 'POST', token: fixture.token });
+    const apiKey = (await request(baseUrl, '/Auth/Keys', { token: fixture.token })).Items.find((key) => key.AppName === 'jfa-kids-test').AccessToken;
+    const keyed = new JellyfinClient(baseUrl, apiKey);
+    const deviceId = `jfa-kids-tv-${randomUUID()}`;
+    const signedIn = await request(baseUrl, '/Users/AuthenticateByName', {
+      method: 'POST',
+      authorization: `MediaBrowser Client="Jellyfin Tizen", Device="Living room TV", DeviceId="${deviceId}", Version="10.11.0"`,
+      body: { Username: 'Alice', Pw: '' },
+    });
+    const tv = `MediaBrowser Client="Jellyfin Tizen", Device="Living room TV", DeviceId="${deviceId}", Version="10.11.0", Token="${signedIn.AccessToken}"`;
+    assert.equal((await request(baseUrl, '/Users/Me', { authorization: tv })).Id, fixture.aliceId);
+    const listed = (await keyed.getDevices()).find((device) => device.Id === deviceId);
+    assert.ok(listed, 'GET /Devices lists the device');
+    assert.equal(listed.LastUserId.replaceAll('-', '').toLowerCase(), fixture.aliceId.replaceAll('-', '').toLowerCase());
+    assert.equal(await keyed.deleteDevice(deviceId), true);
+    await assert.rejects(request(baseUrl, '/Users/Me', { authorization: tv }), /returned 401/);
+    assert.equal((await keyed.getDevices()).some((device) => device.Id === deviceId), false);
+    // A device Jellyfin no longer has: nothing to sign out.
+    assert.equal(await keyed.deleteDevice(deviceId), false);
+  });
+
   it('grants and revokes access on Jellyfin for an HD Now Available webhook', async () => {
     const granted = await sendWebhook(server, available('real-17', 'Movie Request Now Available'));
     assert.equal(granted.status, 200, JSON.stringify(granted.body));
@@ -188,7 +211,7 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     const adminHost = await getWithHeaders(gateway.address().port, '/jellypass/app/', { Host: 'jellypass.example.test' });
     assert.notEqual(adminHost.status, 200);
     const me = await getWithHeaders(gateway.address().port, '/jellypass/app/v1/me', { ...host, Authorization: `MediaBrowser Token="${bob.AccessToken}"` });
-    assert.deepEqual(me.json(), { name: 'Bob', household: 'App House', apiVersion: 6 });
+    assert.deepEqual(me.json(), { name: 'Bob', household: 'App House', apiVersion: 7, kids: { profile: false, device: false } });
 
     const movie = async () => {
       const answer = await getWithHeaders(gateway.address().port, `/jellypass/app/v1/movie/${OWN_MOVIE}`, {
@@ -290,7 +313,7 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
 
     // The app then calls /me with that token, and nothing else, and is the household's member.
     const me = await getWithHeaders(port, '/jellypass/app/v1/me', { Host: host, Authorization: `MediaBrowser Token="${jellyfinToken(storage, origin)}"` });
-    assert.deepEqual(me.json(), { name: 'Bob', household: 'Sign-in House', apiVersion: 6 });
+    assert.deepEqual(me.json(), { name: 'Bob', household: 'Sign-in House', apiVersion: 7, kids: { profile: false, device: false } });
 
     // Another household's user, and the administrator, cannot sign in on this host; Jellyfin is never asked to.
     for (const name of ['Alice', 'admin']) {
@@ -354,7 +377,7 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     const result = await api.signIn('hilda', 'hilda-pass');
     assert.equal(same(result.userId), same(hilda.Id));
     const me = await getWithHeaders(port, '/jellypass/app/v1/me', { Host: host, Authorization: `MediaBrowser Token="${result.token}"` });
-    assert.deepEqual(me.json(), { name: 'Hilda', household: 'Hidden House', apiVersion: 6 });
+    assert.deepEqual(me.json(), { name: 'Hilda', household: 'Hidden House', apiVersion: 7, kids: { profile: false, device: false } });
     await api.signOut(result.token);
     assert.equal((await getWithHeaders(port, '/jellypass/app/v1/me', { Host: host, Authorization: `MediaBrowser Token="${result.token}"` })).status, 401);
 

@@ -10,6 +10,8 @@ import { NEVER_STORE, type AppAssets } from './app-assets.js';
 import { ClientIpResolver, normaliseIp } from './client-ip.js';
 import { DEFAULT_WS_IDLE_TIMEOUT_MS, DEFAULT_WS_UPSTREAM_IDLE_TIMEOUT_MS, type LogLevel } from './config.js';
 import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-response.js';
+import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
+import { authorizationFields, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
 import { AttemptCounter } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
@@ -122,6 +124,16 @@ export interface HouseholdGatewayOptions {
    * and every other path, is answered exactly as without it.
    */
   tvAddon?: { enabled: (householdId: string) => boolean; assets: TvAssets };
+  /**
+   * Kids mode (see kids-scope.ts and kids-admin.ts): the scope of each request from the DeviceIds it carries, where every
+   * membership check but sign-out's uses the scope's members; the devices each household's address sees; and the
+   * refusals Kids mode makes. Without it every request is scoped to every member, as before Kids mode existed.
+   */
+  kids?: {
+    scope(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): Promise<KidsScope>;
+    seen(householdId: string, device: SeenDevice): void;
+    refused(path: KidsRefusalPath): void;
+  };
 }
 
 /** Jellyfin's whole answer, as read by {@link HouseholdGateway.#sendWhole}. */
@@ -164,6 +176,7 @@ export class HouseholdGateway {
   readonly #app: HouseholdGatewayOptions['app'];
   readonly #appAssets: HouseholdGatewayOptions['appAssets'];
   readonly #tvAddon: HouseholdGatewayOptions['tvAddon'];
+  readonly #kids: HouseholdGatewayOptions['kids'];
   readonly #webSocketIdleTimeoutMs: number;
   readonly #webSocketUpstreamIdleTimeoutMs: number;
   readonly #debug: boolean;
@@ -191,6 +204,7 @@ export class HouseholdGateway {
     this.#app = options.app;
     this.#appAssets = options.app ? options.appAssets : undefined;
     this.#tvAddon = options.tvAddon;
+    this.#kids = options.kids;
   }
 
   /**
@@ -206,8 +220,8 @@ export class HouseholdGateway {
     // Every decision below is made on the route Jellyfin takes the path to, never on the path as spelled.
     const route = jellyfinRoute(request.url ?? '/');
     const appPath = route !== undefined && isAppRoute(route);
-    const memberIds = this.#memberIds(householdId);
-    if (!memberIds) {
+    const householdMemberIds = this.#memberIds(householdId);
+    if (!householdMemberIds) {
       // No CDN may keep any answer under /jellypass/app, this one included (see NEVER_STORE).
       writeJson(response, 404, { error: 'household_not_found' }, appPath ? NEVER_STORE : {});
       return;
@@ -219,6 +233,12 @@ export class HouseholdGateway {
       writeJson(response, 400, { error: 'invalid_request' }, NEVER_STORE);
       return;
     }
+    // Every membership check below but sign-out's uses the request's scope: on a device bound to the household's Kids
+    // mode, the kids profiles alone (see kids-scope.ts). Sign-out uses every member, so it never waits for the scope.
+    const scope = decision.kind === 'signOut'
+      ? kidsScope(householdMemberIds, undefined, [], [])
+      : await this.#scopeOf(request, requestUrl, householdId, householdMemberIds, true);
+    const memberIds = [...scope.effectiveMemberIds];
     // The Samsung app (another origin) reads the app API and the add-on's files on a household host the add-on is on for;
     // its preflight is answered here, before any token is looked at (see tv-cors.ts).
     if (tv && (decision.kind === 'app' || decision.kind === 'tvAsset')) {
@@ -236,6 +256,7 @@ export class HouseholdGateway {
         return;
       }
       if (!member) {
+        if (scope.deviceBound) await this.#countKidsRefusal(this.#credentials(request, requestUrl), householdMemberIds, 'token');
         writeJson(response, 401, NOT_A_MEMBER);
         return;
       }
@@ -247,7 +268,7 @@ export class HouseholdGateway {
         if (this.#appAssets?.serve(request, response, (request.url ?? '/').split('?', 1)[0] as string)) return;
         // Every other answer here, whatever writes it (an unknown file, the API, its errors), is never stored by a CDN.
         for (const [name, value] of Object.entries(NEVER_STORE)) response.setHeader(name, value);
-        await this.#householdApp(request, response, requestUrl, householdId, memberIds, origin);
+        await this.#householdApp(request, response, requestUrl, householdId, memberIds, origin, scope);
         return;
       case 'tvAsset':
         if ((tv as TvAssets).serve(request, response, (request.url ?? '/').split('?', 1)[0] as string)) return;
@@ -277,10 +298,11 @@ export class HouseholdGateway {
         writeJson(response, 403, { error: 'household_password_recovery_disabled' });
         return;
       case 'signOut':
-        await this.#proxySignOut(request, response, requestUrl, householdId, memberIds, this.#app as HouseholdAppHandler);
+        // A sign-out ends a session whoever it is, a grown-up's on a bound device included: every member's token may.
+        await this.#proxySignOut(request, response, requestUrl, householdId, [...householdMemberIds], this.#app as HouseholdAppHandler);
         return;
       case 'signIn':
-        await this.#proxyHouseholdLogin(request, response, memberIds);
+        await this.#proxyHouseholdLogin(request, response, memberIds, scope);
         return;
       case 'signInById':
         await this.#refuseSignInById(request, response);
@@ -405,25 +427,32 @@ export class HouseholdGateway {
     }
     // Jellyfin's only WebSocket is an ordinary route: anything a household host checks or answers itself (the app API,
     // which has none, Quick Connect, a route that names an item or a user) is never proxied as an upgrade.
-    const memberIds = this.#memberIds(householdId);
-    if (!memberIds || decision.kind !== 'proxy' || route !== '/socket') {
+    const householdMemberIds = this.#memberIds(householdId);
+    if (!householdMemberIds || decision.kind !== 'proxy' || route !== '/socket') {
       const body = JSON.stringify({ error: 'not_found' });
       socket.end(`HTTP/1.1 404 Not Found\r\n${neverStoreHeaders()}Content-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
       return;
     }
-    const credentials = this.#credentials(request, new URL(request.url ?? '/', 'http://localhost'));
+    const requestUrl = new URL(request.url ?? '/', 'http://localhost');
+    const credentials = this.#credentials(request, requestUrl);
     if (!carriesToken(credentials)) {
       this.#relayUpgrade(request, socket, head, exchange);
       return;
     }
-    // As for any other request (see #handle), a token that is not a member's gets one fixed answer. Shutdown closes an
-    // upgrade still being checked like any other.
+    // As for any other request (see #handle), a token that is not a member's gets one fixed answer, with the same scope
+    // (on a bound device, the kids profiles' tokens alone). Shutdown closes an upgrade still being checked like any other.
     this.#webSockets.set(socket, () => socket.destroy());
     socket.once('close', () => this.#webSockets.delete(socket));
-    this.#tokenIsMember(credentials, memberIds).then((member) => {
+    this.#scopeOf(request, requestUrl, householdId, householdMemberIds, false).then(async (scope) => ({
+      scope,
+      member: await this.#tokenIsMember(credentials, [...scope.effectiveMemberIds]),
+    })).then(({ scope, member }) => {
       if (socket.destroyed) return;
       if (this.#closing) socket.end(`HTTP/1.1 503 Service Unavailable\r\n${neverStoreHeaders()}Connection: close\r\n\r\n`);
-      else if (!member) socket.end(`HTTP/1.1 401 Unauthorized\r\n${neverStoreHeaders()}Connection: close\r\n\r\n`);
+      else if (!member) {
+        if (scope.deviceBound) void this.#countKidsRefusal(credentials, householdMemberIds, 'websocket');
+        socket.end(`HTTP/1.1 401 Unauthorized\r\n${neverStoreHeaders()}Connection: close\r\n\r\n`);
+      }
       else this.#relayUpgrade(request, socket, head, exchange);
     }, () => {
       if (!socket.destroyed) socket.end(`HTTP/1.1 502 Bad Gateway\r\n${neverStoreHeaders()}Connection: close\r\n\r\n`);
@@ -543,6 +572,37 @@ export class HouseholdGateway {
     return sockets.length;
   }
 
+  /**
+   * The request's Kids scope (see kids-scope.ts), from every DeviceId it carries; every member when Kids mode is not
+   * configured. With `remember`, the household's address is noted as having seen the request's device.
+   */
+  async #scopeOf(request: IncomingMessage, requestUrl: URL, householdId: string, memberIds: readonly string[], remember: boolean): Promise<KidsScope> {
+    if (!this.#kids) return kidsScope(memberIds, undefined, [], []);
+    // Every line of every header a DeviceId can come in, from the raw headers: request.headers keeps only the first
+    // Authorization line and joins the others' repeats.
+    const deviceIds = requestDeviceIds(request.rawHeaders, jellyfinQueryPairs(requestUrl.searchParams));
+    if (remember && deviceIds.length) {
+      const fields = [request.headers.authorization, request.headers['x-emby-authorization']].flat()
+        .map((value) => (typeof value === 'string' ? authorizationFields(value) : undefined))
+        .find((candidate) => Boolean(candidate?.get('deviceid')));
+      const field = (name: string) => urlDecode(fields?.get(name) ?? '').trim().slice(0, 200);
+      this.#kids.seen(householdId, { deviceId: fields ? field('deviceid') : deviceIds[0] as string, client: field('client'), deviceName: field('device'), appVersion: field('version') });
+    }
+    return this.#kids.scope(householdId, memberIds, deviceIds);
+  }
+
+  /**
+   * Counts a refusal Kids mode made: the request's token, refused on a bound device, is a member's of the household (one
+   * Kids mode scoped out). Whose it is was just looked up, so this asks Jellyfin nothing new; a failure counts nothing.
+   */
+  async #countKidsRefusal(credentials: JellyfinCredentials, householdMemberIds: readonly string[], path: KidsRefusalPath): Promise<void> {
+    try {
+      if (carriesToken(credentials) && await this.#tokenIsMember(credentials, [...householdMemberIds])) this.#kids?.refused(path);
+    } catch {
+      // Only a count.
+    }
+  }
+
   /** The TV add-on's files if it is on for this household, else undefined. */
   #tvAssetsFor(householdId: string): TvAssets | undefined {
     return this.#tvAddon?.enabled(householdId) ? this.#tvAddon.assets : undefined;
@@ -577,6 +637,7 @@ export class HouseholdGateway {
     householdId: string,
     memberIds: string[],
     origin: string,
+    scope: KidsScope,
   ): Promise<void> {
     if (!this.#app) {
       writeJson(response, 404, { error: 'not_found' });
@@ -605,6 +666,7 @@ export class HouseholdGateway {
         return user ? callerOf(user) : undefined;
       },
       getAsCaller: (pathname, query) => this.#callerJson(credentials, pathname, query),
+      ...(this.#kids ? { kids: { profileIds: scope.kidsProfileIds, deviceBound: scope.deviceBound, refused: (path: KidsRefusalPath) => this.#kids?.refused(path) } } : {}),
     });
   }
 
@@ -625,14 +687,14 @@ export class HouseholdGateway {
    * - invalid_credentials, for everything else: a name that is no member's, and any answer Jellyfin gives a member but
    *   success, whatever its status.
    */
-  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, memberIds: string[]): Promise<void> {
+  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, memberIds: string[], scope: KidsScope): Promise<void> {
     if (!this.#allowLoginAttempt(this.#clientAddress(request))) {
       writeJson(response, 429, { error: 'too_many_login_attempts' });
       return;
     }
     const started = performance.now();
     const fail = async (status: number, error: string) => {
-      await delay(Math.max(0, this.#loginFailureDelayMs - (performance.now() - started)));
+      await atLeastSince(started, this.#loginFailureDelayMs);
       writeJson(response, status, { error });
     };
     const refuse = () => fail(401, 'invalid_credentials');
@@ -650,7 +712,12 @@ export class HouseholdGateway {
     } catch {
       return unavailable();
     }
-    if (!member) return refuse();
+    if (!member) {
+      // On a device bound to Kids mode, a grown-up's name is refused exactly as a name that is no member's (same answer,
+      // same least delay); only the count tells them apart.
+      if (scope.deviceBound && await this.#householdMember([...scope.householdMemberIds], credentials.Username).catch(() => undefined)) this.#kids?.refused('sign_in');
+      return refuse();
+    }
     const answer = await this.#authenticate(request, Buffer.from(JSON.stringify({ Username: member.Name, Pw: credentials.Pw })));
     if (answer?.status === 200) {
       const signedIn = signedInUser(answer.body);
@@ -686,7 +753,7 @@ export class HouseholdGateway {
     const started = performance.now();
     // Read (and drop) the body as a sign-in by name does, so the two take the same course.
     await readLimitedBody(request, MAX_LOGIN_BODY_BYTES).catch(() => undefined);
-    await delay(Math.max(0, this.#loginFailureDelayMs - (performance.now() - started)));
+    await atLeastSince(started, this.#loginFailureDelayMs);
     writeJson(response, 401, { error: 'invalid_credentials' });
   }
 
@@ -1864,40 +1931,6 @@ function authorizationToken(header: string): string | undefined {
   return token || undefined;
 }
 
-/**
- * `value` URL-decoded as .NET's WebUtility.UrlDecode does: `+` is a space, `%XX` a byte (the bytes read as UTF-8), and
- * anything else, a `%` not followed by two hex digits included, as it is.
- */
-function urlDecode(value: string): string {
-  let decoded = '';
-  let bytes: number[] = [];
-  const flush = () => {
-    if (!bytes.length) return;
-    decoded += Buffer.from(bytes).toString('utf8');
-    bytes = [];
-  };
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index] as string;
-    if (character === '+') {
-      bytes.push(0x20);
-      continue;
-    }
-    if (character === '%' && index < value.length - 2 && /^[0-9A-Fa-f]{2}$/.test(value.slice(index + 1, index + 3))) {
-      bytes.push(Number.parseInt(value.slice(index + 1, index + 3), 16));
-      index += 2;
-      continue;
-    }
-    const code = character.charCodeAt(0);
-    if (code < 0x80) bytes.push(code);
-    else {
-      flush();
-      decoded += character;
-    }
-  }
-  flush();
-  return decoded;
-}
-
 /** The user and token in a successful AuthenticateByName answer, or undefined if it has none. */
 /** A sign-in body Jellyfin takes: a name and a password, both strings. Anything else in it is dropped. */
 function loginCredentials(value: unknown): { Username: string; Pw: string } | undefined {
@@ -1913,15 +1946,19 @@ function loginCredentials(value: unknown): { Username: string; Pw: string } | un
 function hasLoginClient(headers: IncomingHttpHeaders): boolean {
   const given = [headers.authorization, headers['x-emby-authorization']].flat().filter((value) => value !== undefined);
   return given.length > 0 && given.every((value) => {
-    const match = /^\s*(mediabrowser|emby)\s+(.*)$/is.exec(value);
-    if (!match) return false;
-    const fields = new Map<string, string>();
-    for (const part of (match[2] as string).split(',')) {
-      const field = /^\s*([a-z]+)\s*=\s*"?([^"]*)"?\s*$/i.exec(part);
-      if (field) fields.set((field[1] as string).toLowerCase(), (field[2] as string).trim());
-    }
-    return LOGIN_CLIENT_FIELDS.every((name) => Boolean(fields.get(name)));
+    const fields = authorizationFields(value);
+    return fields !== undefined && LOGIN_CLIENT_FIELDS.every((name) => Boolean(fields.get(name)));
   });
+}
+
+/**
+ * Waits until at least `ms` milliseconds have passed since `started` (a performance.now() reading). A timer may fire a
+ * fraction of a millisecond early on the monotonic clock, so it is waited on again until the time has truly passed.
+ */
+async function atLeastSince(started: number, ms: number): Promise<void> {
+  for (let left = ms - (performance.now() - started); left > 0; left = ms - (performance.now() - started)) {
+    await delay(Math.max(1, Math.ceil(left)));
+  }
 }
 
 function neverStoreHeaders(): string {
