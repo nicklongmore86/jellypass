@@ -1,3 +1,4 @@
+import { importPolicy, presets, survey, type SurveySnapshot } from './kids-restrictions.js';
 import type { LogLevel } from './config.js';
 import type { HouseholdAddressEntry } from './household-addresses.js';
 import type { JellyfinClient } from './jellyfin.js';
@@ -596,6 +597,38 @@ export class AccessService {
     return this.#jellyfin.getItemPoster(itemId);
   }
 
+  #kidsSurvey: Promise<SurveySnapshot> | undefined;
+
+  async #surveySnapshot(): Promise<SurveySnapshot> {
+    if (!this.#kidsSurvey) {
+      const pending = this.#jellyfin.fetchKidsSurvey().catch(error => {
+        if (this.#kidsSurvey === pending) this.#kidsSurvey = undefined;
+        throw error;
+      });
+      this.#kidsSurvey = pending;
+    }
+    return this.#kidsSurvey;
+  }
+
+  public async kidsPresets() { return presets(await this.kidsParentalRatings()); }
+  public async kidsParentalRatings() { return (await this.#surveySnapshot()).ratings; }
+  public getKidsRestrictions(groupId: string) { return this.#store.getKidsRestrictions(groupId); }
+  public saveKidsRestrictions(groupId: string, input: unknown) {
+    return this.#exclusive(() => this.#store.saveKidsRestrictions(groupId, input));
+  }
+  public async kidsLibrarySurvey(groupId: string, maxScore: number | null, blocked: string[]) {
+    this.#store.getKidsRestrictions(groupId);
+    return survey(await this.#surveySnapshot(), maxScore, blocked);
+  }
+  public importKidsRestrictions(groupId: string, userId: string) {
+    return this.#exclusive(async () => {
+      this.#store.getKidsRestrictions(groupId);
+      const user = await this.#jellyfin.getUser(userId);
+      const value = importPolicy(userId, user.Policy, await this.#surveySnapshot());
+      return { restrictions: await this.#store.saveKidsRestrictions(groupId, value), warnings: user.Policy.EnableAllFolders === true ? ['all_libraries_converted'] : [] };
+    });
+  }
+
   public getLibraryCatalog(): { lastSyncedAt?: string; items: Array<LibraryCatalogItem & { managed: boolean; managedAt?: string }> } {
     const catalog = this.#store.getCatalog();
     const grants = new Map(this.#store.list().filter((grant) => grant.active).map((grant) => [normalizeId(grant.itemId), grant]));
@@ -614,6 +647,8 @@ export class AccessService {
       throwIfAborted(options.signal);
       const items = await this.#jellyfin.fetchLibraryCatalog();
       throwIfAborted(options.signal);
+      // Refresh a survey already requested by root on the same catalog-sync cadence.
+      if (this.#kidsSurvey) this.#kidsSurvey = undefined;
       const catalog = await this.#store.replaceCatalog(items);
       // New items: a title whose request Seerr lost is held as it appears.
       await this.#applyTitleHolds(options.signal);

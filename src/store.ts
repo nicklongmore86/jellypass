@@ -1,3 +1,4 @@
+import { validateRestrictions, type KidsRestrictions } from './kids-restrictions.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -186,6 +187,24 @@ export class GrantStore {
   public get(itemId: string): GrantRecord | undefined {
     const grant = this.#state.grants[normalizeId(itemId)];
     return grant ? clone(grant) : undefined;
+  }
+
+  public getKidsRestrictions(groupId: string): KidsRestrictions | null {
+    const id = normalizeId(groupId);
+    if (!this.#state.groups[id]) throw new Error('group not found');
+    return structuredClone(this.#state.kidsRestrictions?.[id] ?? null);
+  }
+
+  public async saveKidsRestrictions(groupId: string, input: unknown): Promise<KidsRestrictions> {
+    this.#assertOpen();
+    const id = normalizeId(groupId);
+    const previous = this.getKidsRestrictions(id);
+    const value = validateRestrictions(input);
+    value.revision = (previous?.revision ?? 0) + 1;
+    value.updatedAt = new Date().toISOString();
+    (this.#state.kidsRestrictions ??= {})[id] = value;
+    await this.#save();
+    return structuredClone(value);
   }
 
   public listGroups(): AccessGroup[] {
@@ -687,6 +706,10 @@ export class GrantStore {
     const groupId = normalizeId(groupIdInput);
     if (!this.#state.groups[groupId]) return [];
     delete this.#state.groups[groupId];
+    if (this.#state.kidsRestrictions) {
+      delete this.#state.kidsRestrictions[groupId];
+      if (!Object.keys(this.#state.kidsRestrictions).length) delete this.#state.kidsRestrictions;
+    }
     // A group created later under the same ID is a different household: it has no address until one is given.
     if (this.#state.householdAddresses?.[groupId]) {
       const { [groupId]: _address, ...addresses } = this.#state.householdAddresses;

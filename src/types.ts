@@ -153,6 +153,7 @@ export interface LibraryJoin {
 }
 
 export interface GrantState {
+  kidsRestrictions?: Record<string, import('./kids-restrictions.js').KidsRestrictions>;
   /**
    * 9 adds per-household app and TV switches; 8 added householdAddresses and appHiddenTitles. Older builds refuse
    * schema 9; restore a pre-upgrade state backup to roll back (see the 4.0.0 rollback

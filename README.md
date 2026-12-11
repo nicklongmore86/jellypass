@@ -244,6 +244,37 @@ and `docker compose up -d`. Every version-to-version note, rollback, and the
 drain before rolling back the household app are in
 [Upgrade](docs/server-reference.md#upgrade).
 
+### Kids restrictions setup
+
+On a group card, **Kids restrictions…** opens a root-admin wizard: choose a
+preset, a maximum rating and unrated types, review the library suggestions and
+hidden-item estimates, then review the switches and save. **Import user
+restrictions** saves an existing non-admin Jellyfin user's settings as the
+starting configuration. Every current library is marked reviewed during import.
+Importing a user with all-library access returns `warnings: ['all_libraries_converted']`
+and displays a notice: Kids uses an explicit list, so future libraries need review.
+
+This stores configuration only; applying policies to Jellyfin is a separate
+step. The schema remains 9 and existing households need no migration.
+
+The authenticated admin listener exposes `GET /v1/kids/presets`,
+`GET /v1/kids/parental-ratings`, and the following group routes under
+`/v1/groups/{id}/kids`:
+
+- `GET /libraries/survey?maxScore=10&blockUnrated=Movie,Series` returns per-library
+  rating histograms, unrated shares, hidden counts, flags and suggestions.
+  Both query parameters are optional; omit them for no maximum or unrated block.
+  Survey data is cached until the next catalog sync. Series count once.
+- `GET /restrictions` returns the saved restrictions, or `null` inside the
+  `restrictions` response field before the first save.
+- `PUT /restrictions` saves the complete configuration, increments its revision
+  and stamps the root actor and update time.
+- `POST /restrictions/import` accepts `{ "userId": "synthetic-user" }`.
+
+Presets contain no library IDs. Suggestions exclude live TV, sports-like and
+adult-like libraries; review the estimates before saving. NR and unscored
+ratings count as unrated even when Jellyfin supplies a numeric value for NR.
+
 ### Backup and restore
 
 Every install must keep the state file, `data/grants.json`. It holds private

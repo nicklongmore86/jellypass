@@ -271,7 +271,7 @@ export const ADMIN_APP_JS = `
     if (options) Object.entries(options).forEach(([key, value]) => {
       if (key === 'class') element.className = value;
       else if (key === 'text') element.textContent = value;
-      else if (key.startsWith('data-')) element.setAttribute(key, value);
+      else if (key.startsWith('data-') || key.startsWith('aria-')) element.setAttribute(key, value);
       else element[key] = value;
     });
     (children || []).forEach((child) => element.append(child));
@@ -646,10 +646,12 @@ export const ADMIN_APP_JS = `
       edit.addEventListener('click', () => openGroup(group));
       const remove = node('button', { class: 'button danger', text: 'Delete' });
       remove.addEventListener('click', () => deleteGroup(group));
+      const kidsRestrictions = node('button', { class: 'button quiet', text: 'Kids restrictions…' });
+      kidsRestrictions.addEventListener('click', () => openKidsRestrictions(group));
       const editAddresses = node('button', { class: 'button quiet', text: 'Addresses' });
       editAddresses.addEventListener('click', () => openAddresses(group));
       // Kids mode (only from a JellyPass that has it, which lists each group's kids summary).
-      const kidsButton = group.kids ? node('button', { class: 'button quiet', text: 'Kids…' }) : null;
+      const kidsButton = group.kids ? node('button', { class: 'button quiet', text: 'Kids mode…' }) : null;
       if (kidsButton) kidsButton.addEventListener('click', () => openKids(group));
       // Every address the household is reached at, the canonical one first (GET /v1/groups householdAddresses).
       const addresses = group.householdAddresses && group.householdAddresses.length ? group.householdAddresses : group.householdUrl ? [group.householdUrl] : [];
@@ -682,7 +684,7 @@ export const ADMIN_APP_JS = `
         switches.append(node('label', lockedBy ? { class: 'check', title: lockedText } : { class: 'check' }, [input, node('span', {}, [node('strong', { text: label })].concat(lockedBy ? [node('small', { class: 'meta', text: lockedText })] : []))]));
       });
       if (group.kids) switches.append(kidsSwitch(group));
-      list.append(node('article', { class: 'group-card' }, [node('div', { class: 'mono', text: group.id }), node('h3', { text: group.name }), node('p', { text: group.userIds.map(userName).join(', ') || 'No users in this group' }), route, switches, node('footer', {}, [node('span', { text: group.userIds.length + ' member' + (group.userIds.length === 1 ? '' : 's') }), node('div', { class: 'card-actions' }, [addUser, editAddresses].concat(kidsButton ? [kidsButton] : [], [edit, remove]))])]));
+      list.append(node('article', { class: 'group-card' }, [node('div', { class: 'mono', text: group.id }), node('h3', { text: group.name }), node('p', { text: group.userIds.map(userName).join(', ') || 'No users in this group' }), route, switches, node('footer', {}, [node('span', { text: group.userIds.length + ' member' + (group.userIds.length === 1 ? '' : 's') }), node('div', { class: 'card-actions' }, [addUser, editAddresses, kidsRestrictions].concat(kidsButton ? [kidsButton] : [], [edit, remove]))])]));
     });
   }
 
@@ -847,6 +849,135 @@ export const ADMIN_APP_JS = `
       renderKids();
       updateKidsSummary(groupId);
       toast('Device unbound: ' + (result.signOut === 'revoked' ? 'its session was signed out' : KIDS_SIGN_OUT[result.signOut] || result.signOut), result.signOut === 'failed');
+    });
+  }
+
+  async function openKidsRestrictions(group) {
+    await busy(async (live) => {
+      const base = '/v1/groups/' + encodeURIComponent(group.id) + '/kids';
+      const [presetReply, ratingReply, current] = await Promise.all([api('/v1/kids/presets'), api('/v1/kids/parental-ratings'), api(base + '/restrictions')]);
+      live();
+      const presets = presetReply.presets;
+      const ratings = ratingReply.ratings.filter(r => typeof r.Value === 'number' && !['NR', 'UNRATED', 'NOT RATED', 'N/A'].includes(r.Name.trim().replace(/^(?!(?:PG|TV)-)[a-z]{2}-/i, '').trim().toUpperCase())).sort((a, b) => a.Value - b.Value);
+      let draft = current.restrictions || Object.assign({}, JSON.parse(JSON.stringify(presets[0])), { basedOn: { presetId: presets[0].id }, libraries: { included: [], reviewed: {} } });
+      let step = 0;
+      let countRequest = 0;
+      const epoch = sessionEpoch;
+      const dialog = node('dialog', { id: 'kids-restrictions-dialog' });
+      const content = node('div');
+      const importWarning = node('p', { role: 'status' });
+      const errorText = node('p'); errorText.setAttribute('role', 'alert');
+      const back = node('button', { class: 'button quiet', text: 'Back' });
+      const next = node('button', { class: 'button', text: 'Next' });
+      const cancel = node('button', { class: 'button quiet', text: 'Cancel' });
+      dialog.append(node('h2', { text: group.name + ' · Kids restrictions' }), content, importWarning, errorText, node('footer', {}, [cancel, back, next]));
+      document.body.append(dialog);
+      dialog.addEventListener('close', () => dialog.remove());
+      cancel.addEventListener('click', () => dialog.close());
+      function check(label, checked, change) {
+        const input = node('input', { type: 'checkbox', 'aria-label': label }); input.checked = checked;
+        input.addEventListener('change', () => change(input.checked));
+        return node('label', { class: 'check' }, [input, node('span', { text: label })]);
+      }
+      async function libraries() {
+        const query = new URLSearchParams({ blockUnrated: draft.blockUnratedItems.join(',') });
+        if (draft.maxParentalRating) query.set('maxScore', draft.maxParentalRating.score);
+        return (await api(base + '/libraries/survey?' + query)).libraries;
+      }
+      async function render() {
+        errorText.textContent = ''; content.replaceChildren(); back.disabled = step === 0; next.textContent = step === 5 ? 'Save restrictions' : 'Next';
+        content.append(node('h3', { text: ['1. Preset', '2. Maximum rating', '3. Unrated items', '4. Review libraries', '5. Switches', '6. Save'][step] }));
+        if (step === 0) {
+          presets.forEach(preset => {
+            const button = node('button', { class: 'button quiet', text: preset.name });
+            button.addEventListener('click', () => {
+              draft = Object.assign({}, draft, JSON.parse(JSON.stringify(preset)), { basedOn: { presetId: preset.id } });
+              delete draft.id; delete draft.name;
+              errorText.textContent = preset.name + ' selected';
+            });
+            content.append(button);
+          });
+          const user = node('select', { 'aria-label': 'Import from Jellyfin user' }, [node('option', { value: '', text: 'Import from Jellyfin user…' })].concat(state.users.filter(user => !user.Policy?.IsAdministrator && !user.isAdministrator).map(user => node('option', { value: user.id || user.Id, text: user.name || user.Name }))));
+          const importButton = node('button', { class: 'button quiet', text: 'Import user restrictions' });
+          importButton.addEventListener('click', async () => {
+            if (!user.value) return;
+            importButton.disabled = true;
+            try {
+              const imported = await api(base + '/restrictions/import', { method: 'POST', body: JSON.stringify({ userId: user.value }) });
+              draft = imported.restrictions;
+              importWarning.textContent = (imported.warnings || []).includes('all_libraries_converted') ? 'This user could see all libraries, including future ones. Kids mode uses an explicit list; new libraries will need review.' : '';
+              errorText.textContent = 'Imported and saved. Continue to review.';
+            }
+            catch (error) { errorText.textContent = error.message; }
+            finally { importButton.disabled = false; }
+          });
+          content.append(user, importButton);
+        }
+        if (step === 1) {
+          const select = node('select', { 'aria-label': 'Maximum rating' }, [node('option', { value: '', text: 'No maximum' })].concat(ratings.map((r, i) => node('option', { value: String(i), text: r.Name + ' (' + r.Value + ')' }))));
+          const selected = draft.maxParentalRating ? ratings.findIndex(r => r.Value === draft.maxParentalRating.score) : -1;
+          select.value = selected < 0 ? '' : String(selected);
+          const explanation = node('p');
+          const describe = () => {
+            const max = draft.maxParentalRating?.score;
+            explanation.textContent = 'Allows: ' + ratings.filter(r => max == null || r.Value <= max).map(r => r.Name).join(', ') + ' / Blocks: ' + (ratings.filter(r => max != null && r.Value > max).map(r => r.Name).join(', ') || 'none');
+          };
+          select.addEventListener('change', () => { const r = ratings[Number(select.value)]; draft.maxParentalRating = select.value === '' ? null : Object.assign({ score: r.Value, label: r.Name }, r.SubScore === undefined ? {} : { subScore: r.SubScore }); describe(); });
+          describe(); content.append(select, explanation);
+        }
+        if (step === 2 || step === 4) {
+          const switchLabels = { EnableLiveTvManagement: 'Manage live TV', EnableLiveTvAccess: 'Watch live TV', EnablePublicSharing: 'Public sharing', EnableSharedDeviceControl: 'Control shared devices', EnableRemoteControlOfOtherUsers: 'Control other users’ playback', EnableContentDeletion: 'Delete content' };
+          const keys = step === 2 ? ['Movie', 'Series', 'Trailer', 'Music', 'Book', 'LiveTvChannel', 'LiveTvProgram', 'ChannelContent', 'Other'] : Object.keys(draft.switches);
+          keys.forEach(key => content.append(check(step === 2 ? 'Block unrated ' + key : switchLabels[key], step === 2 ? draft.blockUnratedItems.includes(key) : draft.switches[key], value => {
+            if (step === 2) { draft.blockUnratedItems = draft.blockUnratedItems.filter(t => t !== key); if (value) draft.blockUnratedItems.push(key); refreshCounts().catch(error => { errorText.textContent = error.message; }); }
+            else draft.switches[key] = value;
+          })));
+          if (step === 4) ['getThis', 'discover'].forEach(key => content.append(check(key === 'getThis' ? 'Get this' : 'Discover', draft.householdApp[key], value => { draft.householdApp[key] = value; })));
+        }
+        async function refreshCounts() {
+          const request = ++countRequest;
+          const rows = await libraries();
+          if (!dialog.open || step !== 2 || request !== countRequest) return;
+          const old = content.querySelector('[data-hidden-counts]'); if (old) old.remove();
+          content.append(node('div', { 'data-hidden-counts': 'true' }, rows.map(row => node('p', { text: row.name + ': hides ' + row.hiddenByUnrated + ' of ' + row.itemCount + ' unrated; ' + row.hiddenByRating + ' by rating. ' + row.warnings.join(' ') }))));
+        }
+        if (step === 2) await refreshCounts();
+        if (step === 3) {
+          const rows = await libraries();
+          const table = node('table', {}, [node('thead', {}, [node('tr', {}, ['Library', 'Suggestion / flags', 'Hidden'].map(text => node('th', { text })))])]);
+          const body = node('tbody');
+          rows.forEach(row => {
+            const previous = draft.libraries.reviewed[row.id];
+            const included = previous ? previous.included : row.suggested;
+            function decide(value) {
+              draft.libraries.included = draft.libraries.included.filter(id => id !== row.id); if (value) draft.libraries.included.push(row.id);
+              draft.libraries.reviewed[row.id] = { name: row.name, included: value, decidedAt: new Date().toISOString() };
+            }
+            if (!previous) decide(included);
+            body.append(node('tr', {}, [node('td', {}, [check(row.name, included, decide)]), node('td', { text: (row.suggested ? 'Suggested' : 'Review carefully') + ' · ' + row.flags.join(', ') + ' ' + row.warnings.join(' ') }), node('td', { text: row.estimatedHidden + ' of ' + row.itemCount + ' (' + row.hiddenByRating + ' rating, ' + row.hiddenByUnrated + ' unrated)' })]));
+          });
+          table.append(body); content.append(table);
+        }
+        if (step === 5) content.append(node('p', { text: 'Save ' + draft.libraries.included.length + ' included libraries. Maximum: ' + (draft.maxParentalRating?.label || 'none') + '. This saves the household configuration.' }));
+      }
+      back.addEventListener('click', async () => {
+        next.disabled = true; back.disabled = true; step--;
+        try { await render(); } catch (error) { errorText.textContent = error.message; }
+        finally { next.disabled = false; back.disabled = step === 0; }
+      });
+      next.addEventListener('click', async () => {
+        next.disabled = true; back.disabled = true;
+        try {
+          if (!dialog.open || epoch !== sessionEpoch) return;
+          if (step === 5) {
+            const payload = Object.assign({}, draft); delete payload.id; delete payload.name;
+            await api(base + '/restrictions', { method: 'PUT', body: JSON.stringify(payload) });
+            dialog.close(); toast('Kids restrictions saved');
+          } else { step++; await render(); }
+        } catch (error) { errorText.textContent = error.message; }
+        finally { next.disabled = false; back.disabled = step === 0; }
+      });
+      dialog.showModal(); await render();
     });
   }
 
@@ -1530,6 +1661,8 @@ export const ADMIN_APP_JS = `
   // A session that ends invalidates the answers still on their way, so none of them can show a view, notice or retry.
   function endSession() {
     sessionEpoch += 1;
+    const kidsDialog = byId('kids-restrictions-dialog');
+    if (kidsDialog) { kidsDialog.close(); kidsDialog.remove(); }
     resetSeerrSync();
     sessionAvailable();
   }

@@ -1,3 +1,4 @@
+import type { ParentalRating, SurveySnapshot } from './kids-restrictions.js';
 import { randomUUID } from 'node:crypto';
 import { JELLYPASS_VERSION } from './version.js';
 import type { JellyfinItem, JellyfinItemQueryResult, JellyfinPolicy, JellyfinUser, LibraryCatalogItem, LibraryItemSummary } from './types.js';
@@ -92,22 +93,7 @@ export class JellyfinClient {
     const folders = await this.#request<JellyfinItemQueryResult>('/Library/MediaFolders');
     const catalog = new Map<string, LibraryCatalogItem>();
     for (const library of folders.Items ?? []) {
-      let startIndex = 0;
-      const limit = 500;
-      while (true) {
-        const parameters = new URLSearchParams({
-          ParentId: library.Id,
-          Recursive: 'true',
-          IncludeItemTypes: 'Movie,Series',
-          Fields: 'ProductionYear,DateCreated',
-          CollapseBoxSetItems: 'false',
-          SortBy: 'SortName',
-          SortOrder: 'Ascending',
-          StartIndex: String(startIndex),
-          Limit: String(limit),
-        });
-        const page = await this.#request<JellyfinItemQueryResult>(`/Items?${parameters.toString()}`);
-        const items = page.Items ?? [];
+      for await (const items of this.#libraryPages(library.Id, 'Movie,Series', 'ProductionYear,DateCreated')) {
         for (const item of items) {
           if (item.Type !== 'Movie' && item.Type !== 'Series') continue;
           catalog.set(item.Id, {
@@ -120,11 +106,49 @@ export class JellyfinClient {
             ...(item.DateCreated ? { dateCreated: item.DateCreated } : {}),
           });
         }
-        startIndex += items.length;
-        if (items.length === 0 || startIndex >= (page.TotalRecordCount ?? startIndex)) break;
       }
     }
     return [...catalog.values()].sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  public async getParentalRatings(countryCode?: string): Promise<ParentalRating[]> {
+    // 12.4 adds RatingScore; unscored labels can omit both it and Value.
+    const ratings = await this.#request<Array<{ Name: string; Value?: number; RatingScore?: { score: number; subScore?: number } }>>(countryCode ? `/Localization/ParentalRatings?${new URLSearchParams({ countryCode })}` : '/Localization/ParentalRatings');
+    return ratings.map(rating => {
+      const score = rating.RatingScore?.score ?? rating.Value;
+      return { Name: rating.Name, ...(typeof score === 'number' && Number.isFinite(score) ? { Value: score } : {}), ...(rating.RatingScore?.subScore !== undefined ? { SubScore: rating.RatingScore.subScore } : {}) };
+    });
+  }
+
+  public getVirtualFolders(): Promise<Array<{ ItemId: string; Name: string; CollectionType?: string }>> {
+    return this.#request('/Library/VirtualFolders');
+  }
+
+  public async fetchKidsSurvey(): Promise<SurveySnapshot> {
+    // The country selector is optional upstream: older servers may ignore it or refuse it.
+    // Never change the server metadata country to obtain a fallback scale.
+    const [folders, ratings, usRatings] = await Promise.all([this.getVirtualFolders(), this.getParentalRatings(), this.getParentalRatings('US').catch(() => [])]);
+    const libraries: SurveySnapshot['libraries'] = [];
+    for (const folder of folders) {
+      const kind = folder.CollectionType ?? 'mixed';
+      const types = kind === 'movies' ? 'Movie' : kind === 'tvshows' ? 'Series' : kind === 'music' ? 'MusicAlbum' : kind === 'livetv' ? 'LiveTvChannel,LiveTvProgram' : 'Movie,Series,Video';
+      const items: JellyfinItem[] = [];
+      for await (const page of this.#libraryPages(folder.ItemId, types, 'OfficialRating,Genres')) items.push(...page);
+      libraries.push({ id: folder.ItemId, name: folder.Name, collectionType: kind, items });
+    }
+    return { libraries, ratings, usRatings };
+  }
+
+  async *#libraryPages(parentId: string, types: string, fields: string): AsyncGenerator<JellyfinItem[]> {
+    let start = 0;
+    while (true) {
+      const parameters = new URLSearchParams({ ParentId: parentId, Recursive: 'true', IncludeItemTypes: types, Fields: fields, CollapseBoxSetItems: 'false', SortBy: 'SortName', SortOrder: 'Ascending', StartIndex: String(start), Limit: '500' });
+      const page = await this.#request<JellyfinItemQueryResult>(`/Items?${parameters}`);
+      const items = page.Items ?? [];
+      yield items;
+      start += items.length;
+      if (!items.length || start >= (page.TotalRecordCount ?? start)) break;
+    }
   }
 
   public async authenticateAdministrator(username: string, password: string): Promise<JellyfinUser | null> {

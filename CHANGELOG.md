@@ -24,7 +24,7 @@ listed at the top of the release notes.
 ### Added
 
 - **Kids mode** (first part): each household can turn on Kids mode on the
-  administrator site (a **Kids mode** switch and a **Kids…** dialog on the
+  administrator site (a **Kids mode** switch and a **Kids mode…** dialog on the
   group card). Pick the household's kids profiles, then bind a device from
   the household's recently used devices. While Kids mode is on, a bound
   device lists and signs in only the kids profiles on the household's
