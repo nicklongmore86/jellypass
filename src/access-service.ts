@@ -1,6 +1,6 @@
-import { snapshot, template, differences, looser, mergeManaged, libraryKey, normalizedIdKey, type ManagedPolicy, type KidsProfilePolicyState, validPolicyState, validateManaged } from './kids-policy.js';
+import { snapshot, template, differences, looser, mergeManaged, normalizedIdKey, type ManagedPolicy, type KidsProfilePolicyState, validPolicyState, validateManaged } from './kids-policy.js';
 import { deviceHash } from './kids-scope.js';
-import { importPolicy, presets, survey, type SurveySnapshot } from './kids-restrictions.js';
+import { importPolicy, presets, survey, isUnratedLabel, validateRestrictions, type SurveySnapshot } from './kids-restrictions.js';
 import type { LogLevel } from './config.js';
 import type { HouseholdAddressEntry } from './household-addresses.js';
 import { JellyfinError, type JellyfinClient } from './jellyfin.js';
@@ -613,14 +613,18 @@ export class AccessService {
   }
 
   public async kidsPresets() { return presets(await this.kidsParentalRatings()); }
-  public async kidsParentalRatings() { return (await this.#surveySnapshot()).ratings; }
+  public async kidsParentalRatings() { return (await this.#surveySnapshot()).ratings.map(rating => ({ ...rating, unrated: isUnratedLabel(rating.Name) || typeof rating.Value !== 'number' || !Number.isFinite(rating.Value) })); }
+  public kidsAppAllowed(groupId: string, flag: 'getThis' | 'discover'): boolean {
+    try { return validateRestrictions(this.#store.getKidsRestrictions(groupId)).householdApp[flag] === true; }
+    catch { return false; }
+  }
   public getKidsRestrictions(groupId: string) { return this.#store.getKidsRestrictions(groupId); }
   public saveKidsRestrictions(groupId: string, input: unknown) {
     return this.#exclusive(() => this.#store.saveKidsRestrictions(groupId, input));
   }
-  public async kidsLibrarySurvey(groupId: string, maxScore: number | null, blocked: string[]) {
+  public async kidsLibrarySurvey(groupId: string, maxScore: number | null, blocked: string[], maxSubScore: number | null = null) {
     this.#store.getKidsRestrictions(groupId);
-    return survey(await this.#surveySnapshot(), maxScore, blocked);
+    return survey(await this.#surveySnapshot(), maxScore, blocked, maxSubScore);
   }
   public async importKidsRestrictions(groupId: string, userId: string) {
     userId = normalizeId(userId);
@@ -669,8 +673,9 @@ export class AccessService {
     // Both supported releases implement this nullable key but omit it on unlimited users.
     try {
       const version = await this.#jellyfin.getServerVersion();
-      if (/^\d+(?:\.\d+)*$/.test(version)) {
-        const [major = 0, minor = 0] = version.split('.').map(Number);
+      const match = /^(\d+)\.(\d+)(?=\.|[-+]|$)/.exec(version);
+      if (match) {
+        const major = Number(match[1]), minor = Number(match[2]);
         if (major > 10 || major === 10 && minor >= 11) return true;
       }
       return (await this.#jellyfin.getUsers()).some(user => Object.hasOwn(user.Policy, 'MaxParentalSubRating'));
@@ -817,7 +822,7 @@ export class AccessService {
     const loose = differences(current, applied).filter(d => looser(d.field, d.current, d.target));
     for (const d of loose) {
       const key = d.field;
-      if (key === 'EnabledFolders' && Array.isArray(d.current) && Array.isArray(d.target)) corrected[key] = d.current.filter(id => (d.target as unknown[]).some(v => libraryKey(String(v)) === libraryKey(String(id))));
+      if (key === 'EnabledFolders' && Array.isArray(d.current) && Array.isArray(d.target)) corrected[key] = d.current.filter(id => (d.target as unknown[]).some(v => normalizedIdKey(String(v)) === normalizedIdKey(String(id))));
       else if (key === 'BlockUnratedItems' && Array.isArray(d.current) && Array.isArray(d.target)) corrected[key] = [...new Set([...d.current, ...d.target])];
       else corrected[key] = d.target ?? (key.startsWith('MaxParental') ? null : key === 'EnabledFolders' || key === 'BlockUnratedItems' ? [] : false);
     }

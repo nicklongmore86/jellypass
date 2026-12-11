@@ -570,7 +570,8 @@ server by months still works.
 - **Answers.** `401` means the token is no longer good: drop it and show the profile picker. Errors are fixed bodies,
   the same for every endpoint and every title: `400 {"error":"invalid_request"}`, `401 {"error":"unauthorized"}`,
   `403 {"error":"app_access_disabled"}` (authenticated member; household app access off),
-  `403 {"error":"kids_restricted"}` (a kids profile asked for "Get this", search or Discover; see `GET /me`'s `kids`),
+  `403 {"error":"kids_restricted"}` (a kids profile asked for "Get this", search or Discover without the corresponding
+  household restriction switch enabled; see `GET /me`'s `kids`),
   `404 {"error":"not_found"}`, `409 {"error":"hidden_limit_reached"}` (only from hiding a new title past the member's
   2,000; see "Hidden titles"), `429 {"error":"too_many_requests"}` (from the "Get this" submission budgets only, also
   with `retryAfterSeconds` and a `Retry-After` header, the same whole seconds until that budget starts again), `502 {"error":"unavailable"}`; and, before any

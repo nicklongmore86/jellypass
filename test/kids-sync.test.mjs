@@ -101,7 +101,7 @@ it('notices exclude new libraries, dismiss hides and review clears them', async 
   assert.ok(f.service.kidsWarnings().some(w => /libraries/.test(w.explanation)));
   await f.service.applyKidsSync('house'); assert.deepEqual(f.users.kid.EnabledFolders, ['abc-def']);
   await f.service.dismissKidsNotice('house', 'NEWLIB'); assert.equal(f.service.kidsStatus('house').libraryNotices.length, 0);
-  const r = f.service.getKidsRestrictions('house'); r.libraries.reviewed['new-lib'] = { name: 'New', included: false, decidedAt: new Date().toISOString() };
+  const r = f.service.getKidsRestrictions('house'); r.libraries.reviewed['NEWLIB'] = { name: 'New', included: false, decidedAt: new Date().toISOString() };
   await f.service.saveKidsRestrictions('house', r); assert.deepEqual(f.store.getKidsNotices('house'), {});
 });
 it('refuses administrators and disabled users and safely retries unreachable ticks', async t => {
@@ -339,13 +339,13 @@ it('failed or contradictory deletion confirmation resets the two-tick evidence',
   f.client.getUser = async () => { throw new JellyfinError('gone', 404); }; await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid);
   await f.service.reconcileKidsPolicies(); assert.equal(f.store.getKidsPolicies().kid, undefined);
 });
-for (const version of ['10.11', '10.11.11', '12.4.0', '13.0.0', '10.10.99', 'future', '13.0-preview']) {
+for (const version of ['10.11', '10.11.11', '12.4.0', '10.11.11-rc1', '12.4.0+build', '13.0.0', '10.10.99', 'future', '13.0-preview']) {
   it(`sub-score support is numeric or positively evidenced for ${version}`, async t => {
     const f = await fixture(t); f.client.getServerVersion = async () => version;
     f.client.getUsers = async () => [{ Id: 'second', Policy: {} }];
     const restrictions = f.service.getKidsRestrictions('house'); restrictions.maxParentalRating.subScore = 3;
     await f.service.saveKidsRestrictions('house', restrictions);
-    const knownNumeric = ['10.11', '10.11.11', '12.4.0', '13.0.0'].includes(version);
+    const knownNumeric = ['10.11', '10.11.11', '12.4.0', '10.11.11-rc1', '12.4.0+build', '13.0.0', '13.0-preview'].includes(version);
     const preview = (await f.service.previewKidsSync('house')).profiles[0];
     const applied = (await f.service.applyKidsSync('house')).profiles[0];
     assert.equal(applied.ok, knownNumeric); assert.equal(preview.ok, knownNumeric);
@@ -373,4 +373,16 @@ it('removed Kids profiles reject Re-apply and Adopt and clear drift on removal, 
   await f.store.upsertGroup({ id: 'house', name: 'House', userIds: ['second'] }); assert.equal(f.store.getKidsPolicies().kid.drift, undefined);
   const raw = JSON.parse(await readFile(f.file, 'utf8')); raw.kidsProfilePolicies.kid.drift = { fields: ['MaxParentalRating'], looser: false, detectedAt: new Date().toISOString() }; await writeFile(f.file, JSON.stringify(raw));
   const reload = new GrantStore(f.file); await reload.load(); t.after(() => reload.close()); assert.equal(reload.getKidsPolicies().kid.drift, undefined);
+});
+
+it('app permissions fail closed on missing or malformed restriction state', async t => {
+  const f = await fixture(t);
+  for (const value of [null, {}, { householdApp: { getThis: true, discover: true } }, { ...f.service.getKidsRestrictions('house'), householdApp: { getThis: 'true', discover: true } }]) {
+    const getRestrictions = f.store.getKidsRestrictions;
+    f.store.getKidsRestrictions = () => value;
+    const service = f.service;
+    assert.equal(service.kidsAppAllowed('house', 'getThis'), false);
+    assert.equal(service.kidsAppAllowed('house', 'discover'), false);
+    f.store.getKidsRestrictions = getRestrictions;
+  }
 });

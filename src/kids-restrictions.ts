@@ -34,11 +34,11 @@ export function presets(ratings: ParentalRating[]) {
     return { id, name, maxParentalRating: { score: match?.Value ?? score, label: match?.Name ?? String(score) }, blockUnratedItems: id === 'little-kids' ? UNRATED_TYPES.filter(type => type !== 'Music' && type !== 'Book') : ['Movie', 'Series'], switches: offSwitches(), householdApp: { getThis: false, discover: false } };
   });
 }
-export function survey(snapshot: SurveySnapshot, maxScore: number | null, blocked: readonly string[]) {
+export function survey(snapshot: SurveySnapshot, maxScore: number | null, blocked: readonly string[], maxSubScore: number | null = null) {
   const ratingScores = (ratings: ParentalRating[]) => {
-    const exact = new Map<string, number | undefined>(), normalized = new Map<string, number | undefined>();
+    const exact = new Map<string, { score: number; subScore: number } | undefined>(), normalized = new Map<string, { score: number; subScore: number } | undefined>();
     for (const r of ratings.filter(r => !isUnratedLabel(r.Name))) {
-      const score = typeof r.Value === 'number' && Number.isFinite(r.Value) ? r.Value : undefined;
+      const score = typeof r.Value === 'number' && Number.isFinite(r.Value) ? { score: r.Value, subScore: r.SubScore ?? 0 } : undefined;
       exact.set(r.Name.trim().toUpperCase(), score); normalized.set(normalizeRatingLabel(r.Name), score);
     }
     return { exact, normalized };
@@ -58,14 +58,16 @@ export function survey(snapshot: SurveySnapshot, maxScore: number | null, blocke
         unrated++;
         if (blocked.includes(item.Type === 'Video' ? 'Other' : item.Type === 'MusicAlbum' || item.Type === 'Audio' ? 'Music' : item.Type ?? 'Other')) hiddenUnrated++;
       } else {
-        if (maxScore !== null && score > maxScore) aboveMax++;
-        if (score >= 17) adult++;
+        if (maxScore !== null && (score.score > maxScore || score.score === maxScore && maxSubScore !== null && score.subScore > maxSubScore)) aboveMax++;
+        if (score.score >= 17) adult++;
       }
       if (Array.isArray(item.Genres) && item.Genres.some(g => typeof g === 'string' && sportsPattern.test(g))) sports++;
     }
     const count = library.items.length;
     const flags: string[] = [];
     const kind = library.collectionType.toLowerCase();
+    // Defensive: ordinary Jellyfin virtual folders omit Live TV; channels use /LiveTv/Channels.
+    // EnableLiveTvAccess is managed separately and defaults to false.
     if (/livetv|live_tv/.test(kind)) flags.push('live_tv');
     if (/music/.test(kind)) flags.push('music');
     if (sportsPattern.test(library.name) || (count > 0 && sports > count / 2)) flags.push('sports_like');

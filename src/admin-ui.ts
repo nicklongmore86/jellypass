@@ -918,7 +918,7 @@ export const ADMIN_APP_JS = `
       const [presetReply, ratingReply, current] = await Promise.all([api('/v1/kids/presets'), api('/v1/kids/parental-ratings'), api(base + '/restrictions')]);
       live();
       const presets = presetReply.presets;
-      const ratings = ratingReply.ratings.filter(r => typeof r.Value === 'number' && !['NR', 'UNRATED', 'NOT RATED', 'N/A'].includes(r.Name.trim().replace(/^(?!(?:PG|TV)-)[a-z]{2}-/i, '').trim().toUpperCase())).sort((a, b) => a.Value - b.Value);
+      const ratings = ratingReply.ratings.filter(r => typeof r.Value === 'number' && r.unrated === false).sort((a, b) => a.Value - b.Value);
       let draft = current.restrictions || Object.assign({}, JSON.parse(JSON.stringify(presets[0])), { basedOn: { presetId: presets[0].id }, libraries: { included: [], reviewed: {} } });
       let step = 0;
       let countRequest = 0;
@@ -941,7 +941,10 @@ export const ADMIN_APP_JS = `
       }
       async function libraries() {
         const query = new URLSearchParams({ blockUnrated: draft.blockUnratedItems.join(',') });
-        if (draft.maxParentalRating) query.set('maxScore', draft.maxParentalRating.score);
+        if (draft.maxParentalRating) {
+          query.set('maxScore', draft.maxParentalRating.score);
+          if (draft.maxParentalRating.subScore != null) query.set('maxSubScore', draft.maxParentalRating.subScore);
+        }
         return (await api(base + '/libraries/survey?' + query)).libraries;
       }
       async function render() {

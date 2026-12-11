@@ -42,6 +42,14 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     if (server) await new Promise((resolve) => server.close(resolve));
   });
 
+  it('Live TV is separate from virtual folders on the supported release', async () => {
+    const folders = await client.getVirtualFolders();
+    assert.equal(folders.some(f => /livetv|live_tv/i.test(f.CollectionType ?? '')), false);
+    const channels = await request(baseUrl, '/LiveTv/Channels', { token: fixture.token });
+    assert.ok(Array.isArray(channels.Items));
+    assert.equal(channels.Items.length, 0, 'the disposable fixture has no tuner or channels');
+  });
+
   it('records Kids rating and folder policy read-back semantics', async t => {
     const user = await client.createUser('Kids Readback Fixture', 'synthetic-password');
     t.after(() => request(baseUrl, `/Users/${user.Id}`, { method: 'DELETE', token: fixture.token }));

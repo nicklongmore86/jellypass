@@ -1,3 +1,4 @@
+import { reconcileTick } from './reconcile-tick.js';
 import { SelfCheck, versionCheckResult } from './self-check.js';
 import { AccessService } from './access-service.js';
 import { AdminRequests } from './admin-requests.js';
@@ -219,20 +220,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
   };
   const reconcileTimer = config.reconcileIntervalSeconds > 0
     ? setInterval(() => background.run(async (signal) => {
-        await service.reconcileKidsPolicies();
-        if (signal.aborted) return;
-        await backfillRequests(signal);
-        if (signal.aborted) return;
-        await requests?.refresh({ signal });
-        if (signal.aborted) return;
-        await service.reconcileAll({ dueOnly: true, signal }).catch((error: unknown) => {
-          if (signal.aborted) return;
-          console.error(JSON.stringify({
-            level: 'error',
-            message: 'scheduled reconciliation failed',
-            detail: error instanceof Error ? error.message : String(error),
-          }));
-        });
+        await reconcileTick(service, backfillRequests, requests, signal);
       }), config.reconcileIntervalSeconds * 1000)
     : undefined;
   reconcileTimer?.unref();

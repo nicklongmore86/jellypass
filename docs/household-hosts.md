@@ -268,7 +268,9 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   `unauthorized`, `rate_limited`, `invalid`, `not_found`, `hidden_limit`,
   `unavailable`, `kids_restricted`); no label names a title.
 - **Kids mode.** While a household's Kids mode is on, its kids profiles get
-  `403 {"error":"kids_restricted"}` from Get this, search and Discover. On a
+  `403 {"error":"kids_restricted"}` from Get this unless the restrictions’
+  `householdApp.getThis` is true, and from search and Discover unless
+  `householdApp.discover` is true. Missing or invalid restrictions refuse both. On a
   device bound to it, only kids profiles are listed, sign in, and are
   accepted, on HTTP and on the WebSocket. A request is on a bound device if
   any DeviceId it carries is bound: every `DeviceId` field of every
