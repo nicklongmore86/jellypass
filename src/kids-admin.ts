@@ -13,6 +13,14 @@ export const MAX_KIDS_LABEL_LENGTH = 64;
  * administrator stops being a kids profile within this time. Every change made on the admin site reads it afresh.
  */
 export const KIDS_ADMINISTRATORS_TTL_MS = 10_000;
+/** How long a failed lookup of Jellyfin's administrators is reused (a bound device admits no one meanwhile). */
+export const KIDS_ADMINISTRATORS_FAILURE_TTL_MS = 5_000;
+/** The longest a lookup of Jellyfin's administrators is waited for before it counts as failed. */
+export const KIDS_ADMINISTRATORS_TIMEOUT_MS = 3_000;
+/** The longest a switch-only save waits for Jellyfin's users to name the members in its answer. */
+const VIEW_USERS_TIMEOUT_MS = 2_000;
+
+type JellyfinUserLike = { Id: string; Name: string; Policy?: { IsAdministrator?: boolean } };
 const ROOT: KidsActor = { kind: 'root' };
 
 /** A device as a household's address saw it: the client metadata of its last request there. */
@@ -48,6 +56,10 @@ export interface KidsAdminOptions {
   now?: () => Date;
   /** How long Jellyfin's administrators are reused (default KIDS_ADMINISTRATORS_TTL_MS). */
   administratorsTtlMs?: number;
+  /** How long a failed lookup of them is reused (default KIDS_ADMINISTRATORS_FAILURE_TTL_MS). */
+  administratorsFailureTtlMs?: number;
+  /** The longest a lookup of them is waited for (default KIDS_ADMINISTRATORS_TIMEOUT_MS). */
+  administratorsTimeoutMs?: number;
 }
 
 /**
@@ -64,44 +76,88 @@ export class KidsAdmin {
   readonly #refusals = new Map<KidsRefusalPath, number>();
   #queue: Promise<unknown> = Promise.resolve();
   readonly #administratorsTtlMs: number;
-  #administrators: { ids: Promise<string[]>; expires: number } | undefined;
+  readonly #administratorsFailureTtlMs: number;
+  readonly #administratorsTimeoutMs: number;
+  /** The last lookup's result (undefined: it failed), until `expires` (a #now() time in milliseconds). */
+  #administrators: { ids: string[] | undefined; expires: number } | undefined;
+  /** The last administrators a lookup found, however old. */
+  #knownAdministrators: string[] | undefined;
+  /** The lookup under way, which every caller shares. */
+  #lookup: Promise<string[] | undefined> | undefined;
 
   public constructor(options: KidsAdminOptions) {
     this.#store = options.store;
     this.#jellyfin = options.jellyfin;
     this.#now = options.now ?? (() => new Date());
     this.#administratorsTtlMs = options.administratorsTtlMs ?? KIDS_ADMINISTRATORS_TTL_MS;
+    this.#administratorsFailureTtlMs = options.administratorsFailureTtlMs ?? KIDS_ADMINISTRATORS_FAILURE_TTL_MS;
+    this.#administratorsTimeoutMs = options.administratorsTimeoutMs ?? KIDS_ADMINISTRATORS_TIMEOUT_MS;
   }
 
   /**
    * The scope of a request to a household's address that carries these DeviceIds (see kidsScope). While the household's
-   * Kids mode is on, Jellyfin's administrators now (reused for KIDS_ADMINISTRATORS_TTL_MS) are never kids profiles; if
-   * Jellyfin cannot list them, the scope fails closed (see kidsScope). Never throws.
+   * Kids mode is on, Jellyfin's administrators are never kids profiles:
+   * - a request from a bound device waits for Jellyfin's administrators now (a lookup reused for
+   *   KIDS_ADMINISTRATORS_TTL_MS, shared by every caller, given up after KIDS_ADMINISTRATORS_TIMEOUT_MS; a failure is
+   *   reused for KIDS_ADMINISTRATORS_FAILURE_TTL_MS), and admits no one if Jellyfin cannot say (see kidsScope);
+   * - any other request never waits: who may act is every member whatever the administrators are, and the kids profiles
+   *   (for the app's refusals) leave out the administrators last known, while a lookup is started if the last is old.
+   * Never throws.
    */
   public async scope(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): Promise<KidsScope> {
     const kids = this.#store.getHouseholdKids(householdId);
     if (!kids?.enabled) return kidsScope(memberIds, kids, deviceIds, []);
-    const administrators = await this.#administratorIds().catch(() => undefined);
+    const unbound = kidsScope(memberIds, kids, deviceIds, this.#knownAdministrators ?? []);
+    if (!unbound.deviceBound) {
+      if (!this.#fresh()) void this.#administratorIds();
+      return unbound;
+    }
+    const administrators = await this.#administratorIds();
     return kidsScope(memberIds, this.#store.getHouseholdKids(householdId), deviceIds, administrators);
   }
 
+  /** Whether the last lookup of Jellyfin's administrators (a success or a failure) may still be reused. */
+  #fresh(): boolean {
+    return this.#administrators !== undefined && this.#now().getTime() < this.#administrators.expires;
+  }
+
   /**
-   * Jellyfin's administrators, reused for KIDS_ADMINISTRATORS_TTL_MS unless `users` were just read. A kids profile found
-   * to be an administrator (promoted after it was chosen) is taken out of its household's kids profiles, with a warning.
+   * Jellyfin's administrators, or undefined if Jellyfin could not list them (see scope): the last lookup's result while
+   * it is fresh, else the lookup under way, else a new one. With `users` just read, they are the result. A kids profile
+   * found to be an administrator (promoted after it was chosen) is taken out of its household's kids profiles, with a
+   * warning. Never rejects.
    */
-  #administratorIds(users?: ReadonlyArray<{ Id: string; Policy?: { IsAdministrator?: boolean } }>): Promise<string[]> {
-    const now = Date.now();
-    if (!users && this.#administrators && now < this.#administrators.expires) return this.#administrators.ids;
-    const ids = (users ? Promise.resolve(users) : this.#jellyfin.getUsers()).then((list) => {
+  #administratorIds(users?: readonly JellyfinUserLike[]): Promise<string[] | undefined> {
+    if (users) {
+      this.#remember(administratorsOf(users));
+      return Promise.resolve(this.#knownAdministrators);
+    }
+    if (this.#fresh()) return Promise.resolve(this.#administrators?.ids);
+    if (this.#lookup) return this.#lookup;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Jellyfin users lookup timed out')), this.#administratorsTimeoutMs);
+      timer.unref?.();
+    });
+    const lookup = Promise.race([this.#jellyfin.getUsers(), timeout]).then((list) => {
       if (!Array.isArray(list)) throw new Error('Jellyfin users must be an array');
-      return list.filter((user) => user?.Policy?.IsAdministrator === true && typeof user.Id === 'string').map((user) => user.Id);
+      this.#remember(administratorsOf(list));
+      return this.#knownAdministrators;
+    }, () => {
+      this.#administrators = { ids: undefined, expires: this.#now().getTime() + this.#administratorsFailureTtlMs };
+      return undefined;
+    }).finally(() => {
+      clearTimeout(timer);
+      if (this.#lookup === lookup) this.#lookup = undefined;
     });
-    const entry = { ids, expires: now + this.#administratorsTtlMs };
-    this.#administrators = entry;
-    ids.then((administrators) => this.#pruneAdministrators(administrators), () => {
-      if (this.#administrators === entry) this.#administrators = undefined;
-    });
-    return ids;
+    this.#lookup = lookup;
+    return lookup;
+  }
+
+  #remember(administrators: string[]): void {
+    this.#administrators = { ids: administrators, expires: this.#now().getTime() + this.#administratorsTtlMs };
+    this.#knownAdministrators = administrators;
+    this.#pruneAdministrators(administrators);
   }
 
   /** Takes Jellyfin administrators out of every household's kids profiles (see #administratorIds). */
@@ -170,19 +226,38 @@ export class KidsAdmin {
     return this.#serialized(async () => {
       const group = this.#store.getGroup(groupId);
       if (!group) throw new Error('group not found');
-      const users = await this.#jellyfin.getUsers();
       const current = this.#store.getHouseholdKids(group.id);
       const profileIds = change.profileIds ?? current?.profileIds ?? [];
-      if (change.profileIds !== undefined || (change.enabled ?? current?.enabled) === true) {
-        const administrator = profileIds.find((id) => users.some((user) => sameUser(user.Id, id) && user.Policy?.IsAdministrator === true));
-        if (administrator) throw new Error(`profileIds must contain only profiles that are not a Jellyfin administrator: ${administrator} is one`);
-        const outsider = profileIds.find((id) => !group.userIds.some((member) => sameUser(member, id)));
-        if (outsider) throw new Error(`profileIds must contain only members of the household: ${outsider} is not one`);
+      if (change.profileIds === undefined && (change.enabled ?? current?.enabled) !== true) {
+        // Turning Kids mode off (or a save that leaves it off) checks nothing, so it asks Jellyfin nothing: it works while
+        // Jellyfin is down, when a bound device admits no one. Jellyfin's users only name the members in the answer.
+        await this.#store.setHouseholdKids(group.id, change, ROOT);
+        return this.#view(group.id, group.userIds, await this.#usersForView());
       }
+      // Anything else sets profiles or leaves Kids mode on, so the resulting profiles are checked with Jellyfin now.
+      const users = await this.#jellyfin.getUsers();
+      const administrator = profileIds.find((id) => users.some((user) => sameUser(user.Id, id) && user.Policy?.IsAdministrator === true));
+      if (administrator) throw new Error(`profileIds must contain only profiles that are not a Jellyfin administrator: ${administrator} is one`);
+      const outsider = profileIds.find((id) => !group.userIds.some((member) => sameUser(member, id)));
+      if (outsider) throw new Error(`profileIds must contain only members of the household: ${outsider} is not one`);
       await this.#store.setHouseholdKids(group.id, change, ROOT);
-      void this.#administratorIds(users).catch(() => undefined);
+      void this.#administratorIds(users);
       return this.#view(group.id, group.userIds, users);
     });
+  }
+
+  /** Jellyfin's users if it lists them within VIEW_USERS_TIMEOUT_MS, else none (an answer then names members by ID). */
+  async #usersForView(): Promise<readonly JellyfinUserLike[]> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<JellyfinUserLike[]>((resolve) => {
+      timer = setTimeout(() => resolve([]), VIEW_USERS_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([this.#jellyfin.getUsers().catch(() => []), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -363,4 +438,9 @@ function log(message: string, fields: Record<string, unknown>, level: 'info' | '
   const line = JSON.stringify({ level, message, ...fields });
   if (level === 'warn') console.warn(line);
   else console.info(line);
+}
+
+/** The IDs of the administrators among Jellyfin's users. */
+function administratorsOf(users: readonly JellyfinUserLike[]): string[] {
+  return users.filter((user) => user?.Policy?.IsAdministrator === true && typeof user.Id === 'string').map((user) => user.Id);
 }

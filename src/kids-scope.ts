@@ -58,38 +58,111 @@ const DEVICE_ID_HEADERS = new Set(['authorization', 'x-emby-authorization', 'x-e
  * Every DeviceId a request carries, however it gives one, so that a request is bound if any of them is (see
  * {@link kidsScope}):
  * - every `DeviceId` field (repeated ones included) of every `Authorization` and `X-Emby-Authorization` line, whatever
- *   its scheme, quoted values that hold commas included (see {@link authorizationFieldList});
+ *   its scheme, quoted values that hold commas included (see {@link authorizationDeviceIdValues});
  * - every `X-Emby-Device-Id` line;
  * - every `deviceId` query parameter, in any letter case.
  * `rawHeaders` are Node's `request.rawHeaders` (name, value, name, value…): unlike `request.headers`, they keep every line
- * of a repeated header, which Node otherwise drops (`Authorization`) or joins. A header value is taken both as given and
- * percent-decoded, as Jellyfin decodes it. Empty values are left out; duplicates are kept once.
+ * of a repeated header, which Node otherwise drops (`Authorization`) or joins. Each value found is kept in every form a
+ * reader might give it (see {@link deviceIdForms}), Jellyfin's own included, so no reading of it can step out of a
+ * binding. Empty values are left out; duplicates are kept once.
  */
 export function requestDeviceIds(rawHeaders: readonly string[], query: Iterable<[string, string]>): string[] {
   const ids = new Set<string>();
   const add = (value: string) => {
-    for (const id of [value.trim(), urlDecode(value).trim()]) if (id) ids.add(id);
+    // A DeviceId is compared trimmed (see deviceKey), so each form is kept trimmed.
+    for (const id of deviceIdForms(value)) ids.add(id.trim());
   };
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
     const name = (rawHeaders[index] as string).toLowerCase();
     const value = rawHeaders[index + 1] as string;
     if (!DEVICE_ID_HEADERS.has(name)) continue;
     if (name === 'x-emby-device-id') add(value);
-    else for (const [field, fieldValue] of authorizationFieldList(value)) if (field === 'deviceid') add(fieldValue);
+    else for (const raw of authorizationDeviceIdValues(value)) add(raw);
   }
   for (const [name, value] of query) {
-    if (name.toLowerCase() === 'deviceid' && value.trim()) ids.add(value.trim());
+    if (name.toLowerCase() === 'deviceid') add(value);
   }
   return [...ids];
 }
 
 /**
- * Every field of an authorization header value, in order and repeated ones included, as `[lower-case name, value]`: the
- * value unquoted and trimmed but still percent-encoded (see {@link urlDecode}). Fields are split on commas outside double
- * quotes, as Jellyfin splits them, so a quoted value may hold commas. A scheme (`MediaBrowser `, `Emby `), or anything
- * else before a field's name (such as a second scheme where two header lines were joined), is not part of the name.
+ * Every `DeviceId` value an authorization header value may hold, as given (quotes and percent-encoding left in), read
+ * three ways so that none is missed:
+ * - exactly as Jellyfin's AuthorizationContext.GetParts reads the header (a quote opens or closes a value, a comma
+ *   outside one ends a field, an `=` outside one starts its value), after the scheme and also from the very start;
+ * - as {@link authorizationFieldList} reads it (a field's name is the text before its first `=`);
+ * - and every `DeviceId=` anywhere in it, up to the next quote or comma, whatever quoting surrounds it.
+ * Names are matched in any letter case.
  */
-export function authorizationFieldList(value: string): Array<[string, string]> {
+export function authorizationDeviceIdValues(value: string): string[] {
+  const values: string[] = [];
+  const firstSpace = value.indexOf(' ');
+  for (const parameters of firstSpace < 0 ? [value] : [value, value.slice(firstSpace + 1)]) {
+    for (const [key, raw] of jellyfinParts(parameters)) if (lastWord(key) === 'deviceid') values.push(raw);
+  }
+  for (const [name, raw] of rawAuthorizationFields(value)) if (name === 'deviceid') values.push(raw);
+  for (const match of value.matchAll(/deviceid\s*=\s*((?:\\?")*)([^",\\]*)/gi)) values.push(`${match[1] ?? ''}${match[2] ?? ''}`, match[2] ?? '');
+  return values;
+}
+
+/**
+ * Every form of a DeviceId value as given that a reader may take it as: as given or percent-decoded (as Jellyfin decodes
+ * it), with backslash-escaped quotes unescaped or not, trimmed or not; each with one enclosing quote taken off each end,
+ * with every quote taken off both ends (as Jellyfin does), and as it is; and each of those percent-decoded again. Empty
+ * forms are left out.
+ */
+export function deviceIdForms(value: string): string[] {
+  const forms = new Set<string>();
+  for (const decoded of [value, urlDecode(value)]) {
+    const unescaped = decoded.replace(/\\"/g, '"');
+    for (const given of [decoded, decoded.trim(), unescaped, unescaped.trim()]) {
+      const one = given.replace(/^"/, '').replace(/"$/, '');
+      const all = given.replace(/^"+|"+$/g, '');
+      for (const form of [given, one, all, one.trim(), all.trim(), all.trim().replace(/^"+|"+$/g, '')]) {
+        forms.add(form);
+        forms.add(urlDecode(form));
+      }
+    }
+  }
+  return [...forms].filter((form) => form.trim() !== '');
+}
+
+/**
+ * The fields of authorization parameters exactly as Jellyfin 10.11's AuthorizationContext.GetParts splits them, every one
+ * kept (Jellyfin keeps the last of a repeated key), each value as given: a quote opens or closes a value, a comma outside
+ * one ends a field, and an `=` outside one ends its key.
+ */
+function jellyfinParts(parameters: string): Array<[string, string]> {
+  const parts: Array<[string, string]> = [];
+  let escaped = false;
+  let start = 0;
+  let key = '';
+  for (let index = 0; index < parameters.length; index += 1) {
+    const character = parameters[index];
+    if (character === '"' || character === ',') {
+      escaped = !escaped === (character === '"');
+      if (character === ',' && !escaped) {
+        if (start < index) {
+          parts.push([key, parameters.slice(start, index)]);
+          key = '';
+        }
+        start = index + 1;
+      }
+    } else if (!escaped && character === '=') {
+      key = parameters.slice(start, index).trim();
+      start = index + 1;
+    }
+  }
+  if (start < parameters.length) parts.push([key, parameters.slice(start)]);
+  return parts;
+}
+
+function lastWord(text: string): string {
+  return text.trim().split(/\s+/).at(-1)?.toLowerCase() ?? '';
+}
+
+/** {@link authorizationFieldList}'s fields with each value as given: quotes and surrounding spaces left in. */
+function rawAuthorizationFields(value: string): Array<[string, string]> {
   const parts: string[] = [];
   let part = '';
   let quoted = false;
@@ -105,12 +178,24 @@ export function authorizationFieldList(value: string): Array<[string, string]> {
   for (const entry of parts) {
     const equals = entry.indexOf('=');
     if (equals < 0) continue;
-    const name = entry.slice(0, equals).trim().split(/\s+/).at(-1)?.toLowerCase() ?? '';
-    let fieldValue = entry.slice(equals + 1).trim();
-    if (fieldValue.startsWith('"')) fieldValue = fieldValue.slice(1, fieldValue.endsWith('"') && fieldValue.length > 1 ? -1 : undefined);
-    if (/^[a-z_-]+$/i.test(name)) fields.push([name, fieldValue.trim()]);
+    const name = lastWord(entry.slice(0, equals));
+    if (/^[a-z_-]+$/i.test(name)) fields.push([name, entry.slice(equals + 1)]);
   }
   return fields;
+}
+
+/**
+ * Every field of an authorization header value, in order and repeated ones included, as `[lower-case name, value]`: the
+ * value unquoted and trimmed but still percent-encoded (see {@link urlDecode}). Fields are split on commas outside double
+ * quotes, as Jellyfin splits them, so a quoted value may hold commas. A scheme (`MediaBrowser `, `Emby `), or anything
+ * else before a field's name (such as a second scheme where two header lines were joined), is not part of the name.
+ */
+export function authorizationFieldList(value: string): Array<[string, string]> {
+  return rawAuthorizationFields(value).map(([name, raw]) => {
+    let fieldValue = raw.trim();
+    if (fieldValue.startsWith('"')) fieldValue = fieldValue.slice(1, fieldValue.endsWith('"') && fieldValue.length > 1 ? -1 : undefined);
+    return [name, fieldValue.trim()];
+  });
 }
 
 /**

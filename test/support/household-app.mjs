@@ -855,6 +855,9 @@ export async function createFakeJellyfinForApp(state) {
     const parameter = (name) => [...url.searchParams].find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
     const itemOf = (item) => ({ Id: item.Id, Name: item.Name, Type: item.Type, ProviderIds: item.ProviderIds, ProductionYear: item.ProductionYear, Tags: item.Tags ?? [] });
     if (request.method === 'GET' && url.pathname === '/Users') {
+      // `state.adminUsersCalls` counts these; `state.adminUsersGate` (a promise) holds every answer until it settles.
+      state.adminUsersCalls = (state.adminUsersCalls ?? 0) + 1;
+      if (state.adminUsersGate) await state.adminUsersGate;
       if (state.failAdminUsers) return send(response, 500, { message: 'canary failure' });
       return send(response, 200, Object.entries(state.jellyfinUsers).map(([Id, user]) => ({ Id, Name: user.Name, Policy: user.Policy })));
     }

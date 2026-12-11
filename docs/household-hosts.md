@@ -277,8 +277,9 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   its token alone. A Jellyfin administrator is never a kids profile: one
   promoted after being chosen drops out within 10 seconds (and out of the
   saved kids profiles, with a warning in the log), and while Jellyfin cannot
-  list its users a bound device accepts no one. Sign-out works for every
-  member. `jfa_kids_refusals_total{path}` counts what Kids mode refused
+  list its users a bound device accepts no one (turning Kids mode off needs
+  no Jellyfin). Only a request from a bound device waits for that list;
+  sign-out works for every member and never waits for it. `jfa_kids_refusals_total{path}` counts what Kids mode refused
   (`sign_in`, `token`, `websocket`, `app_get_this`, `app_search`,
   `app_discover`).
 

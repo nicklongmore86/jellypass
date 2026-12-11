@@ -226,10 +226,6 @@ export class HouseholdGateway {
       writeJson(response, 404, { error: 'household_not_found' }, appPath ? NEVER_STORE : {});
       return;
     }
-    // Every membership check below but sign-out's uses the request's scope: on a device bound to the household's Kids
-    // mode, the kids profiles alone (see kids-scope.ts).
-    const scope = await this.#scopeOf(request, requestUrl, householdId, householdMemberIds, true);
-    const memberIds = [...scope.effectiveMemberIds];
     const tv = this.#tvAssetsFor(householdId);
     const decision = route === undefined ? undefined : this.#decide(request.method, route, requestUrl.searchParams, tv !== undefined);
     if (decision === undefined) {
@@ -237,6 +233,12 @@ export class HouseholdGateway {
       writeJson(response, 400, { error: 'invalid_request' }, NEVER_STORE);
       return;
     }
+    // Every membership check below but sign-out's uses the request's scope: on a device bound to the household's Kids
+    // mode, the kids profiles alone (see kids-scope.ts). Sign-out uses every member, so it never waits for the scope.
+    const scope = decision.kind === 'signOut'
+      ? kidsScope(householdMemberIds, undefined, [], [])
+      : await this.#scopeOf(request, requestUrl, householdId, householdMemberIds, true);
+    const memberIds = [...scope.effectiveMemberIds];
     // The Samsung app (another origin) reads the app API and the add-on's files on a household host the add-on is on for;
     // its preflight is answered here, before any token is looked at (see tv-cors.ts).
     if (tv && (decision.kind === 'app' || decision.kind === 'tvAsset')) {
