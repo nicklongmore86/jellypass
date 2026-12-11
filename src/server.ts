@@ -167,6 +167,7 @@ export function makeServers(
           appAssets: AppAssets.load(),
           app: new HouseholdApp({
             ...options.householdApp,
+            kidsAppAllowed: (householdId, flag) => service.kidsAppAllowed(householdId, flag),
             enabled: (householdId) => service.getHouseholdFeatures(householdId).appEnabled,
             householdName: (householdId) => service.getHouseholdName(householdId),
             householdTotal: () => service.getHouseholdTotal(),
@@ -428,13 +429,16 @@ export function makeServers(
           await service.dismissKidsNotice(id, ids([segments[5]])[0]!); return json(response, 200, { status: 'dismissed' });
         }
         if (request.method === 'GET' && segments.length === 6 && segments[4] === 'libraries' && segments[5] === 'survey') {
-          if ([...url.searchParams.keys()].some(k => !['maxScore', 'blockUnrated'].includes(k))) throw new Error('invalid survey parameter');
+          if ([...url.searchParams.keys()].some(k => !['maxScore', 'maxSubScore', 'blockUnrated'].includes(k))) throw new Error('invalid survey parameter');
           const raw = url.searchParams.get('maxScore');
           const max = raw === null ? null : Number(raw);
           if (raw !== null && (!raw.trim() || !Number.isFinite(max) || max! < 0)) throw new Error('invalid maxScore');
+          const rawSub = url.searchParams.get('maxSubScore');
+          const maxSub = rawSub === null ? null : Number(rawSub);
+          if (rawSub !== null && (!rawSub.trim() || !Number.isFinite(maxSub) || maxSub! < 0 || max === null)) throw new Error('invalid maxSubScore');
           const blocked = url.searchParams.get('blockUnrated')?.split(',').filter(Boolean) ?? [];
           if (blocked.some(t => !(UNRATED_TYPES as readonly string[]).includes(t))) throw new Error('invalid blockUnrated');
-          return json(response, 200, { libraries: await service.kidsLibrarySurvey(id, max, blocked) });
+          return json(response, 200, { libraries: await service.kidsLibrarySurvey(id, max, blocked, maxSub) });
         }
         if (segments[4] === 'restrictions') {
           if (segments.length === 5 && request.method === 'GET') return json(response, 200, { restrictions: service.getKidsRestrictions(id) });

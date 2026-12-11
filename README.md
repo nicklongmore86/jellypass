@@ -255,15 +255,21 @@ Importing a user with all-library access returns `warnings: ['all_libraries_conv
 and displays a notice: Kids uses an explicit list, so future libraries need review.
 
 This stores configuration only; applying policies to Jellyfin is a separate
-step. The schema remains 9 and existing households need no migration.
+step. The Get this and Discover switches allow these app features for Kids profiles
+only when explicitly enabled; missing restrictions keep both blocked. Turning
+Kids mode off pauses these app restrictions. The schema remains 9 and existing
+households need no migration.
 
 The authenticated admin listener exposes `GET /v1/kids/presets`,
-`GET /v1/kids/parental-ratings`, and the following group routes under
+`GET /v1/kids/parental-ratings` (each label includes `unrated`), and the following
+group routes under
 `/v1/groups/{id}/kids`:
 
 - `GET /libraries/survey?maxScore=10&blockUnrated=Movie,Series` returns per-library
   rating histograms, unrated shares, hidden counts, flags and suggestions.
-  Both query parameters are optional; omit them for no maximum or unrated block.
+  The optional `maxSubScore` refines the maximum at the same rating score and
+  requires `maxScore`. All parameters are optional; omit them for no maximum or
+  unrated block.
   Survey data is cached until the next catalog sync. Series count once.
 - `GET /restrictions` returns the saved restrictions, or `null` inside the
   `restrictions` response field before the first save.
@@ -282,7 +288,8 @@ those original values, including for a profile removed from Kids. Baselines also
 survive household membership removal and group deletion. Open **Kids policy
 status** above the group list to release retained policies for detached profiles.
 State is removed only after successful release or deletion confirmed on two
-consecutive reconcile ticks. A per-user 404 alone never removes a baseline:
+consecutive ordinary reconcile intervals with independent corroboration.
+A per-user 404 alone never removes a baseline:
 each confirmation also needs a successful, non-empty user list that lacks the
 profile and still includes another known JellyPass member. Unconfirmed missing
 users and detached baselines produce self-check warnings.

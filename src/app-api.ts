@@ -151,7 +151,7 @@ const APP_ERRORS: Record<Exclude<AppOutcome, 'ok'>, { status: number; body: { er
   /** Only from hiding a new title past MAX_HIDDEN_TITLES_PER_MEMBER: decided by the caller's own hidden titles alone. */
   hidden_limit: { status: 409, body: { error: 'hidden_limit_reached' } },
   unavailable: { status: 502, body: { error: 'unavailable' } },
-  /** A kids profile (see KidsScope) asked for "Get this", search or Discover, none of which Kids mode offers. */
+  /** A kids profile (see KidsScope) asked for "Get this", search or Discover without the corresponding household permission. */
   kids_restricted: { status: 403, body: { error: 'kids_restricted' } },
 };
 /** The endpoints a kids profile is refused, with the path jfa_kids_refusals_total counts each under. */
@@ -246,6 +246,7 @@ interface SignOutLimits {
 
 export interface HouseholdAppOptions {
   enabled?: (householdId: string) => boolean;
+  kidsAppAllowed?: (householdId: string, flag: 'getThis' | 'discover') => boolean;
   /** Titles, from TMDB. */
   catalogue: Pick<TmdbClient, 'search' | 'discover' | 'network' | 'networkFilms' | 'studio' | 'movie' | 'collection' | 'tv' | 'season'>;
   /** Seerr's administrator blocklist, read with the admin key. */
@@ -478,6 +479,7 @@ interface Route {
 }
 
 export class HouseholdApp implements HouseholdAppHandler {
+  readonly #kidsAppAllowed: HouseholdAppOptions['kidsAppAllowed'];
   readonly #catalogue: HouseholdAppOptions['catalogue'];
   readonly #blocklistSource: HouseholdAppOptions['blocklist'];
   readonly #enabled: NonNullable<HouseholdAppOptions['enabled']>;
@@ -516,6 +518,7 @@ export class HouseholdApp implements HouseholdAppHandler {
   readonly #tmdb: FairDispatcher;
 
   public constructor(options: HouseholdAppOptions) {
+    this.#kidsAppAllowed = options.kidsAppAllowed;
     this.#catalogue = options.catalogue;
     this.#blocklistSource = options.blocklist;
     this.#members = options.members;
@@ -713,9 +716,9 @@ export class HouseholdApp implements HouseholdAppHandler {
     // Counted only for the household's own members, so no one else can use up its burst.
     if (this.#byHousehold.increment(context.householdId) > MAX_APP_REQUESTS_PER_HOUSEHOLD_BURST) return answer('rate_limited');
     if (!route) return answer('not_found');
-    // Kids profiles get no "Get this", search or Discover (until per-household switches decide it).
+    // Kids app access requires an explicit permission in the current valid restrictions.
     const kidsRefusal = KIDS_REFUSED[route.endpoint];
-    if (kidsRefusal && isKidsCaller(context, caller)) {
+    if (kidsRefusal && isKidsCaller(context, caller) && this.#kidsAppAllowed?.(context.householdId, route.endpoint === 'get' ? 'getThis' : 'discover') !== true) {
       context.kids?.refused(kidsRefusal);
       return answer('kids_restricted');
     }

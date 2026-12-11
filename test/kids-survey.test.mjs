@@ -174,12 +174,12 @@ describe('Kids survey and restrictions', () => {
     const base = '/v1/groups/house/kids';
     assert.equal((await call('/v1/kids/presets', 'GET', undefined, false)).status, 401);
     assert.equal((await call('/v1/kids/presets')).body.presets.length, 3);
-    assert.deepEqual((await call('/v1/kids/parental-ratings')).body.ratings, ratings);
+    assert.deepEqual((await call('/v1/kids/parental-ratings')).body.ratings, ratings.map(r => ({ ...r, unrated: ['NR'].includes(r.Name) })));
     assert.equal((await call(base + '/restrictions')).body.restrictions, null);
     assert.equal((await call(base + '/libraries/survey?maxScore=10&blockUnrated=Movie')).body.libraries[0].estimatedHidden, 4);
     assert.equal(reads, 1);
     await service.syncLibraryCatalog(); await call(base + '/libraries/survey'); assert.equal(reads, 2);
-    for (const query of ['maxScore=bad', 'maxScore=-1', 'blockUnrated=Episode', 'other=1']) assert.equal((await call(base + '/libraries/survey?' + query)).status, 400);
+    for (const query of ['maxSubScore=2', 'maxScore=10&maxSubScore=bad', 'maxScore=10&maxSubScore=-1', 'maxScore=10&maxSubScore=', 'maxScore=bad', 'maxScore=-1', 'blockUnrated=Episode', 'other=1']) assert.equal((await call(base + '/libraries/survey?' + query)).status, 400);
     assert.equal((await call(base + '/restrictions', 'PUT', { ...draft(), switches: {} })).status, 400);
     const saved = await call(base + '/restrictions', 'PUT', draft()); assert.equal(saved.status, 200); assert.equal(saved.body.restrictions.revision, 1);
     assert.equal((await call(base + '/restrictions/import', 'POST', { userId: 'admin' })).status, 400);
@@ -275,7 +275,36 @@ it('a rejected old survey request cannot evict the newer cached promise after ca
   rejectOld(new Error('old survey failed'));
   await rejected;
   resolveNew(snapshot);
-  assert.deepEqual(await fresh, ratings);
-  assert.deepEqual(await service.kidsParentalRatings(), ratings);
+  assert.deepEqual(await fresh, ratings.map(r => ({ ...r, unrated: r.Name === 'NR' })));
+  assert.deepEqual(await service.kidsParentalRatings(), ratings.map(r => ({ ...r, unrated: r.Name === 'NR' })));
   assert.equal(reads, 2);
+});
+
+it('survey applies sub-score boundaries at equal scores without changing unrated treatment', () => {
+  const data = { ratings: [{ Name: 'Low', Value: 10, SubScore: 1 }, { Name: 'Equal', Value: 10, SubScore: 2 }, { Name: 'High', Value: 10, SubScore: 3 }, { Name: 'Older', Value: 11 }, { Name: 'Young', Value: 7, SubScore: 9 }, { Name: 'NR', Value: 0, SubScore: 99 }], libraries: [{ ...libraries[0], items: ['Low', 'Equal', 'High', 'Older', 'Young', 'NR'].map((r, i) => item(String(i), r)) }] };
+  assert.equal(survey(data, 10, ['Movie'], 2)[0].hiddenByRating, 2);
+  assert.equal(survey(data, 10, ['Movie'], 2)[0].hiddenByUnrated, 1);
+  assert.equal(survey(data, 10, [], null)[0].hiddenByRating, 1);
+  assert.equal(survey(data, null, [], 2)[0].hiddenByRating, 0);
+});
+it('parental ratings marks all normalized unrated aliases on the server', async t => {
+  const { store } = await fixture(t);
+  const labels = ['', 'NR', 'Unrated', 'Not Rated', 'n/a', 'US-NR', ' GB-Not Rated ', 'PG-13', 'TV-14', 'US-PG'];
+  const service = new AccessService({ fetchKidsSurvey: async () => ({ libraries: [], ratings: [...labels.map(Name => ({ Name, Value: 0 })), { Name: 'Unscored label' }] }) }, store);
+  assert.deepEqual((await service.kidsParentalRatings()).map(r => r.unrated), [true, true, true, true, true, true, true, false, false, false, true]);
+});
+
+it('admin survey accepts maxSubScore and uses it in the returned estimates', async t => {
+  const { store } = await fixture(t);
+  const data = { ratings: [{ Name: 'PG', Value: 10, SubScore: 3 }], libraries: [{ ...libraries[0], items: [item('one', 'PG')] }] };
+  const service = new AccessService({ fetchKidsSurvey: async () => data }, store);
+  const server = makeServers(service, { admin: 'admin-secret', webhook: 'webhook-secret' }).admin;
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const root = `http://127.0.0.1:${server.address().port}/v1/groups/house/kids/libraries/survey?maxScore=10`;
+  for (const [query, hidden] of [['', 0], ['&maxSubScore=2', 1], ['&maxSubScore=3', 0]]) {
+    const response = await fetch(root + query, { headers: { Authorization: 'Bearer admin-secret' } });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).libraries[0].hiddenByRating, hidden);
+  }
 });

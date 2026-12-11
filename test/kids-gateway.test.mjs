@@ -1096,3 +1096,17 @@ describe('Kids mode: the administrators lookup, on a controlled clock', () => {
     assert.equal(done.jellyfin.signals[0].aborted, false);
   });
 });
+
+for (const enabled of [true, false]) for (const getThis of [true, false]) for (const discover of [true, false]) {
+  it(`Kids app flags getThis=${getThis} discover=${discover} while enabled=${enabled}`, async t => {
+    const { app } = await boundApp(t, { enabled });
+    const restrictions = { maxParentalRating: null, blockUnratedItems: [], switches: Object.fromEntries(['EnableLiveTvManagement', 'EnableLiveTvAccess', 'EnablePublicSharing', 'EnableSharedDeviceControl', 'EnableRemoteControlOfOtherUsers', 'EnableContentDeletion'].map(key => [key, false])) };
+    const saved = await admin(app, 'PUT', '/v1/groups/grove/kids/restrictions', { ...restrictions, libraries: { included: [], reviewed: {} }, householdApp: { getThis, discover } });
+    assert.equal(saved.status, 200, saved.text);
+    for (const [method, path, allowed] of [['GET', '/search?q=synthetic', discover], ['GET', '/discover/trending', discover], ['GET', '/discover/sources', discover], ['POST', '/movie/900001/get', getThis]]) {
+      const result = await get(app.port, APP + path, { ...on(OTHER_DEVICE, 'token-ann'), 'Content-Type': 'application/json' }, { method, body: method === 'POST' ? '{}' : undefined });
+      if (enabled && !allowed) assert.deepEqual(result.json(), { error: 'kids_restricted' });
+      else assert.ok(result.status < 400, `${path} ${result.status} ${result.text}`);
+    }
+  });
+}

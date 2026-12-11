@@ -1,4 +1,4 @@
-import { validPolicyState, validLibraryNotices, type KidsProfilePolicyState, type LibraryNotices, libraryKey } from './kids-policy.js';
+import { validPolicyState, validLibraryNotices, type KidsProfilePolicyState, type LibraryNotices, normalizedIdKey } from './kids-policy.js';
 import { ids, validateRestrictions, type KidsRestrictions } from './kids-restrictions.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -224,14 +224,14 @@ export class GrantStore {
   /** Without a catalog, only clear reviews; an empty catalog explicitly removes all stale notices. */
   async #refreshKidsNotices(libraries?: { id: string; name: string }[]): Promise<boolean> {
     const next = clone(this.#state.kidsLibraryNotices ?? {});
-    const present = libraries && new Set(libraries.map(l => libraryKey(l.id)));
+    const present = libraries && new Set(libraries.map(l => normalizedIdKey(l.id)));
     for (const [groupId, restrictions] of Object.entries(this.#state.kidsRestrictions ?? {})) {
       const notices = next[groupId] ?? {};
-      const reviewed = new Set(Object.keys(restrictions.libraries.reviewed).map(libraryKey));
-      for (const id of Object.keys(notices)) if (reviewed.has(libraryKey(id)) || present && !present.has(libraryKey(id))) delete notices[id];
+      const reviewed = new Set(Object.keys(restrictions.libraries.reviewed).map(normalizedIdKey));
+      for (const id of Object.keys(notices)) if (reviewed.has(normalizedIdKey(id)) || present && !present.has(normalizedIdKey(id))) delete notices[id];
       for (const library of libraries ?? []) {
         ids([library.id]);
-        if (!reviewed.has(libraryKey(library.id)) && !Object.keys(notices).some(id => libraryKey(id) === libraryKey(library.id))) notices[library.id] = { name: library.name, firstSeenAt: new Date().toISOString() };
+        if (!reviewed.has(normalizedIdKey(library.id)) && !Object.keys(notices).some(id => normalizedIdKey(id) === normalizedIdKey(library.id))) notices[library.id] = { name: library.name, firstSeenAt: new Date().toISOString() };
       }
       if (Object.keys(notices).length) next[groupId] = notices;
       else delete next[groupId];
@@ -249,7 +249,7 @@ export class GrantStore {
   public async dismissKidsNotice(groupId: string, libraryId: string): Promise<void> {
     this.#assertOpen(); ids([libraryId]); this.getKidsRestrictions(groupId);
     const notices = this.#state.kidsLibraryNotices?.[normalizeId(groupId)];
-    const key = Object.keys(notices ?? {}).find(id => libraryKey(id) === libraryKey(libraryId));
+    const key = Object.keys(notices ?? {}).find(id => normalizedIdKey(id) === normalizedIdKey(libraryId));
     const notice = key ? notices?.[key] : undefined;
     if (!notice) throw new Error('library notice not found');
     if (notice.dismissedAt) return;

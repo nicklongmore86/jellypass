@@ -14,24 +14,23 @@ export interface KidsProfilePolicyState {
 }
 export type LibraryNotices = Record<string, { name: string; firstSeenAt: string; dismissedAt?: string }>;
 export const normalizedIdKey = (id: string) => id.replace(/-/g, '').toLowerCase();
-export const libraryKey = normalizedIdKey;
 export function snapshot(policy: JellyfinPolicy): ManagedPolicy {
   return structuredClone(Object.fromEntries(MANAGED_KEYS.filter(k => Object.hasOwn(policy, k)).map(k => [k, policy[k]])));
 }
 export function template(r: KidsRestrictions, supportsSubRating: boolean, libraries: { id: string }[]): ManagedPolicy {
-  return { EnableAllFolders: false, EnabledFolders: r.libraries.included.map(id => libraries.find(l => libraryKey(l.id) === libraryKey(id))?.id ?? id), MaxParentalRating: r.maxParentalRating?.score ?? null,
+  return { EnableAllFolders: false, EnabledFolders: r.libraries.included.map(id => libraries.find(l => normalizedIdKey(l.id) === normalizedIdKey(id))?.id ?? id), MaxParentalRating: r.maxParentalRating?.score ?? null,
     ...(supportsSubRating ? { MaxParentalSubRating: r.maxParentalRating?.subScore ?? null } : {}), BlockUnratedItems: r.blockUnratedItems, ...r.switches };
 }
 export function comparable(key: string, value: unknown): unknown {
   if (key === 'MaxParentalRating' || key === 'MaxParentalSubRating') return value ?? null;
-  if (Array.isArray(value)) return [...new Set(value.map(v => key === 'EnabledFolders' ? libraryKey(String(v)) : v))].sort();
+  if (Array.isArray(value)) return [...new Set(value.map(v => key === 'EnabledFolders' ? normalizedIdKey(String(v)) : v))].sort();
   return value;
 }
 export function differences(current: ManagedPolicy, target: ManagedPolicy) {
   return MANAGED_KEYS.filter(key => JSON.stringify(comparable(key, current[key])) !== JSON.stringify(comparable(key, target[key]))).map(field => ({ field, current: current[field], target: target[field] }));
 }
 export function looser(field: string, current: unknown, applied: unknown): boolean {
-  if (field === 'EnabledFolders') return Array.isArray(current) && current.some(id => !Array.isArray(applied) || !applied.some(old => libraryKey(String(old)) === libraryKey(String(id))));
+  if (field === 'EnabledFolders') return Array.isArray(current) && current.some(id => !Array.isArray(applied) || !applied.some(old => normalizedIdKey(String(old)) === normalizedIdKey(String(id))));
   if (field === 'BlockUnratedItems') return Array.isArray(applied) && applied.some(v => !Array.isArray(current) || !current.includes(v));
   if (field === 'MaxParentalRating' || field === 'MaxParentalSubRating') {
     const ceiling = comparable(field, applied), actual = comparable(field, current);

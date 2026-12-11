@@ -367,3 +367,17 @@ describe('cancellation while a reconciliation save is finishing', { timeout: 10_
     assert.deepEqual(logs, []);
   });
 });
+
+it('a Kids store rejection logs its failure and still runs every later tick step', async () => {
+  const { reconcileTick } = await import('../dist/reconcile-tick.js');
+  const calls = [];
+  const errors = mock.method(console, 'error', () => {});
+  try {
+    await reconcileTick({
+      reconcileKidsPolicies: async () => { calls.push('kids'); throw new Error('store write failed'); },
+      reconcileAll: async options => { assert.equal(options.dueOnly, true); calls.push('reconcile'); },
+    }, async () => { calls.push('backfill'); }, { refresh: async () => { calls.push('refresh'); } }, new AbortController().signal);
+    assert.deepEqual(calls, ['kids', 'backfill', 'refresh', 'reconcile']);
+    assert.match(errors.mock.calls[0].arguments[0], /Kids policy reconciliation failed.*store write failed/);
+  } finally { errors.mock.restore(); }
+});

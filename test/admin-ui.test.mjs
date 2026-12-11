@@ -2052,7 +2052,7 @@ describe('Kids restrictions wizard', () => {
       const reply = answer?.(url, init); if (reply) return reply;
       if (url === '/v1/groups') return { status: 200, body: { groups: [group] } };
       if (url === '/v1/kids/presets') return { status: 200, body: { presets: [preset] } };
-      if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'G', Value: 7 }, { Name: 'PG', Value: 10 }, { Name: 'R', Value: 17 }] } };
+      if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'G', Value: 7, unrated: false }, { Name: 'PG', Value: 10, unrated: false }, { Name: 'R', Value: 17, unrated: false }] } };
       if (url.includes('/kids/libraries/survey?')) return { status: 200, body: { libraries: rows } };
       if (url.endsWith('/kids/restrictions')) return { status: 200, body: { restrictions: null } };
       return DATA[url] || SYNCED;
@@ -2087,7 +2087,12 @@ describe('Kids restrictions wizard', () => {
     for (const label of ['Manage live TV', 'Watch live TV', 'Public sharing', 'Control shared devices', 'Control other users’ playback', 'Delete content']) assert.equal(page.document.querySelector('input[aria-label="' + label + '"]').checked, false);
     assert.equal(page.document.querySelector('input[aria-label="Get this"]').checked, false);
     assert.equal(page.document.querySelector('input[aria-label="Discover"]').checked, false);
+    for (const label of ['Get this', 'Discover']) {
+      const input = page.document.querySelector('input[aria-label="' + label + '"]');
+      input.checked = true; input.dispatchEvent(new page.window.Event('change'));
+    }
     await click(page, 'Next'); await click(page, 'Save restrictions');
+    assert.deepEqual(saved.householdApp, { getThis: true, discover: true });
     assert.deepEqual(saved.libraries.included, ['films']);
     assert.equal(saved.libraries.reviewed.broadcast.included, false);
     assert.equal(saved.basedOn.presetId, 'kids');
@@ -2143,7 +2148,7 @@ it('Kids restrictions imports a non-admin user and retains its reviewed library 
     if (url === '/v1/groups') return { status: 200, body: { groups: [{ id: 'house', name: 'House', userIds: [] }] } };
     if (url === '/v1/users') return { status: 200, body: { users: [{ id: 'restricted-user', name: 'Restricted', isAdministrator: false }, { id: 'root-user', name: 'Admin', isAdministrator: true }] } };
     if (url === '/v1/kids/presets') return { status: 200, body: { presets: [{ id: 'kids', name: 'Kids', ...imported }] } };
-    if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'Unrated' }, { Name: 'NR', Value: 0 }, { Name: 'unrated', Value: 0 }, { Name: 'Not Rated', Value: 0 }, { Name: 'n/a', Value: 0 }, { Name: 'US-NR', Value: 0 }, { Name: 'PG', Value: 10 }, { Name: 'R', Value: 17 }] } };
+    if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'Unrated', unrated: true }, { Name: 'NR', Value: 0, unrated: true }, { Name: 'unrated', Value: 0, unrated: true }, { Name: 'Not Rated', Value: 0, unrated: true }, { Name: 'n/a', Value: 0, unrated: true }, { Name: 'US-NR', Value: 0, unrated: true }, { Name: 'Synthetic unscored', Value: 0, unrated: true }, { Name: 'PG', Value: 10, unrated: false }, { Name: 'R', Value: 17, unrated: false }] } };
     if (url.endsWith('/restrictions/import')) { importBody = JSON.parse(init.body); return { status: 200, body: { restrictions: imported, warnings: ['all_libraries_converted'] } }; }
     if (url.endsWith('/restrictions')) return { status: 200, body: { restrictions: null } };
     return DATA[url] || SYNCED;
@@ -2161,6 +2166,8 @@ it('Kids restrictions imports a non-admin user and retains its reviewed library 
   await click('Next');
   assert.ok(page.document.querySelector('#kids-restrictions-dialog').textContent.includes(warning));
   assert.equal(page.document.querySelector('select[aria-label="Maximum rating"]').querySelectorAll('option').length, 3); // no unscored option
+  await click('Next');
+  assert.ok(page.requests.some(url => url.includes('maxScore=10') && url.includes('maxSubScore=2')));
   await click('Cancel');
 });
 
