@@ -687,18 +687,19 @@ export const ADMIN_APP_JS = `
       const [presetReply, ratingReply, current] = await Promise.all([api('/v1/kids/presets'), api('/v1/kids/parental-ratings'), api(base + '/restrictions')]);
       live();
       const presets = presetReply.presets;
-      const ratings = ratingReply.ratings.filter(r => typeof r.Value === 'number').sort((a, b) => a.Value - b.Value);
+      const ratings = ratingReply.ratings.filter(r => typeof r.Value === 'number' && !['NR', 'UNRATED', 'NOT RATED', 'N/A'].includes(r.Name.trim().replace(/^(?!(?:PG|TV)-)[a-z]{2}-/i, '').trim().toUpperCase())).sort((a, b) => a.Value - b.Value);
       let draft = current.restrictions || Object.assign({}, JSON.parse(JSON.stringify(presets[0])), { basedOn: { presetId: presets[0].id }, libraries: { included: [], reviewed: {} } });
       let step = 0;
       let countRequest = 0;
       const epoch = sessionEpoch;
       const dialog = node('dialog', { id: 'kids-restrictions-dialog' });
       const content = node('div');
+      const importWarning = node('p', { role: 'status' });
       const errorText = node('p'); errorText.setAttribute('role', 'alert');
       const back = node('button', { class: 'button quiet', text: 'Back' });
       const next = node('button', { class: 'button', text: 'Next' });
       const cancel = node('button', { class: 'button quiet', text: 'Cancel' });
-      dialog.append(node('h2', { text: group.name + ' · Kids restrictions' }), content, errorText, node('footer', {}, [cancel, back, next]));
+      dialog.append(node('h2', { text: group.name + ' · Kids restrictions' }), content, importWarning, errorText, node('footer', {}, [cancel, back, next]));
       document.body.append(dialog);
       dialog.addEventListener('close', () => dialog.remove());
       cancel.addEventListener('click', () => dialog.close());
@@ -730,7 +731,12 @@ export const ADMIN_APP_JS = `
           importButton.addEventListener('click', async () => {
             if (!user.value) return;
             importButton.disabled = true;
-            try { draft = (await api(base + '/restrictions/import', { method: 'POST', body: JSON.stringify({ userId: user.value }) })).restrictions; errorText.textContent = 'Imported and saved. Continue to review.'; }
+            try {
+              const imported = await api(base + '/restrictions/import', { method: 'POST', body: JSON.stringify({ userId: user.value }) });
+              draft = imported.restrictions;
+              importWarning.textContent = (imported.warnings || []).includes('all_libraries_converted') ? 'This user could see all libraries, including future ones. Kids mode uses an explicit list; new libraries will need review.' : '';
+              errorText.textContent = 'Imported and saved. Continue to review.';
+            }
             catch (error) { errorText.textContent = error.message; }
             finally { importButton.disabled = false; }
           });
@@ -776,7 +782,7 @@ export const ADMIN_APP_JS = `
               draft.libraries.included = draft.libraries.included.filter(id => id !== row.id); if (value) draft.libraries.included.push(row.id);
               draft.libraries.reviewed[row.id] = { name: row.name, included: value, decidedAt: new Date().toISOString() };
             }
-            decide(included);
+            if (!previous) decide(included);
             body.append(node('tr', {}, [node('td', {}, [check(row.name, included, decide)]), node('td', { text: (row.suggested ? 'Suggested' : 'Review carefully') + ' · ' + row.flags.join(', ') + ' ' + row.warnings.join(' ') }), node('td', { text: row.estimatedHidden + ' of ' + row.itemCount + ' (' + row.hiddenByRating + ' rating, ' + row.hiddenByUnrated + ' unrated)' })]));
           });
           table.append(body); content.append(table);

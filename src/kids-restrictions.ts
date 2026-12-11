@@ -17,25 +17,36 @@ export interface KidsRestrictions {
 }
 export interface ParentalRating { Name: string; Value?: number; SubScore?: number; }
 export interface SurveyLibrary { id: string; name: string; collectionType: string; items: JellyfinItem[]; }
-export interface SurveySnapshot { libraries: SurveyLibrary[]; ratings: ParentalRating[]; }
+export interface SurveySnapshot { libraries: SurveyLibrary[]; ratings: ParentalRating[]; usRatings?: ParentalRating[]; }
 export const offSwitches = () => Object.fromEntries(SWITCHES.map(key => [key, false])) as KidsRestrictions['switches'];
+/** Normalize metadata labels without mistaking a rating such as PG-13 for a country prefix. */
+export function normalizeRatingLabel(label: string): string {
+  return label.trim().replace(/^(?!(?:PG|TV)-)[a-z]{2}-/i, '').trim().toUpperCase();
+}
+export function isUnratedLabel(label: string): boolean {
+  return ['', 'NR', 'UNRATED', 'NOT RATED', 'N/A'].includes(normalizeRatingLabel(label));
+}
+
 export function presets(ratings: ParentalRating[]) {
   return [['little-kids', 'Little kids', 7], ['kids', 'Kids', 10], ['tween', 'Tween', 13]].map(([id, name, value]) => {
     const score = value as number;
-    const match = ratings.filter((r): r is ParentalRating & { Value: number } => typeof r.Value === 'number' && Number.isFinite(r.Value) && r.Name.toUpperCase() !== 'NR').sort((a, b) => Math.abs(a.Value - score) - Math.abs(b.Value - score) || a.Value - b.Value)[0];
+    const match = ratings.filter((r): r is ParentalRating & { Value: number } => typeof r.Value === 'number' && Number.isFinite(r.Value) && !isUnratedLabel(r.Name)).sort((a, b) => Math.abs(a.Value - score) - Math.abs(b.Value - score) || a.Value - b.Value)[0];
     return { id, name, maxParentalRating: { score: match?.Value ?? score, label: match?.Name ?? String(score) }, blockUnratedItems: id === 'little-kids' ? UNRATED_TYPES.filter(type => type !== 'Music' && type !== 'Book') : ['Movie', 'Series'], switches: offSwitches(), householdApp: { getThis: false, discover: false } };
   });
 }
 export function survey(snapshot: SurveySnapshot, maxScore: number | null, blocked: readonly string[]) {
-  const scores = new Map(snapshot.ratings.filter(r => typeof r.Value === 'number' && Number.isFinite(r.Value)).map(r => [r.Name.toUpperCase(), r.Value]));
+  const ratingScores = (ratings: ParentalRating[]) => new Map(ratings.filter(r => !isUnratedLabel(r.Name)).map(r => [normalizeRatingLabel(r.Name), typeof r.Value === 'number' && Number.isFinite(r.Value) ? r.Value : undefined]));
+  const scores = ratingScores(snapshot.ratings);
+  const usScores = ratingScores(snapshot.usRatings ?? []);
   return snapshot.libraries.map(library => {
     const histogram = new Map<string, number>();
-    let unrated = 0, aboveMax = 0, hiddenUnrated = 0, adult = 0;
-    const genres: string[] = [];
+    let unrated = 0, aboveMax = 0, hiddenUnrated = 0, adult = 0, sports = 0;
+    const sportsPattern = /\b(?:sports?|wrestling|ufc)\b/i;
     for (const item of library.items) {
       const label = typeof item.OfficialRating === 'string' ? item.OfficialRating : '';
       histogram.set(label || '(unrated)', (histogram.get(label || '(unrated)') ?? 0) + 1);
-      const score = label.toUpperCase() === 'NR' ? undefined : scores.get(label.toUpperCase());
+      const normalized = normalizeRatingLabel(label);
+      const score = isUnratedLabel(label) ? undefined : (scores.has(normalized) ? scores.get(normalized) : usScores.get(normalized));
       if (score === undefined) {
         unrated++;
         if (blocked.includes(item.Type === 'Video' ? 'Other' : item.Type === 'MusicAlbum' || item.Type === 'Audio' ? 'Music' : item.Type ?? 'Other')) hiddenUnrated++;
@@ -43,19 +54,19 @@ export function survey(snapshot: SurveySnapshot, maxScore: number | null, blocke
         if (maxScore !== null && score > maxScore) aboveMax++;
         if (score >= 17) adult++;
       }
-      if (Array.isArray(item.Genres)) genres.push(...item.Genres.filter((g): g is string => typeof g === 'string'));
+      if (Array.isArray(item.Genres) && item.Genres.some(g => typeof g === 'string' && sportsPattern.test(g))) sports++;
     }
     const count = library.items.length;
     const flags: string[] = [];
     const kind = library.collectionType.toLowerCase();
     if (/livetv|live_tv/.test(kind)) flags.push('live_tv');
     if (/music/.test(kind)) flags.push('music');
-    if (/sport|wrestling|ufc/i.test([library.name, ...genres].join(' '))) flags.push('sports_like');
+    if (sportsPattern.test(library.name) || (count > 0 && sports > count / 2)) flags.push('sports_like');
     if (/adult|xxx|porn/i.test(library.name) || (count > 0 && adult > count / 2)) flags.push('adult_like');
     if (count && unrated > count / 2) flags.push('mostly_unrated');
     if (kind === 'boxsets') flags.push('boxsets');
     const hidden = aboveMax + hiddenUnrated;
-    return { id: library.id, name: library.name, collectionType: kind, itemCount: count, ratingHistogram: Object.fromEntries(histogram), unratedCount: unrated, unratedShare: count ? unrated / count : 0, aboveMax, hiddenByRating: aboveMax, hiddenByUnrated: hiddenUnrated, estimatedHidden: hidden, flags, warnings: flags.includes('mostly_unrated') ? [`Block unrated hides ${hiddenUnrated} of ${count} here`] : [], suggested: ['movies', 'tvshows', 'homevideos', 'boxsets'].includes(kind) && !flags.some(f => ['sports_like', 'adult_like', 'live_tv'].includes(f)) && count > hidden };
+    return { id: library.id, name: library.name, collectionType: kind, itemCount: count, ratingHistogram: Object.fromEntries(histogram), unratedCount: unrated, unratedShare: count ? unrated / count : 0, aboveMax, hiddenByRating: aboveMax, hiddenByUnrated: hiddenUnrated, estimatedHidden: hidden, flags, warnings: flags.includes('mostly_unrated') ? [`Block unrated hides ${unrated} of ${count} here`] : [], suggested: ['movies', 'tvshows', 'homevideos', 'boxsets'].includes(kind) && !flags.some(f => ['sports_like', 'adult_like', 'live_tv'].includes(f)) && count > hidden };
   });
 }
 function object(value: unknown): Record<string, unknown> {
@@ -65,7 +76,7 @@ function object(value: unknown): Record<string, unknown> {
 function only(value: Record<string, unknown>, keys: readonly string[]) { if (Object.keys(value).some(k => !keys.includes(k))) throw new Error('invalid restrictions field'); }
 function text(value: unknown): string { if (typeof value !== 'string' || !value.trim() || value.length > 500) throw new Error('invalid restrictions string'); return value; }
 export function ids(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > 10000 || value.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id))) throw new Error('invalid IDs');
+  if (!Array.isArray(value) || value.length > 10000 || value.some(id => typeof id !== 'string' || (!/^[a-zA-Z0-9_-]{1,128}$/.test(id) || ['__proto__', 'constructor', 'prototype'].includes(id.toLowerCase())))) throw new Error('invalid IDs');
   return [...new Set(value)] as string[];
 }
 export function validateRestrictions(input: unknown): KidsRestrictions {

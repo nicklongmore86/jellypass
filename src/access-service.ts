@@ -601,7 +601,11 @@ export class AccessService {
 
   async #surveySnapshot(): Promise<SurveySnapshot> {
     if (!this.#kidsSurvey) {
-      this.#kidsSurvey = this.#jellyfin.fetchKidsSurvey().catch(error => { this.#kidsSurvey = undefined; throw error; });
+      const pending = this.#jellyfin.fetchKidsSurvey().catch(error => {
+        if (this.#kidsSurvey === pending) this.#kidsSurvey = undefined;
+        throw error;
+      });
+      this.#kidsSurvey = pending;
     }
     return this.#kidsSurvey;
   }
@@ -621,7 +625,7 @@ export class AccessService {
       this.#store.getKidsRestrictions(groupId);
       const user = await this.#jellyfin.getUser(userId);
       const value = importPolicy(userId, user.Policy, await this.#surveySnapshot());
-      return this.#store.saveKidsRestrictions(groupId, value);
+      return { restrictions: await this.#store.saveKidsRestrictions(groupId, value), warnings: user.Policy.EnableAllFolders === true ? ['all_libraries_converted'] : [] };
     });
   }
 

@@ -1958,6 +1958,35 @@ describe('Kids restrictions wizard', () => {
     assert.equal(page.document.getElementById('kids-restrictions-dialog'), null);
   });
 
+  it('keeps existing review timestamps through renders and stamps changed or new rows', async () => {
+    const oldDate = '2026-01-01T00:00:00.000Z';
+    const current = { ...preset, libraries: { included: ['films'], reviewed: { films: { name: 'Cinema', included: true, decidedAt: oldDate } } } };
+    delete current.id; delete current.name;
+    let saved;
+    const page = await setup((url, init) => {
+      if (!url.endsWith('/kids/restrictions')) return;
+      if (init?.method === 'PUT') { saved = JSON.parse(init.body); return { status: 200, body: { restrictions: saved } }; }
+      return { status: 200, body: { restrictions: current } };
+    });
+    for (let i = 0; i < 3; i++) await click(page, 'Next');
+    await click(page, 'Next'); await click(page, 'Back'); // re-render the library table
+    await click(page, 'Next'); await click(page, 'Next'); await click(page, 'Save restrictions');
+    assert.equal(saved.libraries.reviewed.films.decidedAt, oldDate);
+    assert.notEqual(saved.libraries.reviewed.broadcast.decidedAt, oldDate);
+
+    const changed = await setup((url, init) => {
+      if (!url.endsWith('/kids/restrictions')) return;
+      if (init?.method === 'PUT') { saved = JSON.parse(init.body); return { status: 200, body: { restrictions: saved } }; }
+      return { status: 200, body: { restrictions: current } };
+    });
+    for (let i = 0; i < 3; i++) await click(changed, 'Next');
+    const input = changed.document.querySelector('input[aria-label="Cinema"]');
+    input.checked = false; input.dispatchEvent(new changed.window.Event('change'));
+    await click(changed, 'Next'); await click(changed, 'Next'); await click(changed, 'Save restrictions');
+    assert.notEqual(saved.libraries.reviewed.films.decidedAt, oldDate);
+    assert.equal(saved.libraries.reviewed.films.included, false);
+  });
+
   it('supports cancel without saving and reports failed saves while keeping the wizard open', async () => {
     const page = await setup((url, init) => init?.method === 'PUT' ? { status: 400, body: { error: 'invalid restrictions' } } : undefined);
     for (let i = 0; i < 5; i++) await click(page, 'Next');
@@ -1976,8 +2005,8 @@ it('Kids restrictions imports a non-admin user and retains its reviewed library 
     if (url === '/v1/groups') return { status: 200, body: { groups: [{ id: 'house', name: 'House', userIds: [] }] } };
     if (url === '/v1/users') return { status: 200, body: { users: [{ id: 'restricted-user', name: 'Restricted', isAdministrator: false }, { id: 'root-user', name: 'Admin', isAdministrator: true }] } };
     if (url === '/v1/kids/presets') return { status: 200, body: { presets: [{ id: 'kids', name: 'Kids', ...imported }] } };
-    if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'Unrated' }, { Name: 'PG', Value: 10 }, { Name: 'R', Value: 17 }] } };
-    if (url.endsWith('/restrictions/import')) { importBody = JSON.parse(init.body); return { status: 200, body: { restrictions: imported } }; }
+    if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'Unrated' }, { Name: 'NR', Value: 0 }, { Name: 'unrated', Value: 0 }, { Name: 'Not Rated', Value: 0 }, { Name: 'n/a', Value: 0 }, { Name: 'US-NR', Value: 0 }, { Name: 'PG', Value: 10 }, { Name: 'R', Value: 17 }] } };
+    if (url.endsWith('/restrictions/import')) { importBody = JSON.parse(init.body); return { status: 200, body: { restrictions: imported, warnings: ['all_libraries_converted'] } }; }
     if (url.endsWith('/restrictions')) return { status: 200, body: { restrictions: null } };
     return DATA[url] || SYNCED;
   });
@@ -1989,7 +2018,10 @@ it('Kids restrictions imports a non-admin user and retains its reviewed library 
   const click = async text => { [...page.document.querySelectorAll('#kids-restrictions-dialog button')].find(b => b.textContent === text).click(); await page.settle(); };
   await click('Import user restrictions'); assert.deepEqual(importBody, { userId: 'restricted-user' });
   assert.match(page.document.querySelector('#kids-restrictions-dialog').textContent, /Imported and saved/);
+  const warning = 'This user could see all libraries, including future ones. Kids mode uses an explicit list; new libraries will need review.';
+  assert.ok(page.document.querySelector('#kids-restrictions-dialog').textContent.includes(warning));
   await click('Next');
+  assert.ok(page.document.querySelector('#kids-restrictions-dialog').textContent.includes(warning));
   assert.equal(page.document.querySelector('select[aria-label="Maximum rating"]').querySelectorAll('option').length, 3); // no unscored option
   await click('Cancel');
 });

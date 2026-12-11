@@ -58,6 +58,8 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     assert.ok(folders.length > 0);
     for (const folder of folders) { assert.equal(typeof folder.ItemId, 'string'); assert.equal(typeof folder.Name, 'string'); }
     const survey = await client.fetchKidsSurvey();
+    assert.ok(Array.isArray(survey.usRatings));
+    for (const rating of survey.usRatings) assert.equal(typeof rating.Name, 'string');
     assert.equal(survey.libraries.length, folders.length);
     assert.ok(survey.libraries.some(library => library.items.length > 0));
   });

@@ -251,6 +251,8 @@ preset, a maximum rating and unrated types, review the library suggestions and
 hidden-item estimates, then review the switches and save. **Import user
 restrictions** saves an existing non-admin Jellyfin user's settings as the
 starting configuration. Every current library is marked reviewed during import.
+Importing a user with all-library access returns `warnings: ['all_libraries_converted']`
+and displays a notice: Kids uses an explicit list, so future libraries need review.
 
 This stores configuration only; applying policies to Jellyfin is a separate
 step. The schema remains 9 and existing households need no migration.

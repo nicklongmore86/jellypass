@@ -1,4 +1,4 @@
-import { UNRATED_TYPES } from './kids-restrictions.js';
+import { ids, UNRATED_TYPES } from './kids-restrictions.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -402,7 +402,7 @@ export function makeServers(
       if (request.method === 'GET' && url.pathname === '/v1/kids/presets') return json(response, 200, { presets: await service.kidsPresets() });
       if (request.method === 'GET' && url.pathname === '/v1/kids/parental-ratings') return json(response, 200, { ratings: await service.kidsParentalRatings() });
       if (segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'kids') {
-        const id = validId(segments[2], 'groupId');
+        const id = ids([validId(segments[2], 'groupId')])[0]!;
         if (request.method === 'GET' && segments.length === 6 && segments[4] === 'libraries' && segments[5] === 'survey') {
           if ([...url.searchParams.keys()].some(k => !['maxScore', 'blockUnrated'].includes(k))) throw new Error('invalid survey parameter');
           const raw = url.searchParams.get('maxScore');
@@ -418,7 +418,7 @@ export function makeServers(
           if (segments.length === 6 && segments[5] === 'import' && request.method === 'POST') {
             const body = recordBody(await readJson(request));
             if (Object.keys(body).some(k => k !== 'userId')) throw new Error('body must contain only userId');
-            return json(response, 200, { restrictions: await service.importKidsRestrictions(id, validId(nonEmptyString(body.userId, 'userId'), 'userId')) });
+            return json(response, 200, await service.importKidsRestrictions(id, ids([validId(nonEmptyString(body.userId, 'userId'), 'userId')])[0]!));
           }
         }
       }

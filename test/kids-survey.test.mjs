@@ -125,7 +125,7 @@ describe('Kids survey and restrictions', () => {
     });
     await new Promise(r => upstream.listen(0, '127.0.0.1', r)); t.after(() => new Promise(r => upstream.close(r)));
     const client = new JellyfinClient(`http://127.0.0.1:${upstream.address().port}`, 'synthetic-key');
-    const result = await client.fetchKidsSurvey(); assert.deepEqual(result, snapshot);
+    const result = await client.fetchKidsSurvey(); assert.deepEqual(result, { ...snapshot, usRatings: ratings });
     const pages = requests.filter(u => u.pathname === '/Items');
     assert.equal(pages.filter(u => u.searchParams.get('ParentId') === 'films').length, 5);
     for (const url of pages) { assert.equal(url.searchParams.get('Fields'), 'OfficialRating,Genres'); assert.equal(url.searchParams.get('IncludeItemTypes').includes('Episode'), false); }
@@ -161,7 +161,7 @@ describe('Kids survey and restrictions', () => {
   it('serves only authorized admin routes, validates inputs, caches until catalog sync, and never writes Jellyfin policies', async t => {
     const { store } = await fixture(t);
     let reads = 0;
-    const client = { fetchKidsSurvey: async () => { reads++; return snapshot; }, getUser: async id => ({ Id: id, Name: id, Policy: id === 'admin' ? { IsAdministrator: true } : policy }), fetchLibraryCatalog: async () => [] };
+    const client = { fetchKidsSurvey: async () => { reads++; return snapshot; }, getUser: async id => ({ Id: id, Name: id, Policy: id === 'admin' ? { IsAdministrator: true } : id === 'all-user' ? { ...policy, EnableAllFolders: true } : policy }), fetchLibraryCatalog: async () => [] };
     const service = new AccessService(client, store);
     const servers = makeServers(service, { admin: 'admin-secret', webhook: 'webhook-secret' });
     const server = servers.admin;
@@ -186,6 +186,96 @@ describe('Kids survey and restrictions', () => {
     assert.equal((await call(base + '/restrictions/import', 'POST', { userId: 'restricted-user', extra: true })).status, 400);
     const imported = await call(base + '/restrictions/import', 'POST', { userId: 'restricted-user' }); assert.equal(imported.status, 200); assert.equal(imported.body.restrictions.revision, 2);
     assert.deepEqual(imported.body.restrictions.switches, { ...offSwitches(), EnablePublicSharing: true, EnableLiveTvAccess: true });
+    assert.deepEqual(imported.body.warnings, []);
+    const all = await call(base + '/restrictions/import', 'POST', { userId: 'all-user' });
+    assert.deepEqual(all.body.warnings, ['all_libraries_converted']);
+    assert.deepEqual(all.body.restrictions.libraries.included, libraries.map(l => l.id));
+    for (const id of ['__proto__', 'constructor', 'prototype']) {
+      assert.equal((await call(`/v1/groups/${id}/kids/restrictions`)).status, 400);
+      assert.equal((await call(`/v1/groups/${id}/kids/libraries/survey`)).status, 400);
+      assert.equal((await call(`/v1/groups/${id}/kids/restrictions`, 'PUT', draft())).status, 400);
+      assert.equal((await call(`/v1/groups/${id}/kids/restrictions/import`, 'POST', { userId: 'restricted-user' })).status, 400);
+      assert.equal((await call(base + '/restrictions/import', 'POST', { userId: id })).status, 400);
+      assert.equal((await call(base + '/restrictions', 'PUT', { ...draft(), libraries: { included: [id], reviewed: {} } })).status, 400);
+      assert.equal((await call(base + '/restrictions', 'PUT', { ...draft(), libraries: { included: [], reviewed: { [id]: { name: 'Synthetic', included: false, decidedAt: '2026-01-01T00:00:00Z' } } } })).status, 400);
+    }
     assert.equal((await call('/v1/groups/missing/kids/restrictions')).status, 404);
   });
+});
+
+it('flags sports genres only for a majority of items and matches library names on word boundaries', () => {
+  const items = Array.from({ length: 10 }, (_, n) => item(`movie-${n}`, 'G', 'Movie', n === 0 ? ['Sport', 'Wrestling', 'UFC'] : ['Drama']));
+  const check = (name, items) => survey({ ratings, libraries: [{ ...libraries[0], name, items }] }, 10, ['Movie'])[0];
+  for (const name of ['Cinema', 'Transport', 'Sportsmanship']) {
+    assert.equal(check(name, items).flags.includes('sports_like'), false);
+    assert.equal(check(name, items).suggested, true);
+  }
+  assert.equal(check('Sports archive', items).flags.includes('sports_like'), true);
+  assert.equal(check('Cinema', [...items.slice(0, 1), item('second', 'G')]).flags.includes('sports_like'), false);
+  assert.equal(check('Cinema', [...items.slice(0, 1), item('second', 'G', 'Movie', ['Sports']), item('third', 'G')]).flags.includes('sports_like'), true);
+});
+
+it('warns about the full potential unrated loss regardless of the selected blocked types', () => {
+  for (const blocked of [[], ['Series'], ['Movie']]) {
+    const row = survey(snapshot, 10, blocked)[0];
+    assert.deepEqual(row.warnings, ['Block unrated hides 3 of 5 here']);
+    assert.equal(row.hiddenByUnrated, blocked.includes('Movie') ? 3 : 0);
+  }
+});
+
+it('normalizes country prefixes and unrated aliases, with server scores preceding optional US scores', () => {
+  const data = {
+    ratings: [{ Name: 'PG', Value: 9 }, { Name: 'PG-13', Value: 13 }, { Name: 'TV-PG', Value: 10 }, ...['NR', 'Unrated', 'Not Rated', 'N/A'].map(Name => ({ Name, Value: 20 }))],
+    usRatings: [{ Name: 'PG', Value: 10 }, { Name: 'R', Value: 17 }],
+    libraries: [{ ...libraries[0], items: ['us-pg', 'GB-PG-13', 'US-TV-PG', 'US-R', 'nr', 'UNRATED', 'not rated', 'n/a', 'GB-NR', 'unknown'].map((rating, i) => item(`rated-${i}`, rating)) }],
+  };
+  const row = survey(data, 9, ['Movie'])[0];
+  assert.deepEqual([row.unratedCount, row.hiddenByRating, row.hiddenByUnrated, row.estimatedHidden], [6, 3, 6, 9]);
+  assert.equal(survey({ ...data, usRatings: [] }, 9, [])[0].unratedCount, 7);
+  assert.equal(survey({ ...data, ratings: [...data.ratings, { Name: 'R' }] }, 9, [])[0].unratedCount, 7); // a known unscored local label stays unrated
+  const aliases = data.ratings.filter(r => r.Value === 20);
+  assert.equal(presets([...aliases, { Name: 'Valid', Value: 18 }])[2].maxParentalRating.label, 'Valid');
+});
+
+it('fetches optional US fallback ratings and continues when that read is unavailable', async t => {
+  let unavailable = false;
+  const requests = [];
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://example.test'); requests.push(url);
+    res.setHeader('Content-Type', 'application/json');
+    if (url.pathname === '/Library/VirtualFolders') return res.end('[]');
+    if (url.searchParams.get('countryCode') === 'US') {
+      if (unavailable) { res.statusCode = 404; return res.end('{}'); }
+      return res.end(JSON.stringify([{ Name: 'R', Value: 17 }]));
+    }
+    res.end(JSON.stringify([{ Name: 'Local', Value: 12 }]));
+  });
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r)); t.after(() => new Promise(r => upstream.close(r)));
+  const client = new JellyfinClient(`http://127.0.0.1:${upstream.address().port}`, 'synthetic-key');
+  assert.deepEqual((await client.fetchKidsSurvey()).usRatings, [{ Name: 'R', Value: 17 }]);
+  unavailable = true;
+  const snapshot = await client.fetchKidsSurvey();
+  assert.deepEqual(snapshot.usRatings, []);
+  assert.deepEqual(snapshot.ratings, [{ Name: 'Local', Value: 12 }]);
+  assert.equal(requests.filter(u => u.searchParams.get('countryCode') === 'US').length, 2);
+});
+
+it('a rejected old survey request cannot evict the newer cached promise after catalog sync', async t => {
+  const { store } = await fixture(t);
+  let reads = 0, rejectOld, resolveNew;
+  const client = { fetchLibraryCatalog: async () => [], fetchKidsSurvey: () => {
+    reads++;
+    return reads === 1 ? new Promise((_resolve, reject) => { rejectOld = reject; }) : new Promise(resolve => { resolveNew = resolve; });
+  } };
+  const service = new AccessService(client, store);
+  const old = service.kidsParentalRatings();
+  const rejected = assert.rejects(old, /old survey failed/);
+  await service.syncLibraryCatalog();
+  const fresh = service.kidsParentalRatings();
+  rejectOld(new Error('old survey failed'));
+  await rejected;
+  resolveNew(snapshot);
+  assert.deepEqual(await fresh, ratings);
+  assert.deepEqual(await service.kidsParentalRatings(), ratings);
+  assert.equal(reads, 2);
 });

@@ -98,9 +98,9 @@ export class JellyfinClient {
     return [...catalog.values()].sort((left, right) => left.name.localeCompare(right.name));
   }
 
-  public async getParentalRatings(): Promise<ParentalRating[]> {
+  public async getParentalRatings(countryCode?: string): Promise<ParentalRating[]> {
     // 12.4 adds RatingScore; unscored labels can omit both it and Value.
-    const ratings = await this.#request<Array<{ Name: string; Value?: number; RatingScore?: { score: number; subScore?: number } }>>('/Localization/ParentalRatings');
+    const ratings = await this.#request<Array<{ Name: string; Value?: number; RatingScore?: { score: number; subScore?: number } }>>(countryCode ? `/Localization/ParentalRatings?${new URLSearchParams({ countryCode })}` : '/Localization/ParentalRatings');
     return ratings.map(rating => {
       const score = rating.RatingScore?.score ?? rating.Value;
       return { Name: rating.Name, ...(typeof score === 'number' && Number.isFinite(score) ? { Value: score } : {}), ...(rating.RatingScore?.subScore !== undefined ? { SubScore: rating.RatingScore.subScore } : {}) };
@@ -112,7 +112,9 @@ export class JellyfinClient {
   }
 
   public async fetchKidsSurvey(): Promise<SurveySnapshot> {
-    const [folders, ratings] = await Promise.all([this.getVirtualFolders(), this.getParentalRatings()]);
+    // The country selector is optional upstream: older servers may ignore it or refuse it.
+    // Never change the server metadata country to obtain a fallback scale.
+    const [folders, ratings, usRatings] = await Promise.all([this.getVirtualFolders(), this.getParentalRatings(), this.getParentalRatings('US').catch(() => [])]);
     const libraries: SurveySnapshot['libraries'] = [];
     for (const folder of folders) {
       const kind = folder.CollectionType ?? 'mixed';
@@ -121,7 +123,7 @@ export class JellyfinClient {
       for await (const page of this.#libraryPages(folder.ItemId, types, 'OfficialRating,Genres')) items.push(...page);
       libraries.push({ id: folder.ItemId, name: folder.Name, collectionType: kind, items });
     }
-    return { libraries, ratings };
+    return { libraries, ratings, usRatings };
   }
 
   async *#libraryPages(parentId: string, types: string, fields: string): AsyncGenerator<JellyfinItem[]> {
