@@ -407,6 +407,7 @@ export function makeServers(
       if (request.method === 'GET' && url.pathname === '/v1/grants') {
         return json(response, 200, { grants: service.listGrants() });
       }
+      if (request.method === 'GET' && url.pathname === '/v1/kids/status') return json(response, 200, service.kidsStatus());
       if (request.method === 'GET' && url.pathname === '/v1/kids/presets') return json(response, 200, { presets: await service.kidsPresets() });
       if (request.method === 'GET' && url.pathname === '/v1/kids/parental-ratings') return json(response, 200, { ratings: await service.kidsParentalRatings() });
       if (segments[0] === 'v1' && segments[1] === 'kids' && segments[2] === 'profiles' && request.method === 'POST') {

@@ -2193,3 +2193,32 @@ it('Kids Status renders literal names, previews diffs, confirms writes and offer
   for (const suffix of ['/drift/reapply', '/drift/adopt', '/library-notices/new-lib/dismiss']) assert.ok(sent.some(p => p.endsWith(suffix)));
   assert.ok([...panel.querySelectorAll('button')].some(b => b.textContent === 'Review'));
 });
+
+it('Kids status has a static accessible panel and exposes detached baseline release and Retry apply', async () => {
+  const page = adminPage((path) => {
+    if (path === '/v1/kids/status') return { status: 200, body: { enabled: false, profiles: [{ userId: 'detached', appliedRevision: 1, notInHousehold: true, removedFromKids: true }, { userId: 'pending', appliedRevision: 0, neverApplied: true, removedFromKids: false }], libraryNotices: [] } };
+    return DATA[path];
+  });
+  assert.ok(page.document.getElementById(page.document.getElementById('kids-tab-status').getAttribute('aria-controls')));
+  await page.settle(); page.click('kids-policy-status'); await page.settle();
+  const panel = page.document.getElementById('kids-status-panel'); assert.match(panel.textContent, /Not in a household \/ release available/);
+  assert.ok([...panel.querySelectorAll('button')].some(button => button.textContent === 'Release'));
+  assert.ok([...panel.querySelectorAll('button')].some(button => button.textContent === 'Retry apply'));
+});
+it('Kids previews and apply surface per-profile and count errors as literal text', async () => {
+  const literal = '<img src=x onerror=alert(1)>';
+  const page = adminPage((path, init) => {
+    if (path === '/v1/groups') return { status: 200, body: { groups: [{ id: 'grove', name: 'Grove', userIds: ['kid'], kids: { enabled: true, profiles: 1, devices: 0 } }] } };
+    if (path === '/v1/groups/grove/kids') return { status: 200, body: { enabled: true, members: [], devices: [], profileIds: [] } };
+    if (path.endsWith('/status')) return { status: 200, body: { enabled: true, profiles: [], libraryNotices: [] } };
+    if (path.endsWith('/preview')) return { status: 200, body: { profiles: [{ userId: 'bad', ok: false, error: literal }] } };
+    if (path.endsWith('/apply')) return { status: 200, body: { profiles: [{ userId: 'bad', ok: false, error: literal }, { userId: 'ok', ok: true, visibleCounts: [{ error: 'Counts unavailable' }] }] } };
+    return DATA[path];
+  });
+  await page.settle(); [...page.document.querySelectorAll('.group-card button')].find(b => b.textContent === 'Kids mode…').dispatchEvent(new page.window.Event('click'));
+  await page.settle(); page.click('kids-tab-status'); await page.settle();
+  const panel = page.document.getElementById('kids-status-panel');
+  const click = async text => { [...panel.querySelectorAll('button')].find(b => b.textContent === text).dispatchEvent(new page.window.Event('click')); await page.settle(); };
+  await click('Preview'); assert.ok(panel.textContent.includes(literal)); assert.equal(panel.querySelector('img'), null);
+  await click('Apply'); await page.accept('confirm-dialog'); assert.ok(panel.textContent.includes(literal)); assert.match(panel.textContent, /Counts unavailable/); assert.equal(panel.querySelector('img'), null);
+});

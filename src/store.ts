@@ -204,27 +204,45 @@ export class GrantStore {
     value.revision = (previous?.revision ?? 0) + 1;
     value.updatedAt = new Date().toISOString();
     (this.#state.kidsRestrictions ??= {})[id] = value;
-    await this.updateKidsNotices([]);
+    await this.#refreshKidsNotices();
+    await this.#save();
     return structuredClone(value);
   }
 
   public getKidsPolicies(): Record<string, KidsProfilePolicyState> { return clone(this.#state.kidsProfilePolicies ?? {}); }
   public async setKidsPolicy(userId: string, value?: KidsProfilePolicyState): Promise<void> {
     this.#assertOpen(); ids([userId]);
+    if (value && !validPolicyState(value)) throw new Error('invalid kids policy state');
+    if (JSON.stringify(this.#state.kidsProfilePolicies?.[userId]) === JSON.stringify(value)) return;
     if (value) (this.#state.kidsProfilePolicies ??= {})[userId] = clone(value);
     else if (this.#state.kidsProfilePolicies) delete this.#state.kidsProfilePolicies[userId];
     await this.#save();
   }
   public getKidsNotices(groupId: string): LibraryNotices { this.getKidsRestrictions(groupId); return clone(this.#state.kidsLibraryNotices?.[normalizeId(groupId)] ?? {}); }
+  /** Without a catalog, only clear reviews; an empty catalog explicitly removes all stale notices. */
+  async #refreshKidsNotices(libraries?: { id: string; name: string }[]): Promise<boolean> {
+    const next = clone(this.#state.kidsLibraryNotices ?? {});
+    const present = libraries && new Set(libraries.map(l => libraryKey(l.id)));
+    for (const [groupId, restrictions] of Object.entries(this.#state.kidsRestrictions ?? {})) {
+      const notices = next[groupId] ?? {};
+      const reviewed = new Set(Object.keys(restrictions.libraries.reviewed).map(libraryKey));
+      for (const id of Object.keys(notices)) if (reviewed.has(libraryKey(id)) || present && !present.has(libraryKey(id))) delete notices[id];
+      for (const library of libraries ?? []) {
+        ids([library.id]);
+        if (!reviewed.has(libraryKey(library.id)) && !Object.keys(notices).some(id => libraryKey(id) === libraryKey(library.id))) notices[library.id] = { name: library.name, firstSeenAt: new Date().toISOString() };
+      }
+      if (Object.keys(notices).length) next[groupId] = notices;
+      else delete next[groupId];
+    }
+    if (!Object.values(next).every(validLibraryNotices)) throw new Error('invalid kids library notices');
+    if (JSON.stringify(next) === JSON.stringify(this.#state.kidsLibraryNotices ?? {})) return false;
+    if (Object.keys(next).length) this.#state.kidsLibraryNotices = next;
+    else delete this.#state.kidsLibraryNotices;
+    return true;
+  }
   public async updateKidsNotices(libraries: { id: string; name: string }[]): Promise<void> {
     this.#assertOpen();
-    for (const [groupId, restrictions] of Object.entries(this.#state.kidsRestrictions ?? {})) {
-      const notices = (this.#state.kidsLibraryNotices ??= {})[groupId] ??= {};
-      const reviewed = new Set(Object.keys(restrictions.libraries.reviewed).map(libraryKey));
-      for (const id of Object.keys(notices)) if (reviewed.has(libraryKey(id))) delete notices[id];
-      for (const library of libraries) if (!reviewed.has(libraryKey(library.id)) && !Object.keys(notices).some(id => libraryKey(id) === libraryKey(library.id))) notices[library.id] = { name: library.name, firstSeenAt: new Date().toISOString() };
-    }
-    await this.#save();
+    if (await this.#refreshKidsNotices(libraries)) await this.#save();
   }
   public async dismissKidsNotice(groupId: string, libraryId: string): Promise<void> {
     this.#assertOpen(); ids([libraryId]); this.getKidsRestrictions(groupId);
@@ -232,7 +250,10 @@ export class GrantStore {
     const key = Object.keys(notices ?? {}).find(id => libraryKey(id) === libraryKey(libraryId));
     const notice = key ? notices?.[key] : undefined;
     if (!notice) throw new Error('library notice not found');
-    notice.dismissedAt = new Date().toISOString(); await this.#save();
+    if (notice.dismissedAt) return;
+    const next = { ...notices, [key!]: { ...notice, dismissedAt: new Date().toISOString() } };
+    if (!validLibraryNotices(next)) throw new Error('invalid kids library notices');
+    this.#state.kidsLibraryNotices![normalizeId(groupId)] = next; await this.#save();
   }
 
   public listGroups(): AccessGroup[] {
@@ -364,9 +385,6 @@ export class GrantStore {
    */
   #pruneHouseholdKids(): boolean {
     let pruned = false;
-    for (const [userId, policy] of Object.entries(this.#state.kidsProfilePolicies ?? {})) {
-      if (!this.#state.groups[policy.householdId] || !this.#isMember(policy.householdId, memberKey(userId))) { delete this.#state.kidsProfilePolicies![userId]; pruned = true; }
-    }
     for (const groupId of Object.keys(this.#state.kidsLibraryNotices ?? {})) if (!this.#state.groups[groupId]) { delete this.#state.kidsLibraryNotices![groupId]; pruned = true; }
     for (const [groupId, kids] of Object.entries(this.#state.householdKids ?? {})) {
       if (!this.#state.groups[groupId]) {

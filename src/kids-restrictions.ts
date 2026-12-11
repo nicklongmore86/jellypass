@@ -35,9 +35,15 @@ export function presets(ratings: ParentalRating[]) {
   });
 }
 export function survey(snapshot: SurveySnapshot, maxScore: number | null, blocked: readonly string[]) {
-  const ratingScores = (ratings: ParentalRating[]) => new Map(ratings.filter(r => !isUnratedLabel(r.Name)).map(r => [r.Name.trim().toUpperCase(), typeof r.Value === 'number' && Number.isFinite(r.Value) ? r.Value : undefined]));
-  const scores = ratingScores(snapshot.ratings);
-  const usScores = ratingScores(snapshot.usRatings ?? []);
+  const ratingScores = (ratings: ParentalRating[]) => {
+    const exact = new Map<string, number | undefined>(), normalized = new Map<string, number | undefined>();
+    for (const r of ratings.filter(r => !isUnratedLabel(r.Name))) {
+      const score = typeof r.Value === 'number' && Number.isFinite(r.Value) ? r.Value : undefined;
+      exact.set(r.Name.trim().toUpperCase(), score); normalized.set(normalizeRatingLabel(r.Name), score);
+    }
+    return { exact, normalized };
+  };
+  const scores = ratingScores(snapshot.ratings), usScores = ratingScores(snapshot.usRatings ?? []);
   return snapshot.libraries.map(library => {
     const histogram = new Map<string, number>();
     let unrated = 0, aboveMax = 0, hiddenUnrated = 0, adult = 0, sports = 0;
@@ -47,7 +53,7 @@ export function survey(snapshot: SurveySnapshot, maxScore: number | null, blocke
       histogram.set(label || '(unrated)', (histogram.get(label || '(unrated)') ?? 0) + 1);
       const normalized = normalizeRatingLabel(label);
       const exact = label.trim().toUpperCase();
-      const score = isUnratedLabel(label) ? undefined : scores.has(exact) ? scores.get(exact) : usScores.has(exact) ? usScores.get(exact) : scores.has(normalized) ? scores.get(normalized) : usScores.get(normalized);
+      const score = isUnratedLabel(label) ? undefined : scores.exact.has(exact) ? scores.exact.get(exact) : usScores.exact.has(exact) ? usScores.exact.get(exact) : scores.normalized.has(normalized) ? scores.normalized.get(normalized) : usScores.normalized.get(normalized);
       if (score === undefined) {
         unrated++;
         if (blocked.includes(item.Type === 'Video' ? 'Other' : item.Type === 'MusicAlbum' || item.Type === 'Audio' ? 'Music' : item.Type ?? 'Other')) hiddenUnrated++;

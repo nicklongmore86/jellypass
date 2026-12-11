@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { GrantStore } from '../dist/store.js';
 import { AccessService } from '../dist/access-service.js';
@@ -18,6 +18,7 @@ async function fixture(t, policy = original()) {
   const writes = []; const counts = [];
   const users = { kid: structuredClone(policy), second: original() };
   const client = {
+    getServerVersion: async () => '12.4.0',
     getUser: async id => ({ Id: id, Name: '<img src=x>', Policy: structuredClone(users[id]) }),
     fetchKidsSurvey: async () => ({ libraries, ratings: [{ Name: 'PG', Value: 10 }] }),
     getVirtualFolders: async () => libraries.map(l => ({ ItemId: l.id, Name: l.name })),
@@ -56,22 +57,24 @@ it('preserves every unmanaged field, records baseline once and restores it exact
   await f.service.kidsProfileAction('kid', 'release');
   assert.deepEqual(snapshot(f.users.kid), baseline); assert.deepEqual(unmanaged(f.users.kid), before); assert.deepEqual(f.store.getKidsPolicies(), {});
 });
-for (const [field, value] of [['EnableAllFolders', true], ['EnabledFolders', ['abc-def', 'extra']], ['MaxParentalRating', 18], ['MaxParentalRating', null], ['MaxParentalSubRating', null], ['BlockUnratedItems', []], ...SWITCHES.map(s => [s, true])]) {
+for (const [field, value] of [['EnableAllFolders', true], ['EnabledFolders', ['abc-def', 'extra']], ['MaxParentalRating', 18], ['MaxParentalRating', null], ['MaxParentalRating', undefined], ['MaxParentalSubRating', null], ['BlockUnratedItems', []], ...SWITCHES.map(s => [s, true])]) {
   it(`automatically corrects looser ${field}=${JSON.stringify(value)} on tick`, async t => {
     const policy = original(); policy.MaxParentalSubRating = 5;
     const f = await fixture(t, policy); await f.service.applyKidsSync('house');
-    const expected = structuredClone(f.users.kid[field]); f.users.kid[field] = value;
+    const expected = structuredClone(f.users.kid[field]); if (value === undefined) delete f.users.kid[field]; else f.users.kid[field] = value;
+    const kept = unmanaged(f.users.kid);
     const before = f.writes.length; await f.service.reconcileKidsPolicies();
+    assert.deepEqual(unmanaged(f.users.kid), kept);
     assert.equal(f.writes.length, before + 1); assert.deepEqual(f.users.kid[field], expected); assert.equal(f.service.kidsStatus('house').profiles[0].drift, null);
   });
 }
 it('reports tighter drift without writing; reapply restores snapshot and adopt accepts only tighter values', async t => {
-  const f = await fixture(t); await f.service.applyKidsSync('house'); f.users.kid.MaxParentalRating = 7;
+  const f = await fixture(t); await f.service.applyKidsSync('house'); const kept = unmanaged(f.users.kid); f.users.kid.MaxParentalRating = 7;
   const before = f.writes.length; await f.service.reconcileKidsPolicies(); assert.equal(f.writes.length, before);
   assert.deepEqual(f.service.kidsStatus('house').profiles[0].drift.fields, ['MaxParentalRating']); assert.ok(f.service.kidsWarnings().some(w => /drift/.test(w.explanation)));
-  await f.service.kidsProfileAction('kid', 'reapply'); assert.equal(f.users.kid.MaxParentalRating, 10);
+  await f.service.kidsProfileAction('kid', 'reapply'); assert.deepEqual(unmanaged(f.users.kid), kept); assert.equal(f.users.kid.MaxParentalRating, 10);
   f.users.kid.MaxParentalRating = 7; await f.service.kidsProfileAction('kid', 'adopt');
-  assert.equal(f.store.getKidsPolicies().kid.applied.MaxParentalRating, 7); assert.ok(f.store.getKidsPolicies().kid.adopted);
+  assert.deepEqual(unmanaged(f.users.kid), kept); assert.equal(f.store.getKidsPolicies().kid.applied.MaxParentalRating, 7); assert.ok(f.store.getKidsPolicies().kid.adopted);
   await f.service.reconcileKidsPolicies(); assert.equal(f.service.kidsStatus('house').profiles[0].drift, null);
   f.users.kid.MaxParentalRating = 18; await assert.rejects(f.service.kidsProfileAction('kid', 'adopt'), /looser/);
 });
@@ -102,20 +105,21 @@ it('notices exclude new libraries, dismiss hides and review clears them', async 
 });
 it('refuses administrators and disabled users and safely retries unreachable ticks', async t => {
   const f = await fixture(t); await f.service.applyKidsSync('house'); const before = f.writes.length;
-  for (const field of ['IsAdministrator', 'IsDisabled']) { f.users.kid[field] = true; await assert.rejects(f.service.applyKidsSync('house'), /administrator/); await f.service.reconcileKidsPolicies(); f.users.kid[field] = false; }
+  for (const field of ['IsAdministrator', 'IsDisabled']) { f.users.kid[field] = true; assert.match((await f.service.applyKidsSync('house')).profiles[0].error, /administrator/); await f.service.reconcileKidsPolicies(); f.users.kid[field] = false; }
   f.client.getUser = async () => { throw new Error('offline'); }; await f.service.reconcileKidsPolicies(); assert.equal(f.writes.length, before);
 });
-it('state survives group saves, retains removed Kids profiles for release, and prunes members and deleted groups', async t => {
+it('state survives group saves, retains removed Kids profiles for release, and retains detached baselines after member and group deletion', async t => {
   const f = await fixture(t); await f.service.applyKidsSync('house'); await f.store.updateKidsNotices([{ id: 'new', name: 'New' }]);
   await f.store.setHouseholdKids('house', { profileIds: [] }, { kind: 'root' }); assert.equal(f.service.kidsStatus('house').profiles[0].removedFromKids, true);
   await f.store.upsertGroup({ id: 'house', name: 'Renamed', userIds: ['kid'] }); assert.ok(f.store.getKidsPolicies().kid);
   const loaded = new GrantStore(f.file); await loaded.load(); t.after(() => loaded.close()); assert.deepEqual(loaded.getKidsPolicies(), f.store.getKidsPolicies());
-  await f.store.upsertGroup({ id: 'house', name: 'Empty', userIds: [] }); assert.deepEqual(f.store.getKidsPolicies(), {});
+  await f.store.upsertGroup({ id: 'house', name: 'Empty', userIds: [] }); assert.ok(f.store.getKidsPolicies().kid); assert.equal(f.service.kidsStatus().profiles[0].notInHousehold, true);
   await f.store.deleteGroup('house'); const raw = JSON.parse(await readFile(f.file, 'utf8')); assert.equal(raw.kidsLibraryNotices?.house, undefined);
 });
 it('validates new and existing maps and loads legacy schema 9 without adding maps', async t => {
   const f = await fixture(t); const raw = JSON.parse(await readFile(f.file, 'utf8'));
-  delete raw.kidsRestrictions; delete raw.householdKids;
+  for (const key of Object.keys(raw)) if (/^kids|^householdKids/.test(key)) delete raw[key];
+  assert.equal(Object.keys(raw).some(key => /^kids|^householdKids/.test(key)), false);
   for (const [key, value] of [['kidsRestrictions', []], ['kidsProfilePolicies', { kid: { applied: { BlockedTags: [] } } }], ['kidsLibraryNotices', { house: { lib: { name: 'x', firstSeenAt: 3 } } }]]) {
     await writeFile(f.file, JSON.stringify({ ...raw, [key]: value })); const invalid = new GrantStore(f.file); await assert.rejects(invalid.load(), /invalid|restrictions/);
   }
@@ -170,13 +174,133 @@ it('release removes managed keys absent from the first baseline and preserves fr
 it('failed applies retain the original baseline without advancing applied revision and can be retried or released', async t => {
   const f = await fixture(t); const initial = snapshot(f.users.kid); const update = f.client.updatePolicy;
   f.client.updatePolicy = async () => { throw new Error('offline'); };
-  await assert.rejects(f.service.applyKidsSync('house'), /offline/);
+  assert.match((await f.service.applyKidsSync('house')).profiles[0].error, /offline/);
   assert.equal(f.service.kidsStatus('house').profiles[0].neverApplied, true);
   assert.deepEqual(f.store.getKidsPolicies().kid.baseline, initial);
   f.client.updatePolicy = update; await f.service.applyKidsSync('house');
   const oldRevision = f.store.getKidsPolicies().kid.appliedRevision;
   const r = f.service.getKidsRestrictions('house'); r.maxParentalRating.score = 7; await f.service.saveKidsRestrictions('house', r);
-  f.client.updatePolicy = async () => { throw new Error('offline'); }; await assert.rejects(f.service.applyKidsSync('house'));
+  f.client.updatePolicy = async () => { throw new Error('offline'); }; assert.equal((await f.service.applyKidsSync('house')).profiles[0].ok, false);
   assert.equal(f.store.getKidsPolicies().kid.appliedRevision, oldRevision);
   f.client.updatePolicy = update; await f.service.kidsProfileAction('kid', 'release'); assert.deepEqual(snapshot(f.users.kid), initial);
+});
+
+it('omitted null ratings and reformatted folder IDs have an empty preview and zero idle writes; sub-score support comes from server', async t => {
+  const f = await fixture(t); const get = f.client.getUser;
+  f.client.getUser = async id => {
+    const user = await get(id);
+    for (const key of ['MaxParentalRating', 'MaxParentalSubRating']) if (user.Policy[key] == null) delete user.Policy[key];
+    user.Policy.EnabledFolders = user.Policy.EnabledFolders.map(id => id.replace(/-/g, '').toUpperCase());
+    return user;
+  };
+  for (const rating of [null, { score: 10, subScore: 4, label: 'Rating' }]) {
+    const r = f.service.getKidsRestrictions('house'); r.maxParentalRating = rating;
+    await f.service.saveKidsRestrictions('house', r);
+    assert.equal((await f.service.applyKidsSync('house')).profiles[0].ok, true);
+    if (rating) assert.equal(f.users.kid.MaxParentalSubRating, 4);
+    assert.deepEqual((await f.service.previewKidsSync('house')).profiles[0].diff, []);
+    const n = f.writes.length, file = await stat(f.file, { bigint: true });
+    await f.service.reconcileKidsPolicies();
+    assert.equal(f.writes.length, n); assert.equal(f.service.kidsStatus('house').profiles[0].drift, null);
+    assert.equal((await stat(f.file, { bigint: true })).mtimeNs, file.mtimeNs);
+  }
+});
+it('ON and ticks skip removed Kids profiles while their baseline remains releasable', async t => {
+  const f = await fixture(t); await f.service.applyKidsSync('house');
+  await f.store.setHouseholdKids('house', { profileIds: [] }, { kind: 'root' });
+  f.users.kid.MaxParentalRating = 18; const n = f.writes.length;
+  await f.service.reconcileKidsPolicies('house', true); await f.service.reconcileKidsPolicies();
+  assert.equal(f.writes.length, n); assert.ok(f.store.getKidsPolicies().kid);
+  await f.store.upsertGroup({ id: 'house', name: 'House', userIds: [] });
+  assert.equal(f.service.kidsStatus().profiles[0].notInHousehold, true);
+  await f.store.deleteGroup('house'); assert.ok(f.store.getKidsPolicies().kid);
+  const reloaded = new GrantStore(f.file); await reloaded.load(); t.after(() => reloaded.close()); assert.ok(reloaded.getKidsPolicies().kid);
+  await f.service.kidsProfileAction('kid', 'release'); assert.deepEqual(f.store.getKidsPolicies(), {});
+});
+it('prunes retained state only for a confirmed Jellyfin 404, not an offline user', async t => {
+  const { JellyfinError } = await import('../dist/jellyfin.js');
+  const f = await fixture(t); await f.service.applyKidsSync('house'); await f.store.deleteGroup('house');
+  f.client.getUser = async () => { throw new Error('offline'); }; await f.service.reconcileKidsPolicies(); assert.ok(f.store.getKidsPolicies().kid);
+  f.client.getUser = async () => { throw new JellyfinError('gone', 404); }; await f.service.reconcileKidsPolicies(); assert.deepEqual(f.store.getKidsPolicies(), {});
+});
+it('unchanged tighter drift retains detectedAt and does not save grants.json', async t => {
+  const f = await fixture(t); await f.service.applyKidsSync('house'); f.users.kid.MaxParentalRating = 7;
+  await f.service.reconcileKidsPolicies(); const drift = f.store.getKidsPolicies().kid.drift; const file = await stat(f.file, { bigint: true });
+  await f.service.reconcileKidsPolicies();
+  assert.deepEqual(f.store.getKidsPolicies().kid.drift, drift); assert.equal((await stat(f.file, { bigint: true })).mtimeNs, file.mtimeNs);
+  f.users.kid.EnablePublicSharing = false; f.users.kid.EnabledFolders = []; await f.service.reconcileKidsPolicies();
+  assert.deepEqual(f.store.getKidsPolicies().kid.drift.fields, ['EnabledFolders', 'MaxParentalRating']);
+});
+it('preview/apply isolate refusals and failures; failed visible counts preserve successful application', async t => {
+  const f = await fixture(t); await f.store.setHouseholdKids('house', { profileIds: ['kid', 'second'] }, { kind: 'root' });
+  f.users.kid.IsAdministrator = true;
+  let result = await f.service.previewKidsSync('house'); assert.equal(result.profiles[0].ok, false); assert.equal(result.profiles[0].status, 409); assert.equal(result.profiles[1].ok, true);
+  f.client.kidsVisibleCount = async () => { throw new Error('offline counts'); };
+  result = await f.service.applyKidsSync('house'); assert.equal(result.profiles[0].ok, false); assert.equal(result.profiles[1].ok, true);
+  assert.match(result.profiles[1].visibleCounts[0].error, /unavailable/); assert.ok(f.store.getKidsPolicies().second);
+  f.client.getUser = async id => { if (id === 'kid') throw new Error('offline'); return { Id: id, Name: id, Policy: f.users[id] }; };
+  result = await f.service.applyKidsSync('house'); assert.equal(result.profiles[0].ok, false); assert.equal(result.profiles[1].ok, true);
+});
+it('rating lookup matches normalized names on both server and item while preserving exact NC-17', () => {
+  const data = { libraries: [{ ...libraries[0], items: [{ Id: 'a', Type: 'Movie', OfficialRating: '12' }, { Id: 'b', Type: 'Movie', OfficialRating: 'NC-17' }] }], ratings: [{ Name: 'XX-12', Value: 12 }, { Name: 'NC-17', Value: 18 }, { Name: '17', Value: 7 }] };
+  assert.equal(survey(data, 10, [])[0].aboveMax, 2);
+});
+it('catalog notices discard deleted libraries, avoid empty maps and skip identical saves', async t => {
+  const f = await fixture(t); const before = await stat(f.file, { bigint: true });
+  await f.store.updateKidsNotices(libraries); assert.equal((await stat(f.file, { bigint: true })).mtimeNs, before.mtimeNs);
+  let raw = JSON.parse(await readFile(f.file)); assert.equal(raw.kidsLibraryNotices, undefined);
+  await f.store.updateKidsNotices([{ id: 'new', name: 'New' }]); const changed = await stat(f.file, { bigint: true });
+  await f.store.updateKidsNotices([{ id: 'new', name: 'New' }]); assert.equal((await stat(f.file, { bigint: true })).mtimeNs, changed.mtimeNs);
+  await f.store.updateKidsNotices([]); raw = JSON.parse(await readFile(f.file)); assert.equal(raw.kidsLibraryNotices, undefined);
+});
+it('rejects invalid policies and notices before mutation or saving, including unknown Jellyfin unrated types', async t => {
+  const f = await fixture(t); const raw = await readFile(f.file, 'utf8');
+  f.users.kid.BlockUnratedItems = ['UnexpectedType'];
+  const result = await f.service.applyKidsSync('house'); assert.equal(result.profiles[0].ok, false); assert.match(result.profiles[0].error, /invalid/);
+  assert.equal(f.writes.length, 0); assert.equal(await readFile(f.file, 'utf8'), raw); assert.deepEqual(f.store.getKidsPolicies(), {});
+  await assert.rejects(f.store.setKidsPolicy('kid', { baseline: { BlockedTags: [] } }), /invalid/);
+  await assert.rejects(f.store.updateKidsNotices([{ id: 'new', name: 42 }]), /invalid/);
+  assert.equal(await readFile(f.file, 'utf8'), raw); const reload = new GrantStore(f.file); await reload.load(); t.after(() => reload.close());
+});
+it('looser correction writes an explicit safe switch even when the applied snapshot omitted that key', async t => {
+  const f = await fixture(t); await f.service.applyKidsSync('house'); const state = f.store.getKidsPolicies().kid;
+  delete state.applied.EnablePublicSharing; await f.store.setKidsPolicy('kid', state); f.users.kid.EnablePublicSharing = true;
+  await f.service.reconcileKidsPolicies(); assert.equal(Object.hasOwn(f.writes.at(-1), 'EnablePublicSharing'), true); assert.equal(f.writes.at(-1).EnablePublicSharing, false);
+});
+it('root refusals use 409 and per-profile conflicts preserve their status; detached policies are listed globally', async t => {
+  const { makeServers } = await import('../dist/server.js');
+  const f = await fixture(t); const server = makeServers(f.service, { admin: 'synthetic-admin-token', webhook: 'synthetic-webhook-token' }).admin;
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => new Promise(resolve => server.close(resolve)));
+  const call = async (path, method = 'POST') => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method, headers: { Authorization: 'Bearer synthetic-admin-token', 'Content-Type': 'application/json' }, ...(method === 'POST' ? { body: '{}' } : {}) });
+    return { status: response.status, body: await response.json() };
+  };
+  await f.service.applyKidsSync('house');
+  for (const field of ['IsAdministrator', 'IsDisabled']) {
+    f.users.kid[field] = true;
+    assert.equal((await call('/v1/kids/profiles/kid/drift/reapply')).status, 409);
+    const result = await call('/v1/groups/house/kids/sync/apply'); assert.equal(result.status, 200); assert.equal(result.body.profiles[0].status, 409);
+    f.users.kid[field] = false;
+  }
+  f.users.kid.MaxParentalRating = 18; assert.equal((await call('/v1/kids/profiles/kid/drift/adopt')).status, 409);
+  await f.store.setHouseholdKids('house', { enabled: false }, { kind: 'root' });
+  assert.equal((await call('/v1/groups/house/kids/sync/apply')).status, 409);
+  assert.equal((await call('/v1/kids/profiles/kid/drift/reapply')).status, 409);
+  await f.store.deleteGroup('house'); const global = await call('/v1/kids/status', 'GET'); assert.equal(global.status, 200); assert.equal(global.body.profiles[0].notInHousehold, true);
+  assert.equal((await call('/v1/kids/profiles/kid/release')).status, 200);
+});
+it('Retry apply after revision zero applies the current template instead of the journal baseline', async t => {
+  const f = await fixture(t); const update = f.client.updatePolicy;
+  const r = f.service.getKidsRestrictions('house'); r.maxParentalRating.score = 7; await f.service.saveKidsRestrictions('house', r);
+  f.client.updatePolicy = async () => { throw new Error('offline'); }; await f.service.applyKidsSync('house');
+  assert.equal(f.store.getKidsPolicies().kid.appliedRevision, 0);
+  f.client.updatePolicy = update; await f.service.kidsProfileAction('kid', 'reapply'); assert.equal(f.users.kid.MaxParentalRating, 7); assert.equal(f.store.getKidsPolicies().kid.appliedRevision, r.revision + 1);
+});
+it('invalid live unrated values cannot corrupt adopted or reconciled state', async t => {
+  const f = await fixture(t); await f.service.applyKidsSync('house');
+  const before = await readFile(f.file, 'utf8'), n = f.writes.length;
+  f.users.kid.BlockUnratedItems.push('UnexpectedType');
+  await assert.rejects(f.service.kidsProfileAction('kid', 'adopt'), /invalid/);
+  await f.service.reconcileKidsPolicies();
+  assert.equal(f.writes.length, n); assert.equal(await readFile(f.file, 'utf8'), before);
 });

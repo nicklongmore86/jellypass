@@ -273,9 +273,16 @@ The authenticated admin listener exposes `GET /v1/kids/presets`,
 
 Open **Kids mode… → Status** to preview the current template against each profile,
 then explicitly **Apply** it. Saving the wizard never writes Jellyfin policies.
+Preview and apply report success or error for each profile independently. A failed
+visible-count check is reported without undoing a successful apply. Direct state
+conflicts return HTTP 409; per-profile refusals carry status 409 in their result.
 Apply preserves all unmanaged policy fields, records the original managed values
 once, and returns visible Movie/Series counts per library. **Release** restores
-those original values, including for a profile removed from Kids.
+those original values, including for a profile removed from Kids. Baselines also
+survive household membership removal and group deletion. Open **Kids policy
+status** above the group list to release retained policies for detached profiles.
+State is removed only after successful release or a confirmed missing Jellyfin user.
+A failed first apply offers **Retry apply**, which retries the current template.
 
 While Kids mode is on, reconciliation automatically corrects looser restrictions.
 Tighter changes are reported for **Re-apply** or **Adopt**; adoption accepts only
@@ -288,6 +295,7 @@ Additional root admin routes (POST bodies are empty JSON objects):
 
 - `POST /sync/preview`, `POST /sync/apply`, and `GET /status` under the group prefix above.
 - `POST /library-notices/{libraryId}/dismiss` under that group prefix.
+- `GET /v1/kids/status` lists retained policy state across households, including detached profiles.
 - `POST /v1/kids/profiles/{userId}/release`.
 - `POST /v1/kids/profiles/{userId}/drift/reapply` and `POST /v1/kids/profiles/{userId}/drift/adopt`.
 

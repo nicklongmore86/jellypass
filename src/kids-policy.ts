@@ -17,11 +17,12 @@ export const libraryKey = (id: string) => id.replace(/-/g, '').toLowerCase();
 export function snapshot(policy: JellyfinPolicy): ManagedPolicy {
   return structuredClone(Object.fromEntries(MANAGED_KEYS.filter(k => Object.hasOwn(policy, k)).map(k => [k, policy[k]])));
 }
-export function template(r: KidsRestrictions, policy: JellyfinPolicy, libraries: { id: string }[]): ManagedPolicy {
+export function template(r: KidsRestrictions, supportsSubRating: boolean, libraries: { id: string }[]): ManagedPolicy {
   return { EnableAllFolders: false, EnabledFolders: r.libraries.included.map(id => libraries.find(l => libraryKey(l.id) === libraryKey(id))?.id ?? id), MaxParentalRating: r.maxParentalRating?.score ?? null,
-    ...(Object.hasOwn(policy, 'MaxParentalSubRating') ? { MaxParentalSubRating: r.maxParentalRating?.subScore ?? null } : {}), BlockUnratedItems: r.blockUnratedItems, ...r.switches };
+    ...(supportsSubRating ? { MaxParentalSubRating: r.maxParentalRating?.subScore ?? null } : {}), BlockUnratedItems: r.blockUnratedItems, ...r.switches };
 }
-function comparable(key: string, value: unknown): unknown {
+export function comparable(key: string, value: unknown): unknown {
+  if (key === 'MaxParentalRating' || key === 'MaxParentalSubRating') return value ?? null;
   if (Array.isArray(value)) return [...new Set(value.map(v => key === 'EnabledFolders' ? libraryKey(String(v)) : v))].sort();
   return value;
 }
@@ -31,7 +32,10 @@ export function differences(current: ManagedPolicy, target: ManagedPolicy) {
 export function looser(field: string, current: unknown, applied: unknown): boolean {
   if (field === 'EnabledFolders') return Array.isArray(current) && current.some(id => !Array.isArray(applied) || !applied.some(old => libraryKey(String(old)) === libraryKey(String(id))));
   if (field === 'BlockUnratedItems') return Array.isArray(applied) && applied.some(v => !Array.isArray(current) || !current.includes(v));
-  if (field === 'MaxParentalRating' || field === 'MaxParentalSubRating') return applied != null && (current == null || Number(current) > Number(applied));
+  if (field === 'MaxParentalRating' || field === 'MaxParentalSubRating') {
+    const ceiling = comparable(field, applied), actual = comparable(field, current);
+    return ceiling !== null && (actual === null || Number(actual) > Number(ceiling));
+  }
   return current === true && applied !== true;
 }
 /** Missing baseline keys are removed again; every unmanaged key comes from the fresh GET. */
