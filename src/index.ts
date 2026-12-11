@@ -157,7 +157,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
   }) : undefined;
   // Throws on an address map that conflicts with itself or with the legacy rule, so such a configuration never starts.
   // Kids mode; closed on shutdown, which aborts its lookup of Jellyfin's administrators under way.
-  const kids = new KidsAdmin({ store, jellyfin });
+  const kids = new KidsAdmin({ store, jellyfin, onEnabled: id => service.reconcileKidsPolicies(id, true) });
   const servers = makeServers(service, { webhook: config.webhookToken, admin: config.adminToken }, webAuth, {
     setup,
     selfCheck: new SelfCheck({
@@ -219,6 +219,8 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
   };
   const reconcileTimer = config.reconcileIntervalSeconds > 0
     ? setInterval(() => background.run(async (signal) => {
+        await service.reconcileKidsPolicies();
+        if (signal.aborted) return;
         await backfillRequests(signal);
         if (signal.aborted) return;
         await requests?.refresh({ signal });
@@ -243,6 +245,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
         detail: error instanceof Error ? error.message : String(error),
       }));
     });
+    if (!signal.aborted) await service.syncKidsLibraryNotices().catch(() => {});
     // New items: a cancelled request Seerr lost since the last reconciliation is found now, and its title held.
     if (!signal.aborted) await requests?.checkTitleHolds({ signal });
   });

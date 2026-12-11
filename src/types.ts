@@ -153,6 +153,8 @@ export interface LibraryJoin {
 }
 
 export interface GrantState {
+  kidsProfilePolicies?: Record<string, import('./kids-policy.js').KidsProfilePolicyState>;
+  kidsLibraryNotices?: Record<string, import('./kids-policy.js').LibraryNotices>;
   kidsRestrictions?: Record<string, import('./kids-restrictions.js').KidsRestrictions>;
   /**
    * 9 adds per-household app and TV switches; 8 added householdAddresses and appHiddenTitles. Older builds refuse

@@ -62,6 +62,12 @@ export class JellyfinClient {
     return this.#request<JellyfinUser>(`/Users/${encodeURIComponent(userId)}`);
   }
 
+  public async kidsVisibleCount(userId: string, libraryId: string): Promise<number> {
+    const query = new URLSearchParams({ userId, ParentId: libraryId, Recursive: 'true', IncludeItemTypes: 'Movie,Series', Limit: '0' });
+    const result = await this.#request<JellyfinItemQueryResult>(`/Items?${query}`);
+    return result.TotalRecordCount ?? 0;
+  }
+
   public createUser(name: string, password: string): Promise<JellyfinUser> {
     return this.#request<JellyfinUser>('/Users/New', {
       method: 'POST',

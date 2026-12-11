@@ -42,6 +42,69 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     if (server) await new Promise((resolve) => server.close(resolve));
   });
 
+  it('records Kids rating and folder policy read-back semantics', async t => {
+    const user = await client.createUser('Kids Readback Fixture', 'synthetic-password');
+    t.after(() => request(baseUrl, `/Users/${user.Id}`, { method: 'DELETE', token: fixture.token }));
+    const original = (await client.getUser(user.Id)).Policy;
+    const folders = await client.getVirtualFolders();
+    const id = folders[0].ItemId.replace(/-/g, '').toUpperCase();
+    const dashed = id.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+    await client.updatePolicy(user.Id, { ...original, EnableAllFolders: false, EnabledFolders: [dashed], MaxParentalRating: null, MaxParentalSubRating: null });
+    const unlimited = (await client.getUser(user.Id)).Policy;
+    await client.updatePolicy(user.Id, { ...unlimited, MaxParentalRating: 7, MaxParentalSubRating: 3 });
+    const limited = (await client.getUser(user.Id)).Policy;
+    console.log('KIDS_READBACK ' + JSON.stringify({ version: process.env.JELLYFIN_REAL_VERSION, nullRating: Object.hasOwn(unlimited, 'MaxParentalRating') ? unlimited.MaxParentalRating : 'omitted', nullSubRating: Object.hasOwn(unlimited, 'MaxParentalSubRating') ? unlimited.MaxParentalSubRating : 'omitted', nonNullSubRating: Object.hasOwn(limited, 'MaxParentalSubRating') ? limited.MaxParentalSubRating : 'omitted', folders: { preservesDashedUppercase: unlimited.EnabledFolders[0] === dashed, lowercase: unlimited.EnabledFolders[0] === unlimited.EnabledFolders[0].toLowerCase(), dashed: unlimited.EnabledFolders[0].includes('-') } }));
+    assert.equal(Object.hasOwn(unlimited, 'MaxParentalRating'), false);
+    assert.equal(Object.hasOwn(unlimited, 'MaxParentalSubRating'), false);
+    assert.equal(limited.MaxParentalSubRating, 3);
+    assert.deepEqual(unlimited.EnabledFolders, [id.toLowerCase()]);
+    assert.equal(unlimited.EnabledFolders[0].includes('-'), false);
+    assert.equal(limited.MaxParentalRating, 7);
+  });
+
+  it('Kids template changes managed policy, preserves tags, and releases the baseline', async t => {
+    const user = await client.createUser('Kids Sync Fixture', 'synthetic-password');
+    t.after(() => request(baseUrl, `/Users/${user.Id}`, { method: 'DELETE', token: fixture.token }));
+    const original = await client.getUser(user.Id);
+    await client.updatePolicy(user.Id, { ...original.Policy, BlockedTags: ['keep-kids-sync'] });
+    const baseline = (await client.getUser(user.Id)).Policy;
+    const local = new GrantStore(path.join(await makeTempDir(t, 'kids-real-'), 'grants.json'));
+    await local.load(); t.after(() => local.close());
+    await local.upsertGroup({ id: 'kids-sync', name: 'Kids Sync', userIds: [user.Id] });
+    await local.setHouseholdKids('kids-sync', { enabled: true, profileIds: [user.Id] }, { kind: 'root' });
+    const syncClient = new JellyfinClient(baseUrl, fixture.token);
+    let policyWrites = 0;
+    const update = syncClient.updatePolicy.bind(syncClient);
+    syncClient.updatePolicy = (...args) => { policyWrites++; return update(...args); };
+    const service = new AccessService(syncClient, local);
+    await service.importKidsRestrictions('kids-sync', user.Id);
+    const restrictions = service.getKidsRestrictions('kids-sync');
+    restrictions.maxParentalRating = { score: 7, subScore: 3, label: 'Synthetic rating' };
+    restrictions.blockUnratedItems = ['Movie', 'Series'];
+    for (const key of Object.keys(restrictions.switches)) restrictions.switches[key] = false;
+    await service.saveKidsRestrictions('kids-sync', restrictions);
+    await service.applyKidsSync('kids-sync');
+    const applied = (await client.getUser(user.Id)).Policy;
+    assert.equal(applied.EnableAllFolders, false); assert.equal(applied.MaxParentalRating, 7);
+    assert.deepEqual(applied.BlockUnratedItems, ['Movie', 'Series']); assert.deepEqual(applied.BlockedTags, ['keep-kids-sync']);
+    for (const key of Object.keys(restrictions.switches)) assert.equal(applied[key], false, key);
+    assert.equal(applied.MaxParentalSubRating, 3);
+    for (const rating of [{ score: 7, subScore: 3, label: 'Synthetic rating' }, null]) {
+      restrictions.maxParentalRating = rating;
+      await service.saveKidsRestrictions('kids-sync', restrictions);
+      const result = await service.applyKidsSync('kids-sync'); assert.equal(result.profiles[0].ok, true);
+      assert.deepEqual((await service.previewKidsSync('kids-sync')).profiles[0].diff, []);
+      const writes = policyWrites;
+      await service.reconcileKidsPolicies();
+      assert.equal(policyWrites, writes, 'an idle tick must not POST a policy');
+      assert.equal(service.kidsStatus('kids-sync').profiles[0].drift, null);
+    }
+    await service.kidsProfileAction(user.Id, 'release');
+    const restored = (await client.getUser(user.Id)).Policy;
+    for (const key of ['EnableAllFolders', 'EnabledFolders', 'MaxParentalRating', 'MaxParentalSubRating', 'BlockUnratedItems', ...Object.keys(restrictions.switches)]) assert.deepEqual(restored[key], baseline[key], key);
+    assert.deepEqual(restored.BlockedTags, baseline.BlockedTags);
+  });
+
   const available = (requestId, event) => ({
     notificationType: 'MEDIA_AVAILABLE',
     ...(event === undefined ? {} : { event }),

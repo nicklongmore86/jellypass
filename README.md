@@ -271,6 +271,39 @@ The authenticated admin listener exposes `GET /v1/kids/presets`,
   and stamps the root actor and update time.
 - `POST /restrictions/import` accepts `{ "userId": "synthetic-user" }`.
 
+Open **Kids mode… → Status** to preview the current template against each profile,
+then explicitly **Apply** it. Saving the wizard never writes Jellyfin policies.
+Preview and apply report success or error for each profile independently. A failed
+visible-count check is reported without undoing a successful apply. Direct state
+conflicts return HTTP 409; per-profile refusals carry status 409 in their result.
+Apply preserves all unmanaged policy fields, records the original managed values
+once, and returns visible Movie/Series counts per library. **Release** restores
+those original values, including for a profile removed from Kids. Baselines also
+survive household membership removal and group deletion. Open **Kids policy
+status** above the group list to release retained policies for detached profiles.
+State is removed only after successful release or deletion confirmed on two
+consecutive reconcile ticks. A per-user 404 alone never removes a baseline:
+each confirmation also needs a successful, non-empty user list that lacks the
+profile and still includes another known JellyPass member. Unconfirmed missing
+users and detached baselines produce self-check warnings.
+A failed first apply offers **Retry apply**, which asks for confirmation before retrying the current template.
+
+While Kids mode is on, reconciliation automatically corrects looser restrictions.
+Tighter changes are reported for **Re-apply** or **Adopt**; these actions are
+refused once the profile leaves Kids, and its saved drift is cleared. Adoption accepts only
+tighter values. Mixed drift corrects the looser values and keeps the tighter ones.
+Turning Kids off retains policies and pauses correction. Turning it back on
+restores the last applied snapshots. New libraries remain excluded until reviewed;
+the Status tab offers Review and Dismiss for their notices.
+
+Additional root admin routes (POST bodies are empty JSON objects):
+
+- `POST /sync/preview`, `POST /sync/apply`, and `GET /status` under the group prefix above.
+- `POST /library-notices/{libraryId}/dismiss` under that group prefix.
+- `GET /v1/kids/status` lists retained policy state across households, including detached profiles.
+- `POST /v1/kids/profiles/{userId}/release`.
+- `POST /v1/kids/profiles/{userId}/drift/reapply` and `POST /v1/kids/profiles/{userId}/drift/adopt`.
+
 Presets contain no library IDs. Suggestions exclude live TV, sports-like and
 adult-like libraries; review the estimates before saving. NR and unscored
 ratings count as unrated even when Jellyfin supplies a numeric value for NR.
