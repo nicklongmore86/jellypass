@@ -1903,3 +1903,125 @@ describe('admin UI Users tab (Seerr request permissions)', () => {
     assert.equal(page.document.getElementById('users-panel').hidden, false);
   });
 });
+
+describe('Kids restrictions wizard', () => {
+  const group = { id: 'house', name: 'House', userIds: [], appEnabled: true, tvAddonEnabled: false };
+  const switches = Object.fromEntries(['EnableLiveTvManagement', 'EnableLiveTvAccess', 'EnablePublicSharing', 'EnableSharedDeviceControl', 'EnableRemoteControlOfOtherUsers', 'EnableContentDeletion'].map(k => [k, false]));
+  const preset = { id: 'kids', name: 'Kids', maxParentalRating: { score: 10, label: 'PG' }, blockUnratedItems: ['Movie', 'Series'], switches, householdApp: { getThis: false, discover: false } };
+  const rows = [{ id: 'films', name: 'Cinema', suggested: true, flags: ['mostly_unrated'], warnings: ['Block unrated hides 3 of 5 here'], itemCount: 5, hiddenByUnrated: 3, hiddenByRating: 1, estimatedHidden: 4 }, { id: 'broadcast', name: 'Broadcast', suggested: false, flags: ['live_tv'], warnings: [], itemCount: 2, hiddenByUnrated: 0, hiddenByRating: 0, estimatedHidden: 0 }];
+  async function setup(answer) {
+    const page = adminPage((url, init) => {
+      const reply = answer?.(url, init); if (reply) return reply;
+      if (url === '/v1/groups') return { status: 200, body: { groups: [group] } };
+      if (url === '/v1/kids/presets') return { status: 200, body: { presets: [preset] } };
+      if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'G', Value: 7 }, { Name: 'PG', Value: 10 }, { Name: 'R', Value: 17 }] } };
+      if (url.includes('/kids/libraries/survey?')) return { status: 200, body: { libraries: rows } };
+      if (url.endsWith('/kids/restrictions')) return { status: 200, body: { restrictions: null } };
+      return DATA[url] || SYNCED;
+    });
+    await page.settle();
+    const button = [...page.document.querySelectorAll('button')].find(b => b.textContent === 'Kids restrictions…');
+    assert.ok(button); button.click(); await page.settle();
+    return page;
+  }
+  const button = (page, text) => [...page.document.querySelectorAll('#kids-restrictions-dialog button')].find(b => b.textContent === text);
+  async function click(page, text) { const b = button(page, text); assert.ok(b, text); b.click(); await page.settle(); }
+
+  it('walks all six steps, shows rating boundaries, counts, flags, safe suggestions and saves root configuration', async () => {
+    let saved;
+    const page = await setup((url, init) => {
+      if (init?.method === 'PUT' && url.endsWith('/kids/restrictions')) { saved = JSON.parse(init.body); return { status: 200, body: { restrictions: saved } }; }
+    });
+    assert.equal(page.open('kids-restrictions-dialog'), true);
+    await click(page, 'Kids'); await click(page, 'Next');
+    assert.match(page.document.querySelector('#kids-restrictions-dialog').textContent, /Allows: G, PG \/ Blocks: R/);
+    await click(page, 'Next');
+    assert.match(page.document.querySelector('#kids-restrictions-dialog').textContent, /Cinema: hides 3 of 5 unrated; 1 by rating/);
+    const unrated = page.document.querySelector('input[aria-label="Block unrated Trailer"]');
+    unrated.checked = true; unrated.dispatchEvent(new page.window.Event('change')); await page.settle();
+    assert.ok(page.requests.some(r => r.includes('blockUnrated=Movie%2CSeries%2CTrailer')));
+    await click(page, 'Next');
+    assert.match(page.document.querySelector('table').textContent, /mostly_unrated/);
+    assert.match(page.document.querySelector('#kids-restrictions-dialog table').textContent, /4 of 5 \(1 rating, 3 unrated\)/);
+    assert.equal(page.document.querySelector('input[aria-label="Cinema"]').checked, true);
+    assert.equal(page.document.querySelector('input[aria-label="Broadcast"]').checked, false);
+    await click(page, 'Next');
+    for (const label of ['Manage live TV', 'Watch live TV', 'Public sharing', 'Control shared devices', 'Control other users’ playback', 'Delete content']) assert.equal(page.document.querySelector('input[aria-label="' + label + '"]').checked, false);
+    assert.equal(page.document.querySelector('input[aria-label="Get this"]').checked, false);
+    assert.equal(page.document.querySelector('input[aria-label="Discover"]').checked, false);
+    await click(page, 'Next'); await click(page, 'Save restrictions');
+    assert.deepEqual(saved.libraries.included, ['films']);
+    assert.equal(saved.libraries.reviewed.broadcast.included, false);
+    assert.equal(saved.basedOn.presetId, 'kids');
+    assert.equal(saved.blockUnratedItems.includes('Trailer'), true);
+    assert.equal('id' in saved, false);
+    assert.equal(page.document.getElementById('kids-restrictions-dialog'), null);
+  });
+
+  it('keeps existing review timestamps through renders and stamps changed or new rows', async () => {
+    const oldDate = '2026-01-01T00:00:00.000Z';
+    const current = { ...preset, libraries: { included: ['films'], reviewed: { films: { name: 'Cinema', included: true, decidedAt: oldDate } } } };
+    delete current.id; delete current.name;
+    let saved;
+    const page = await setup((url, init) => {
+      if (!url.endsWith('/kids/restrictions')) return;
+      if (init?.method === 'PUT') { saved = JSON.parse(init.body); return { status: 200, body: { restrictions: saved } }; }
+      return { status: 200, body: { restrictions: current } };
+    });
+    for (let i = 0; i < 3; i++) await click(page, 'Next');
+    await click(page, 'Next'); await click(page, 'Back'); // re-render the library table
+    await click(page, 'Next'); await click(page, 'Next'); await click(page, 'Save restrictions');
+    assert.equal(saved.libraries.reviewed.films.decidedAt, oldDate);
+    assert.notEqual(saved.libraries.reviewed.broadcast.decidedAt, oldDate);
+
+    const changed = await setup((url, init) => {
+      if (!url.endsWith('/kids/restrictions')) return;
+      if (init?.method === 'PUT') { saved = JSON.parse(init.body); return { status: 200, body: { restrictions: saved } }; }
+      return { status: 200, body: { restrictions: current } };
+    });
+    for (let i = 0; i < 3; i++) await click(changed, 'Next');
+    const input = changed.document.querySelector('input[aria-label="Cinema"]');
+    input.checked = false; input.dispatchEvent(new changed.window.Event('change'));
+    await click(changed, 'Next'); await click(changed, 'Next'); await click(changed, 'Save restrictions');
+    assert.notEqual(saved.libraries.reviewed.films.decidedAt, oldDate);
+    assert.equal(saved.libraries.reviewed.films.included, false);
+  });
+
+  it('supports cancel without saving and reports failed saves while keeping the wizard open', async () => {
+    const page = await setup((url, init) => init?.method === 'PUT' ? { status: 400, body: { error: 'invalid restrictions' } } : undefined);
+    for (let i = 0; i < 5; i++) await click(page, 'Next');
+    await click(page, 'Save restrictions');
+    assert.equal(page.open('kids-restrictions-dialog'), true);
+    assert.match(page.document.querySelector('#kids-restrictions-dialog [role="alert"]')?.textContent || page.document.querySelector('#kids-restrictions-dialog').textContent, /invalid restrictions/);
+    await click(page, 'Cancel'); assert.equal(page.document.getElementById('kids-restrictions-dialog'), null);
+  });
+});
+
+it('Kids restrictions imports a non-admin user and retains its reviewed library choices', async () => {
+  const switches = Object.fromEntries(['EnableLiveTvManagement', 'EnableLiveTvAccess', 'EnablePublicSharing', 'EnableSharedDeviceControl', 'EnableRemoteControlOfOtherUsers', 'EnableContentDeletion'].map(k => [k, k === 'EnablePublicSharing']));
+  const imported = { revision: 1, basedOn: { importedFromUserId: 'restricted-user' }, libraries: { included: [], reviewed: { broadcast: { name: 'Broadcast', included: false, decidedAt: '2026-01-01T00:00:00.000Z' } } }, maxParentalRating: { score: 10, subScore: 2, label: 'PG' }, blockUnratedItems: ['Trailer'], switches, householdApp: { getThis: false, discover: false }, updatedAt: '2026-01-01T00:00:00.000Z', updatedBy: { kind: 'root' } };
+  let importBody;
+  const page = adminPage((url, init) => {
+    if (url === '/v1/groups') return { status: 200, body: { groups: [{ id: 'house', name: 'House', userIds: [] }] } };
+    if (url === '/v1/users') return { status: 200, body: { users: [{ id: 'restricted-user', name: 'Restricted', isAdministrator: false }, { id: 'root-user', name: 'Admin', isAdministrator: true }] } };
+    if (url === '/v1/kids/presets') return { status: 200, body: { presets: [{ id: 'kids', name: 'Kids', ...imported }] } };
+    if (url === '/v1/kids/parental-ratings') return { status: 200, body: { ratings: [{ Name: 'Unrated' }, { Name: 'NR', Value: 0 }, { Name: 'unrated', Value: 0 }, { Name: 'Not Rated', Value: 0 }, { Name: 'n/a', Value: 0 }, { Name: 'US-NR', Value: 0 }, { Name: 'PG', Value: 10 }, { Name: 'R', Value: 17 }] } };
+    if (url.endsWith('/restrictions/import')) { importBody = JSON.parse(init.body); return { status: 200, body: { restrictions: imported, warnings: ['all_libraries_converted'] } }; }
+    if (url.endsWith('/restrictions')) return { status: 200, body: { restrictions: null } };
+    return DATA[url] || SYNCED;
+  });
+  await page.settle();
+  [...page.document.querySelectorAll('button')].find(b => b.textContent === 'Kids restrictions…').click(); await page.settle();
+  const user = page.document.querySelector('select[aria-label="Import from Jellyfin user"]');
+  assert.equal(user.querySelector('option[value="root-user"]'), null);
+  user.value = 'restricted-user';
+  const click = async text => { [...page.document.querySelectorAll('#kids-restrictions-dialog button')].find(b => b.textContent === text).click(); await page.settle(); };
+  await click('Import user restrictions'); assert.deepEqual(importBody, { userId: 'restricted-user' });
+  assert.match(page.document.querySelector('#kids-restrictions-dialog').textContent, /Imported and saved/);
+  const warning = 'This user could see all libraries, including future ones. Kids mode uses an explicit list; new libraries will need review.';
+  assert.ok(page.document.querySelector('#kids-restrictions-dialog').textContent.includes(warning));
+  await click('Next');
+  assert.ok(page.document.querySelector('#kids-restrictions-dialog').textContent.includes(warning));
+  assert.equal(page.document.querySelector('select[aria-label="Maximum rating"]').querySelectorAll('option').length, 3); // no unscored option
+  await click('Cancel');
+});
