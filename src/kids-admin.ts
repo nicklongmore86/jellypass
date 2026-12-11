@@ -84,6 +84,7 @@ export class KidsAdmin {
   #knownAdministrators: string[] | undefined;
   /** The lookup under way, which every caller shares. */
   #lookup: Promise<string[] | undefined> | undefined;
+  readonly #lookups = new Set<AbortController>();
 
   public constructor(options: KidsAdminOptions) {
     this.#store = options.store;
@@ -129,30 +130,57 @@ export class KidsAdmin {
    */
   #administratorIds(users?: readonly JellyfinUserLike[]): Promise<string[] | undefined> {
     if (users) {
-      this.#remember(administratorsOf(users));
+      try {
+        this.#remember(administratorsOf(users));
+      } catch {
+        // Only a cache refresh: the lookup's own will try again.
+      }
       return Promise.resolve(this.#knownAdministrators);
     }
     if (this.#fresh()) return Promise.resolve(this.#administrators?.ids);
     if (this.#lookup) return this.#lookup;
+    // The losing side of the race is let go: a lookup that times out, or is under way at close(), is aborted.
+    const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('Jellyfin users lookup timed out')), this.#administratorsTimeoutMs);
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('Jellyfin users lookup timed out'));
+      }, this.#administratorsTimeoutMs);
       timer.unref?.();
     });
-    const lookup = Promise.race([this.#jellyfin.getUsers(), timeout]).then((list) => {
+    let listed: Promise<unknown>;
+    try {
+      listed = Promise.resolve(this.#jellyfin.getUsers(controller.signal));
+    } catch (error) {
+      listed = Promise.reject(error);
+    }
+    const aborted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(new Error('Jellyfin users lookup aborted')), { once: true });
+    });
+    const lookup = Promise.race([listed, timeout, aborted]).then((list) => {
       if (!Array.isArray(list)) throw new Error('Jellyfin users must be an array');
-      this.#remember(administratorsOf(list));
+      this.#remember(administratorsOf(list as JellyfinUserLike[]));
       return this.#knownAdministrators;
-    }, () => {
+    }).catch(() => {
+      // Every failure (Jellyfin's, an answer of the wrong shape, a timeout, close()) is the cached fail-closed result.
       this.#administrators = { ids: undefined, expires: this.#now().getTime() + this.#administratorsFailureTtlMs };
       return undefined;
     }).finally(() => {
       clearTimeout(timer);
+      this.#lookups.delete(controller);
       if (this.#lookup === lookup) this.#lookup = undefined;
     });
+    this.#lookups.add(controller);
     this.#lookup = lookup;
     return lookup;
   }
+
+  /** Aborts the lookup of Jellyfin's administrators under way, if any (on shutdown); it counts as a failure. */
+  public close(): void {
+    for (const controller of this.#lookups) controller.abort();
+  }
+
 
   #remember(administrators: string[]): void {
     this.#administrators = { ids: administrators, expires: this.#now().getTime() + this.#administratorsTtlMs };

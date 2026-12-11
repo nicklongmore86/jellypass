@@ -51,8 +51,9 @@ export class JellyfinClient {
     return version.trim();
   }
 
-  public getUsers(): Promise<JellyfinUser[]> {
-    return this.#request<JellyfinUser[]>('/Users');
+  /** Every Jellyfin user; `signal` aborts the request (as does the 15-second timeout every request has). */
+  public getUsers(signal?: AbortSignal): Promise<JellyfinUser[]> {
+    return this.#request<JellyfinUser[]>('/Users', signal ? { signal } : {});
   }
 
   /** One user, read with JellyPass's API key; a user Jellyfin does not have throws a JellyfinError with status 404. */
@@ -368,7 +369,7 @@ export class JellyfinClient {
   async #request<T = unknown>(pathname: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(`${this.#baseUrl}${pathname}`, {
       ...init,
-      signal: AbortSignal.timeout(15_000),
+      signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
       headers: {
         Accept: 'application/json',
         Authorization: this.#authorization,

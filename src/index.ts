@@ -156,6 +156,8 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
     recordBranch: (branch) => service.recordGetThisBranch(branch),
   }) : undefined;
   // Throws on an address map that conflicts with itself or with the legacy rule, so such a configuration never starts.
+  // Kids mode; closed on shutdown, which aborts its lookup of Jellyfin's administrators under way.
+  const kids = new KidsAdmin({ store, jellyfin });
   const servers = makeServers(service, { webhook: config.webhookToken, admin: config.adminToken }, webAuth, {
     setup,
     selfCheck: new SelfCheck({
@@ -195,7 +197,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
       adminRequests: new AdminRequests({ store, seerr, jellyfin, service, requests }),
     } : {}),
     ...(seerr ? { seerrPermissions: new SeerrPermissions({ seerr, users: () => service.listUsers() }) } : {}),
-    kids: new KidsAdmin({ store, jellyfin }),
+    kids,
   });
   const backfillSince = config.requestBackfillEnabled ? config.requestBackfillSince : undefined;
   const backfillRequests = async (signal: AbortSignal) => {
@@ -285,6 +287,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
   const shutdown = createShutdown({
     servers: servers.member ? [servers.member, servers.admin] : [servers.admin],
     closeStore: async () => {
+      kids.close();
       await seerr?.close();
       await store.close();
     },

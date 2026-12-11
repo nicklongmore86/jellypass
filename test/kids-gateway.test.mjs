@@ -90,19 +90,36 @@ const metric = async (app, path) => Number(new RegExp(`jfa_kids_refusals_total\\
  */
 const quotedDeviceIds = (token) => {
   const tail = token ? `, Token="${token}"` : '';
+  // An unbalanced quote runs to the end of the header (as Jellyfin reads it), so those fields come last.
   return [
     `MediaBrowser Client="c", DeviceId=""${KIDS_TV}"", Version="1"${tail}`,
     `MediaBrowser Client="c", DeviceId="""${KIDS_TV}", Version="1"${tail}`,
     `MediaBrowser Client="c"${tail}, DeviceId="${KIDS_TV}`,
-    `MediaBrowser Client="c", DeviceId=${KIDS_TV}", Version="1"${tail}`,
+    `MediaBrowser Client="c"${tail}, DeviceId=${KIDS_TV}"`,
     `MediaBrowser Client="c", DeviceId=\\"${KIDS_TV}\\", Version="1"${tail}`,
     `MediaBrowser Client="c", Device="Living \\"room\\" TV", DeviceId="${KIDS_TV}", Version="1"${tail}`,
-    `MediaBrowser Client="c"${tail}, Device="a\\"b", DeviceId="${KIDS_TV}", Version="1"`,
     `MediaBrowser Client="c", DeviceId= "${KIDS_TV}" , Version="1"${tail}`,
     `MediaBrowser Client="c", DeviceId="%22${KIDS_TV}%22", Version="1"${tail}`,
   ];
 };
 const QUOTED_DEVICE_IDS = quotedDeviceIds();
+
+/**
+ * Headers that hold the kids TV's DeviceId only as text that is not a DeviceId field (with the token, if given): inside
+ * another field's value, or as part of another field's name. Jellyfin reads no DeviceId of the kids TV in any of them,
+ * so none may bind a request.
+ */
+const notDeviceIds = (token) => {
+  const tail = token ? `, Token="${token}"` : '';
+  return [
+    `MediaBrowser Client="c", Device="TV, DeviceId=${KIDS_TV}", DeviceId="${OTHER_DEVICE}", Version="1"${tail}`,
+    `MediaBrowser Client="DeviceId=${KIDS_TV}", Device="TV", Version="1"${tail}`,
+    `MediaBrowser Client="c", XDeviceId="${KIDS_TV}", Version="1"${tail}`,
+    `MediaBrowser Client="c", MyDeviceId=${KIDS_TV}, Version="1"${tail}`,
+    `MediaBrowser Client="c", My DeviceId="${KIDS_TV}", Version="1"${tail}`,
+    `MediaBrowser Client="c", Device_Id="${KIDS_TV}", Version="1"${tail}`,
+  ];
+};
 
 describe('Kids mode: the pure scope', () => {
   const kids = (overrides = {}) => ({ enabled: true, profileIds: [ANN], unknownDevices: 'all_profiles', devices: { b1: { id: 'b1', deviceId: KIDS_TV, scope: 'kids' } }, ...overrides });
@@ -136,37 +153,49 @@ describe('Kids mode: the pure scope', () => {
   it('reads every DeviceId a request carries: every header line and field, both authorization headers (percent-decoded), and deviceId in any case', () => {
     const raw = (...pairs) => pairs.flat();
     const ids = (rawHeaders, query = []) => requestDeviceIds(rawHeaders, query);
-    const has = (rawHeaders, expected, query = []) => {
-      const found = ids(rawHeaders, query);
-      for (const id of expected) assert.ok(found.includes(id), `${id} in ${JSON.stringify(found)} from ${JSON.stringify(rawHeaders)}`);
-    };
-    has(raw(['Authorization', header('a%2Db')]), ['a-b']);
-    has(raw(['X-Emby-Authorization', 'Emby DeviceId="x1", Token="t"']), ['x1', 'q1', 'q2'], [['DEVICEID', 'q1'], ['deviceId', ' q2 '], ['other', 'z']]);
+    assert.deepEqual(ids(raw(['Authorization', header('a%2Db')])), ['a%2Db', 'a-b']);
+    assert.deepEqual(ids(raw(['X-Emby-Authorization', 'Emby DeviceId="x1", Token="t"']), [['DEVICEID', 'q1'], ['deviceId', ' q2 '], ['other', 'z']]), ['x1', 'q1', 'q2']);
     assert.deepEqual(ids(raw(['authorization', 'Bearer something']), [['deviceid', ''], ['other', KIDS_TV]]), []);
     // Repeated header lines (which request.headers would drop or join), in any letter case, and both header names.
-    has(raw(['Authorization', header(OTHER_DEVICE)], ['AUTHORIZATION', header(KIDS_TV)], ['x-emby-authorization', header(BOB_DEVICE)]), [OTHER_DEVICE, KIDS_TV, BOB_DEVICE]);
+    assert.deepEqual(ids(raw(['Authorization', header(OTHER_DEVICE)], ['AUTHORIZATION', header(KIDS_TV)], ['x-emby-authorization', header(BOB_DEVICE)])), [OTHER_DEVICE, KIDS_TV, BOB_DEVICE]);
     // A DeviceId field repeated in one header: every one of them.
-    has(raw(['Authorization', `MediaBrowser DeviceId="${OTHER_DEVICE}", Client="c", DeviceId="${KIDS_TV}"`]), [OTHER_DEVICE, KIDS_TV]);
-    // A quoted value may hold commas (and what looks like a field): it neither ends the field nor hides the DeviceId.
-    has(raw(['Authorization', `MediaBrowser DeviceId="${KIDS_TV}", Device="TV, living room,DeviceId=${OTHER_DEVICE}", Version="1"`]), [KIDS_TV]);
-    has(raw(['Authorization', `MediaBrowser Device="a, b", DeviceId=${KIDS_TV}, Version="1"`]), [KIDS_TV]);
+    assert.deepEqual(ids(raw(['Authorization', `MediaBrowser DeviceId="${OTHER_DEVICE}", Client="c", DeviceId="${KIDS_TV}"`])), [OTHER_DEVICE, KIDS_TV]);
+    // A quoted value may hold commas (and what looks like a field): it neither ends the field nor gives a DeviceId.
+    assert.deepEqual(ids(raw(['Authorization', `MediaBrowser DeviceId="${KIDS_TV}", Device="TV, living room,DeviceId=${OTHER_DEVICE}", Version="1"`])), [KIDS_TV]);
+    assert.deepEqual(ids(raw(['Authorization', `MediaBrowser Device="a, b", DeviceId=${KIDS_TV}, Version="1"`])), [KIDS_TV]);
     // Two lines joined into one (a second scheme inside), the X-Emby-Device-Id header, and the query, all together.
-    has(raw(['Authorization', `MediaBrowser Client="c", MediaBrowser DeviceId="${KIDS_TV}"`], ['X-Emby-Device-Id', BOB_DEVICE]), [KIDS_TV, BOB_DEVICE, OTHER_DEVICE], [['deviceid', OTHER_DEVICE]]);
+    assert.deepEqual(ids(raw(['Authorization', `MediaBrowser Client="c", MediaBrowser DeviceId="${KIDS_TV}"`], ['X-Emby-Device-Id', BOB_DEVICE]), [['deviceid', OTHER_DEVICE]]), [KIDS_TV, BOB_DEVICE, OTHER_DEVICE]);
     // Other headers are not read.
     assert.deepEqual(ids(raw(['X-Other', `MediaBrowser DeviceId="${KIDS_TV}"`])), []);
     assert.equal(deviceHash(KIDS_TV), deviceHash(KIDS_TV.toUpperCase()));
     assert.match(deviceHash(KIDS_TV), /^[0-9a-f]{16}$/);
   });
 
-  it('keeps a DeviceId in every form it may be read as: redundant, unbalanced and escaped quotes, as Jellyfin strips them', () => {
+  it('keeps a DeviceId field\'s value in every form it may be read as: redundant, unbalanced and escaped quotes, as Jellyfin strips them', () => {
     const forms = (value) => requestDeviceIds(['Authorization', value], []);
+    assert.deepEqual(QUOTED_DEVICE_IDS.map(forms), [
+      [KIDS_TV, `"${KIDS_TV}"`],
+      [KIDS_TV, `""${KIDS_TV}`],
+      [KIDS_TV],
+      [KIDS_TV],
+      [`\\"${KIDS_TV}\\`, KIDS_TV],
+      [KIDS_TV],
+      [`"${KIDS_TV}"`, KIDS_TV],
+      [`%22${KIDS_TV}%22`, `"${KIDS_TV}"`, KIDS_TV],
+    ]);
     const bound = (value, deviceId = KIDS_TV) => kidsScope([ALICE, ANN], kids({ devices: { b1: { id: 'b1', deviceId, scope: 'kids' } } }), forms(value), []).deviceBound;
     for (const value of QUOTED_DEVICE_IDS) assert.equal(bound(value), true, value);
     // Jellyfin's own reading (every quote off both ends) of a DeviceId bound with a quote inside it.
+    assert.deepEqual(forms('MediaBrowser DeviceId=""a"b""'), ['a"b', '"a"b"']);
     assert.equal(bound('MediaBrowser DeviceId=""a"b""', 'a"b'), true);
-    // Nothing is bound that no reading gives.
     assert.equal(bound(`MediaBrowser DeviceId="${OTHER_DEVICE}"`), false);
-    assert.equal(bound(`MediaBrowser Device="${KIDS_TV}"`), false);
+  });
+
+  it('reads a DeviceId from DeviceId fields only: never from another field\'s value or a name that only contains it', () => {
+    assert.deepEqual(notDeviceIds().map((value) => requestDeviceIds(['Authorization', value], [])), [[OTHER_DEVICE], [], [], [], [], []]);
+    for (const value of notDeviceIds()) {
+      assert.equal(kidsScope([ALICE, ANN], kids(), requestDeviceIds(['Authorization', value], []), []).deviceBound, false, value);
+    }
   });
 });
 
@@ -366,6 +395,26 @@ describe('Kids mode on a household host', { timeout: 60_000 }, () => {
           assert.deepEqual((await get(app.port, '/Users/Public', { Host: HOST_A, Authorization: value })).json().map((user) => user.Id), enabled ? [ANN] : [ALICE, ANN], value);
         }
       }
+    });
+
+    it('neither binds nor restricts a request whose kids TV DeviceId is only text in another field, on HTTP and the WebSocket, on or off', async (t) => {
+      const { app } = await boundApp(t);
+      for (const enabled of [true, false]) {
+        await setKids(app, enabled);
+        for (const value of notDeviceIds('token-alice')) {
+          for (const name of ['Authorization', 'X-Emby-Authorization']) {
+            const answer = await get(app.port, '/Users', { Host: HOST_A, [name]: value });
+            assert.equal(answer.status, 200, `${enabled} ${name} ${value}`);
+            assert.deepEqual(answer.json().map((user) => user.Id), [ALICE, ANN]);
+          }
+          assert.doesNotMatch(await upgrade(app.port, '/socket', { Authorization: value }), /^HTTP\/1\.1 (401|404|502) /, `${enabled} ${value}`);
+        }
+        for (const value of notDeviceIds()) {
+          assert.deepEqual((await get(app.port, '/Users/Public', { Host: HOST_A, Authorization: value })).json().map((user) => user.Id), [ALICE, ANN], `${enabled} ${value}`);
+        }
+      }
+      assert.equal(await metric(app, 'token'), 0);
+      assert.equal(await metric(app, 'websocket'), 0);
     });
 
     it('judges a request with no DeviceId by its token against every member', async (t) => {
@@ -644,6 +693,14 @@ describe('Kids mode on a household host', { timeout: 60_000 }, () => {
       });
       t.after(() => open());
       const calls = state.adminUsersCalls ?? 0;
+      // The order of the save and of Jellyfin being asked for its users.
+      const events = [];
+      const save = app.store.setHouseholdKids.bind(app.store);
+      app.store.setHouseholdKids = async (...args) => {
+        events.push('save');
+        return save(...args);
+      };
+      state.onAdminUsers = () => events.push('getUsers');
       const answer = admin(app, 'PUT', '/v1/groups/grove/kids', { enabled: false });
       for (let tries = 0; tries < 100 && app.store.getHouseholdKids('grove').enabled; tries += 1) await new Promise((resolve) => setTimeout(resolve, 10));
       assert.equal(app.store.getHouseholdKids('grove').enabled, false, 'saved before Jellyfin answered anything');
@@ -652,6 +709,7 @@ describe('Kids mode on a household host', { timeout: 60_000 }, () => {
       assert.equal(off.status, 200, off.text);
       assert.equal(off.json().kids.enabled, false);
       assert.ok((state.adminUsersCalls ?? 0) - calls <= 1, 'at most the best-effort lookup of names');
+      assert.deepEqual(events, ['save', 'getUsers'], 'saved before Jellyfin was asked anything (only for names)');
     });
 
     it('never makes an unbound request, one with no DeviceId, or a sign-out wait for the administrators lookup', async (t) => {
@@ -796,6 +854,24 @@ function upgrade(port, pathname, headers = {}) {
   });
 }
 
+describe('Kids mode: asking Jellyfin for its users', () => {
+  it('lets an AbortSignal end JellyfinClient.getUsers, as Kids mode does with a lookup it gave up on', async (t) => {
+    const held = [];
+    const server = createServer((request, response) => held.push(response));
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+      for (const response of held) response.destroy();
+      server.close();
+    });
+    const client = new JellyfinClient(`http://127.0.0.1:${server.address().port}`, 'example-api-key');
+    const controller = new AbortController();
+    const users = client.getUsers(controller.signal);
+    while (!held.length) await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort();
+    await assert.rejects(users, (error) => error.name === 'AbortError');
+  });
+});
+
 describe('Kids mode: deleting a device at Jellyfin', () => {
   // Jellyfin 10.11 answers a device it does not have 404; Jellyfin 12 answers it 400 (see test:real).
   it('counts a 400 as no such device only when GET /Devices does not list it, and never names the DeviceId in an error', async (t) => {
@@ -830,7 +906,7 @@ describe('Kids mode: the administrators lookup, on a controlled clock', () => {
   /** A KidsAdmin with the production TTLs (unless `options` set others) over a fake store and a fake Jellyfin. */
   function lookup(options = {}) {
     let clock = Date.parse('2026-12-11T00:00:00Z');
-    const jellyfin = { calls: 0, next: () => Promise.resolve(USERS) };
+    const jellyfin = { calls: 0, signals: [], next: () => Promise.resolve(USERS) };
     const kids = new KidsAdmin({
       store: {
         getHouseholdKids: (id) => (id === 'grove' ? KIDS : undefined),
@@ -839,9 +915,10 @@ describe('Kids mode: the administrators lookup, on a controlled clock', () => {
         setHouseholdKids: async () => KIDS,
       },
       jellyfin: {
-        getUsers: () => {
+        getUsers: (signal) => {
           jellyfin.calls += 1;
-          return jellyfin.next();
+          jellyfin.signals.push(signal);
+          return jellyfin.next(signal);
         },
       },
       now: () => new Date(clock),
@@ -928,24 +1005,77 @@ describe('Kids mode: the administrators lookup, on a controlled clock', () => {
     assert.equal(jellyfin.calls, 1);
   });
 
-  it('turns Kids mode off without asking Jellyfin when it is down', async () => {
-    const saved = [];
+  it('turns Kids mode off without asking Jellyfin when it is down: saved first, users asked only for names', async () => {
+    const events = [];
     const kids = new KidsAdmin({
       store: {
         getHouseholdKids: () => KIDS,
         listGroups: () => [{ id: 'grove', userIds: [ALICE, ANN] }],
         getGroup: () => ({ id: 'grove', userIds: [ALICE, ANN] }),
         setHouseholdKids: async (id, change) => {
-          saved.push([id, change]);
+          events.push(['save', id, change]);
           return KIDS;
         },
       },
-      jellyfin: { getUsers: () => Promise.reject(new Error('Jellyfin is down')) },
+      jellyfin: {
+        getUsers: () => {
+          events.push(['getUsers']);
+          return Promise.reject(new Error('Jellyfin is down'));
+        },
+      },
     });
     const view = await kids.update('grove', { enabled: false });
-    assert.deepEqual(saved, [['grove', { enabled: false }]]);
+    assert.deepEqual(events, [['save', 'grove', { enabled: false }], ['getUsers']]);
     assert.deepEqual(view.members.map((member) => member.id), [ALICE, ANN], 'members named by ID');
+    // Turning it on asks Jellyfin first, and saves nothing when Jellyfin is down.
+    events.length = 0;
     await assert.rejects(kids.update('grove', { enabled: true }), /down/);
-    assert.equal(saved.length, 1);
+    assert.deepEqual(events, [['getUsers']]);
+  });
+
+  it('caches an answer of the wrong shape as a failure, never as an unhandled rejection, and recovers after 5 seconds', async (t) => {
+    const unhandled = [];
+    const listener = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', listener);
+    t.after(() => process.off('unhandledRejection', listener));
+    const { jellyfin, bound, unbound, advance } = lookup();
+    // A 200 from Jellyfin whose JSON is not a list of users.
+    jellyfin.next = () => Promise.resolve({ Items: USERS });
+    // An unbound request starts the lookup in the background and is answered without it.
+    assert.deepEqual(await unbound(), [ALICE, ANN]);
+    assert.equal(jellyfin.calls, 1);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(unhandled, [], 'no unhandled rejection');
+    // The failure is cached: a bound device admits no one, and Jellyfin is not asked again for 5 seconds.
+    assert.deepEqual(await bound(), []);
+    assert.equal(jellyfin.calls, 1);
+    advance(KIDS_ADMINISTRATORS_FAILURE_TTL_MS - 1);
+    assert.deepEqual(await bound(), []);
+    assert.equal(jellyfin.calls, 1);
+    jellyfin.next = () => Promise.resolve(USERS);
+    advance(1);
+    assert.deepEqual(await bound(), [ANN], 'recovered');
+    assert.equal(jellyfin.calls, 2);
+    assert.deepEqual(unhandled, []);
+  });
+
+  it('aborts the users request it gave up on, at its timeout and on close()', async () => {
+    const timedOut = lookup({ administratorsTimeoutMs: 20 });
+    timedOut.jellyfin.next = () => new Promise(() => {});
+    assert.deepEqual(await timedOut.bound(), []);
+    assert.equal(timedOut.jellyfin.signals[0].aborted, true, 'aborted at the timeout');
+    const closing = lookup({ administratorsTimeoutMs: 60_000 });
+    closing.jellyfin.next = () => new Promise(() => {});
+    const waiting = closing.bound();
+    assert.equal(closing.jellyfin.signals[0].aborted, false);
+    closing.kids.close();
+    assert.equal(closing.jellyfin.signals[0].aborted, true, 'aborted on close()');
+    assert.deepEqual(await waiting, [], 'a bound request admits no one');
+    // A finished lookup has nothing left to abort.
+    const done = lookup();
+    assert.deepEqual(await done.bound(), [ANN]);
+    done.kids.close();
+    assert.equal(done.jellyfin.signals[0].aborted, false);
   });
 });

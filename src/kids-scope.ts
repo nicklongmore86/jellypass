@@ -70,7 +70,7 @@ export function requestDeviceIds(rawHeaders: readonly string[], query: Iterable<
   const ids = new Set<string>();
   const add = (value: string) => {
     // A DeviceId is compared trimmed (see deviceKey), so each form is kept trimmed.
-    for (const id of deviceIdForms(value)) ids.add(id.trim());
+    for (const id of deviceIdForms(value)) ids.add(id);
   };
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
     const name = (rawHeaders[index] as string).toLowerCase();
@@ -86,45 +86,38 @@ export function requestDeviceIds(rawHeaders: readonly string[], query: Iterable<
 }
 
 /**
- * Every `DeviceId` value an authorization header value may hold, as given (quotes and percent-encoding left in), read
- * three ways so that none is missed:
+ * Every `DeviceId` value an authorization header value holds, as given (quotes and percent-encoding left in), from real
+ * fields only, read two ways:
  * - exactly as Jellyfin's AuthorizationContext.GetParts reads the header (a quote opens or closes a value, a comma
- *   outside one ends a field, an `=` outside one starts its value), after the scheme and also from the very start;
- * - as {@link authorizationFieldList} reads it (a field's name is the text before its first `=`);
- * - and every `DeviceId=` anywhere in it, up to the next quote or comma, whatever quoting surrounds it.
- * Names are matched in any letter case.
+ *   outside one ends a field, an `=` outside one starts its value);
+ * - as {@link authorizationFieldList} reads it (a field's name is the text before its first `=`).
+ * A field is a DeviceId if its name is `DeviceId` in any letter case, alone or after the scheme (`MediaBrowser`, `Emby`,
+ * as where two header lines were joined): never `XDeviceId`, `My DeviceId`, or text inside another field's value. A
+ * header neither reading finds a DeviceId field in gives none, like a request without one.
  */
 export function authorizationDeviceIdValues(value: string): string[] {
   const values: string[] = [];
-  const firstSpace = value.indexOf(' ');
-  for (const parameters of firstSpace < 0 ? [value] : [value, value.slice(firstSpace + 1)]) {
-    for (const [key, raw] of jellyfinParts(parameters)) if (lastWord(key) === 'deviceid') values.push(raw);
-  }
+  for (const [key, raw] of jellyfinParts(value)) if (fieldName(key) === 'deviceid') values.push(raw);
   for (const [name, raw] of rawAuthorizationFields(value)) if (name === 'deviceid') values.push(raw);
-  for (const match of value.matchAll(/deviceid\s*=\s*((?:\\?")*)([^",\\]*)/gi)) values.push(`${match[1] ?? ''}${match[2] ?? ''}`, match[2] ?? '');
   return values;
 }
 
 /**
- * Every form of a DeviceId value as given that a reader may take it as: as given or percent-decoded (as Jellyfin decodes
- * it), with backslash-escaped quotes unescaped or not, trimmed or not; each with one enclosing quote taken off each end,
- * with every quote taken off both ends (as Jellyfin does), and as it is; and each of those percent-decoded again. Empty
- * forms are left out.
+ * Every form of a DeviceId field's value as given that a reader may take it as, trimmed: as given or percent-decoded,
+ * with backslash-escaped quotes unescaped or not, with one enclosing quote or every quote taken off each end (Jellyfin
+ * takes every one off, then percent-decodes), each percent-decoded too. Empty forms are left out.
  */
 export function deviceIdForms(value: string): string[] {
   const forms = new Set<string>();
   for (const decoded of [value, urlDecode(value)]) {
-    const unescaped = decoded.replace(/\\"/g, '"');
-    for (const given of [decoded, decoded.trim(), unescaped, unescaped.trim()]) {
-      const one = given.replace(/^"/, '').replace(/"$/, '');
-      const all = given.replace(/^"+|"+$/g, '');
-      for (const form of [given, one, all, one.trim(), all.trim(), all.trim().replace(/^"+|"+$/g, '')]) {
-        forms.add(form);
-        forms.add(urlDecode(form));
+    for (const given of [decoded, decoded.replace(/\\"/g, '"')]) {
+      const trimmed = given.trim();
+      for (const form of [given.replace(/^"+|"+$/g, ''), trimmed.replace(/^"+|"+$/g, ''), trimmed.replace(/^"/, '').replace(/"$/, '')]) {
+        for (const candidate of [form.trim(), urlDecode(form).trim()]) if (candidate) forms.add(candidate);
       }
     }
   }
-  return [...forms].filter((form) => form.trim() !== '');
+  return [...forms];
 }
 
 /**
@@ -157,8 +150,13 @@ function jellyfinParts(parameters: string): Array<[string, string]> {
   return parts;
 }
 
-function lastWord(text: string): string {
-  return text.trim().split(/\s+/).at(-1)?.toLowerCase() ?? '';
+/**
+ * A field's name, in lower case, without the scheme where one leads it (the first field of a header, or of a second
+ * header line joined to it); empty if it is not a name (letters, `_` and `-` only).
+ */
+function fieldName(text: string): string {
+  const name = text.trim().replace(/^(?:mediabrowser|emby)\s+/i, '').toLowerCase();
+  return /^[a-z_-]+$/.test(name) ? name : '';
 }
 
 /** {@link authorizationFieldList}'s fields with each value as given: quotes and surrounding spaces left in. */
@@ -178,8 +176,8 @@ function rawAuthorizationFields(value: string): Array<[string, string]> {
   for (const entry of parts) {
     const equals = entry.indexOf('=');
     if (equals < 0) continue;
-    const name = lastWord(entry.slice(0, equals));
-    if (/^[a-z_-]+$/i.test(name)) fields.push([name, entry.slice(equals + 1)]);
+    const name = fieldName(entry.slice(0, equals));
+    if (name) fields.push([name, entry.slice(equals + 1)]);
   }
   return fields;
 }
