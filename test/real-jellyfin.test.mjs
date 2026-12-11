@@ -49,6 +49,19 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     request: { id: requestId, requestedBy: { jellyfinUserId: fixture.aliceId } },
   });
 
+  it('reads Kids survey parental ratings and virtual folders on the supported Jellyfin release', async () => {
+    const ratings = await client.getParentalRatings();
+    assert.ok(ratings.length > 0);
+    for (const rating of ratings) { assert.equal(typeof rating.Name, 'string'); if (rating.Value !== undefined) assert.equal(typeof rating.Value, 'number'); }
+    assert.ok(ratings.some(rating => typeof rating.Value === 'number'));
+    const folders = await client.getVirtualFolders();
+    assert.ok(folders.length > 0);
+    for (const folder of folders) { assert.equal(typeof folder.ItemId, 'string'); assert.equal(typeof folder.Name, 'string'); }
+    const survey = await client.fetchKidsSurvey();
+    assert.equal(survey.libraries.length, folders.length);
+    assert.ok(survey.libraries.some(library => library.items.length > 0));
+  });
+
   it('creates JellyPass\'s own API key in the setup wizard with an administrator\'s sign-in, and keeps it on a re-run', async () => {
     const settings = await SettingsStore.load(path.join(await makeTempDir(null, 'jfa-real-setup-'), 'settings.json'));
     const wizard = new SetupWizard({ settings, environment: {}, mode: 'setup', adminTokenSource: 'file', apply: () => {}, log: () => {} });
