@@ -279,9 +279,10 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   its token alone. The official Jellyfin Tizen app is expected to request
   `/Users/Public` without a DeviceId, so a bound TV may still list grown-ups
   in its picker while sign-in and tokens are refused on requests identifying
-  that device. This has not yet been verified on a real TV. A Jellyfin administrator is never a kids profile: one
-  promoted after being chosen drops out within 10 seconds (and out of the
-  saved kids profiles, with a warning in the log), and while Jellyfin cannot
+  that device. This has not yet been verified on a real TV. A Jellyfin
+  administrator is never a kids profile: one promoted after being chosen
+  drops out within 10 seconds (and out of the saved kids profiles, with a
+  warning in the log), and while Jellyfin cannot
   list its users a bound device accepts no one (turning Kids mode off needs
   no Jellyfin). Only a request from a bound device waits for that list;
   sign-out works for every member and never waits for it. `jfa_kids_refusals_total{path}` counts what Kids mode refused

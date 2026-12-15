@@ -249,10 +249,14 @@ See the [4.7.0 notes](CHANGELOG.md#470---2026-12-15) for policy and rollback det
 
 ### Kids restrictions setup
 
-The official Jellyfin Tizen app is expected to request `/Users/Public` without
-a DeviceId: a bound TV may still list grown-ups in its profile picker, while
-their sign-in and tokens are refused on requests identifying the bound device.
-This has not yet been verified on a real TV.
+In **Kids mode…**, choose the household's kids profiles and bind a recent
+device. While Kids mode is on, requests identifying that bound device list and
+sign in only kids profiles; grown-up tokens are refused on HTTP and WebSocket.
+
+**Known limitation:** the official Jellyfin Tizen app is expected to request
+`/Users/Public` without a DeviceId, so a bound TV's picker may still list
+grown-ups while their sign-in and tokens are refused on requests identifying
+the bound device. This has not yet been verified on a real TV.
 
 On a group card, **Kids restrictions…** opens a root-admin wizard: choose a
 preset, a maximum rating and unrated types, review the library suggestions and
@@ -288,7 +292,8 @@ group routes under
 
 Open **Kids mode… → Status** to preview the current template against each profile,
 then explicitly **Apply** it. Saving the wizard never writes Jellyfin policies.
-Policy writes happen only on Apply/Release (including Re-apply), Kids ON, and looser-drift correction.
+Kids mode writes Jellyfin policies only on Apply/Release (including Re-apply),
+turning Kids mode on, and looser-drift correction.
 Preview and apply report success or error for each profile independently. A failed
 visible-count check is reported without undoing a successful apply. Direct state
 conflicts return HTTP 409; per-profile refusals carry status 409 in their result.

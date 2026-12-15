@@ -29,7 +29,7 @@ Kids mode on.** No environment setting needs changing. State stays schema 9,
 with retained Kids configuration and policy baselines; the household app API
 stays `v1` and gains `apiVersion` 7. The mobile app ships separately.
 
-- **Policy writes are explicit:** Jellyfin policies are written only on
+- **Policy writes are explicit:** Kids mode writes Jellyfin policies only on
   Apply/Release (including Re-apply), Kids ON (restoring applied snapshots),
   and correction of looser drift while Kids mode is on. Saving the wizard,
   previewing, and ordinary reconciliation without looser drift do not write
@@ -39,10 +39,13 @@ stays `v1` and gains `apiVersion` 7. The mobile app ships separately.
   `/Users/Public` without a DeviceId, so a bound TV's profile picker may still
   list grown-ups while their sign-in and tokens are refused when the request
   identifies the bound device. This has not yet been verified on a real TV.
-- **Rollback:** 4.6.0 preserves the new `householdKids` map without interpreting
-  it, but does not enforce Kids mode. Release applied policies before rolling
-  back if the original Jellyfin policy values should be restored; rolling
-  back the image alone does not undo Jellyfin policy changes.
+- **Rollback:** 4.6.0 preserves all Kids state (`householdKids`,
+  `kidsRestrictions`, `kidsProfilePolicies` baselines and `kidsLibraryNotices`)
+  without interpreting it, but does not enforce Kids mode. Release applied
+  policies first if the original Jellyfin policy values should be restored.
+  Set `JELLYPASS_IMAGE` back to `ghcr.io/nicklongmore86/jellypass:4.6.0` and
+  recreate the container. Rolling back the image alone does not undo Jellyfin
+  policy changes.
 
 ### Added
 
