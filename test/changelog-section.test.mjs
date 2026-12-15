@@ -82,6 +82,21 @@ describe('CHANGELOG.md comparison links', () => {
 });
 
 describe('changelogSection with the real CHANGELOG.md', () => {
+  it('extracts 4.7.0 with opt-in, policy-write and unverified TV caveats', () => {
+    const notes = changelogSection(CHANGELOG, 'v4.7.0');
+    assertSection(notes, {
+      version: '4.7.0', nextVersion: '4.6.0', subheadings: ['Added', 'Changed'],
+    });
+    const flat = notes.replace(/\s+/g, ' ');
+    for (const text of ['Nothing changes until an admin turns Kids mode on',
+      'Apply/Release', 'Kids ON', 'looser drift', 'householdApp.getThis',
+      'householdApp.discover', 'fail closed', '/Users/Public', 'without a DeviceId',
+      'not yet been verified on a real TV', 'schema 9', 'apiVersion']) {
+      assert.ok(flat.includes(text), `release notes include ${text}`);
+    }
+    assertNoServerDetails(notes);
+  });
+
   it('extracts 4.6.0 without its heading, up to the 4.5.0 section', () => {
     const notes = changelogSection(CHANGELOG, '4.6.0');
     assertSection(notes, {

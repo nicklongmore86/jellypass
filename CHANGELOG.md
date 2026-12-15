@@ -21,32 +21,59 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+## [4.7.0] - 2026-12-15
+
+This is a minor release adding opt-in **Kids mode** to the gateway and
+administrator web site (#200–#203). **Nothing changes until an admin turns
+Kids mode on.** No environment setting needs changing. State stays schema 9,
+with retained Kids configuration and policy baselines; the household app API
+stays `v1` and gains `apiVersion` 7. The mobile app ships separately.
+
+- **Policy writes are explicit:** Kids mode writes Jellyfin policies only on
+  Apply/Release (including Re-apply), Kids ON (restoring applied snapshots),
+  and correction of looser drift while Kids mode is on. Saving the wizard,
+  previewing, and ordinary reconciliation without looser drift do not write
+  policies. Kids OFF pauses enforcement and correction but retains applied
+  policies; use Release to restore original managed values.
+- **Known limitation — official Jellyfin Tizen app:** it is expected to request
+  `/Users/Public` without a DeviceId, so a bound TV's profile picker may still
+  list grown-ups while their sign-in and tokens are refused when the request
+  identifies the bound device. This has not yet been verified on a real TV.
+- **Rollback:** 4.6.0 preserves all Kids state (`householdKids`,
+  `kidsRestrictions`, `kidsProfilePolicies` baselines and `kidsLibraryNotices`)
+  without interpreting it, but does not enforce Kids mode. Release applied
+  policies first if the original Jellyfin policy values should be restored.
+  Set `JELLYPASS_IMAGE` back to `ghcr.io/nicklongmore86/jellypass:4.6.0` and
+  recreate the container. Rolling back the image alone does not undo Jellyfin
+  policy changes.
+
 ### Added
 
-- **Kids mode** (first part): each household can turn on Kids mode on the
-  administrator site (a **Kids mode** switch and a **Kids mode…** dialog on the
-  group card). Pick the household's kids profiles, then bind a device from
-  the household's recently used devices. While Kids mode is on, a bound
-  device lists and signs in only the kids profiles on the household's
-  address: a grown-up's name is refused there exactly like an unknown name,
-  and a grown-up's token used with that device's DeviceId is refused (401) on
-  HTTP and on the WebSocket. Any bound DeviceId binds the request: every
-  `DeviceId` in every `Authorization` and `X-Emby-Authorization` line,
-  `X-Emby-Device-Id`, and the `deviceId` query parameter. A Jellyfin
-  administrator is never a kids profile, even one promoted after being
-  chosen. Binding a device that a grown-up used last
-  signs that session out at Jellyfin (`DELETE /Devices?id=`). Turning Kids
-  mode off ignores bindings and keeps all the configuration. Sign-out works
-  for every member on every device. Kids profiles get no Get this, search or
-  Discover in the household app (`403 {"error":"kids_restricted"}`).
-  Administrator API: `GET|PUT /v1/groups/{id}/kids`,
-  `GET /v1/groups/{id}/kids/recent-devices`, `POST /v1/groups/{id}/kids/devices`
-  and `DELETE /v1/groups/{id}/kids/devices/{bindingId}?signOut=`.
-  `GET /v1/groups` lists each group's `kids` summary. New metric
-  `jfa_kids_refusals_total{path}`. The state file stays schema 9, with a
-  new top-level `householdKids` map that 4.6.0 keeps without reading it.
-- The household app API's `GET /me` gains `kids: { profile, device }`, and
-  `apiVersion` is now 7.
+- **Kids mode for households.** Choose non-admin kids profiles and bind recent
+  devices in **Kids mode…**. While on, requests identifying a bound device
+  list and sign in only kids profiles; grown-up sign-ins receive the same
+  refusal as unknown names, and grown-up tokens are refused on HTTP and the
+  WebSocket. Every supplied DeviceId is checked, including authorization
+  headers, `X-Emby-Device-Id` and query parameters. Binding a device last used
+  by a grown-up signs that Jellyfin session out. Administrators cannot be kids
+  profiles, including after promotion. Sign-out remains available to all members.
+- **Kids restrictions wizard and policy management.** Choose a preset, rating
+  limit, unrated types and reviewed libraries, or import an existing user's
+  restrictions. Preview and Apply preserve unmanaged policy fields and retain
+  original managed values for Release, including detached profiles. Status
+  reports visible counts, drift and new-library notices. Looser drift is
+  corrected while Kids mode is on; tighter changes can be re-applied or adopted.
+  New libraries remain excluded until reviewed.
+- **Household app switches.** Get this follows `householdApp.getThis`; search
+  and Discover follow `householdApp.discover` for kids profiles while Kids
+  mode is on. Both switches are off by default. Missing or invalid restrictions
+  fail closed with `403 {"error":"kids_restricted"}`. Kids OFF pauses these
+  app restrictions.
+- Administrator APIs cover Kids profiles, recent devices, bindings,
+  restrictions, import, library surveys, policy preview/apply/status, release,
+  drift and library notices; see [Kids restrictions setup](README.md#kids-restrictions-setup).
+  `GET /v1/groups` includes a `kids` summary; app `GET /me` gains
+  `kids: { profile, device }`. New metric: `jfa_kids_refusals_total{path}`.
 
 ### Changed
 
@@ -4152,7 +4179,8 @@ This release has three breaking changes. Read
 
 First versioned release.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.6.0...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...HEAD
+[4.7.0]: https://github.com/nicklongmore86/jellypass/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/nicklongmore86/jellypass/compare/v4.5.0...v4.6.0
 [4.5.0]: https://github.com/nicklongmore86/jellypass/compare/v4.4.0...v4.5.0
 [4.4.0]: https://github.com/nicklongmore86/jellypass/compare/v4.3.0...v4.4.0
