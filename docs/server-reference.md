@@ -206,11 +206,11 @@ as semantic-version tags. For predictable production upgrades, set
 `JELLYPASS_IMAGE` in `.env` to a versioned image such as:
 
 ```dotenv
-JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.6.0
+JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.7.0
 ```
 
-Each release is published as a semantic-version image tag, such as `4.6.0`,
-plus floating `4.6` and `4` tags that move to the newest release in that minor
+Each release is published as a semantic-version image tag, such as `4.7.0`,
+plus floating `4.7` and `4` tags that move to the newest release in that minor
 or major line; see [CHANGELOG.md](../CHANGELOG.md) for what each one contains. `latest` is rebuilt on
 every push to `main` and may include unreleased changes, so use it, or build
 from source, only to test ahead of a release.
@@ -1052,6 +1052,11 @@ Upgrading from 4.5.0 to 4.6.0 changes no setting, keeps the state file at
 schema 9 (4.5.0 can run on it again) and renames the TV add-on script (its
 style sheet keeps its name), with no CDN purge needed; see the
 [4.6.0 notes](../CHANGELOG.md#460---2026-11-24).
+Upgrading to 4.7.0 adds opt-in Kids mode without changing environment settings.
+Nothing changes until an admin turns it on; state remains schema 9. Release
+applied policies before rollback to restore original Jellyfin values; see the
+[4.7.0 notes](../CHANGELOG.md#470---2026-12-15) and
+[Kids restrictions setup](../README.md#kids-restrictions-setup).
 If you build from source with `compose.example.yaml`, its service is now named
 `jellypass` instead of `access-bridge`: run
 `docker compose -f compose.example.yaml up --build -d --remove-orphans` once

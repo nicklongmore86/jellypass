@@ -244,7 +244,15 @@ and `docker compose up -d`. Every version-to-version note, rollback, and the
 drain before rolling back the household app are in
 [Upgrade](docs/server-reference.md#upgrade).
 
+4.7.0 adds opt-in Kids mode; nothing changes until an admin turns it on.
+See the [4.7.0 notes](CHANGELOG.md#470---2026-12-15) for policy and rollback details.
+
 ### Kids restrictions setup
+
+The official Jellyfin Tizen app is expected to request `/Users/Public` without
+a DeviceId: a bound TV may still list grown-ups in its profile picker, while
+their sign-in and tokens are refused on requests identifying the bound device.
+This has not yet been verified on a real TV.
 
 On a group card, **Kids restrictions…** opens a root-admin wizard: choose a
 preset, a maximum rating and unrated types, review the library suggestions and
@@ -255,9 +263,10 @@ Importing a user with all-library access returns `warnings: ['all_libraries_conv
 and displays a notice: Kids uses an explicit list, so future libraries need review.
 
 This stores configuration only; applying policies to Jellyfin is a separate
-step. The Get this and Discover switches allow these app features for Kids profiles
-only when explicitly enabled; missing restrictions keep both blocked. Turning
-Kids mode off pauses these app restrictions. The schema remains 9 and existing
+step. The Get this and Discover switches (off by default) allow these app
+features for Kids profiles only when explicitly enabled; search follows Discover.
+Missing or invalid restrictions keep both blocked. Turning Kids mode off pauses
+these app restrictions. The schema remains 9 and existing
 households need no migration.
 
 The authenticated admin listener exposes `GET /v1/kids/presets`,
@@ -279,6 +288,7 @@ group routes under
 
 Open **Kids mode… → Status** to preview the current template against each profile,
 then explicitly **Apply** it. Saving the wizard never writes Jellyfin policies.
+Policy writes happen only on Apply/Release (including Re-apply), Kids ON, and looser-drift correction.
 Preview and apply report success or error for each profile independently. A failed
 visible-count check is reported without undoing a successful apply. Direct state
 conflicts return HTTP 409; per-profile refusals carry status 409 in their result.

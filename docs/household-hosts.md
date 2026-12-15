@@ -276,7 +276,10 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   any DeviceId it carries is bound: every `DeviceId` field of every
   `Authorization` and `X-Emby-Authorization` line, `X-Emby-Device-Id`, and
   every `deviceId` query parameter. A request with no DeviceId is judged by
-  its token alone. A Jellyfin administrator is never a kids profile: one
+  its token alone. The official Jellyfin Tizen app is expected to request
+  `/Users/Public` without a DeviceId, so a bound TV may still list grown-ups
+  in its picker while sign-in and tokens are refused on requests identifying
+  that device. This has not yet been verified on a real TV. A Jellyfin administrator is never a kids profile: one
   promoted after being chosen drops out within 10 seconds (and out of the
   saved kids profiles, with a warning in the log), and while Jellyfin cannot
   list its users a bound device accepts no one (turning Kids mode off needs
