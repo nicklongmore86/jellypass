@@ -218,6 +218,16 @@ export class AccessService {
     return this.#store.setHouseholdFeatures(groupId, features);
   }
 
+  /** A household's allowed countries of origin for its Discover browse rows; empty when its filter is off. */
+  public getHouseholdOriginCountries(groupId: string): readonly string[] {
+    return this.#store.getHouseholdOriginCountries(groupId);
+  }
+
+  /** Sets a household's allowed countries of origin (validated by the store), or turns its filter off with an empty list. */
+  public setHouseholdOriginCountries(groupId: string, countries: unknown): Promise<string[]> {
+    return this.#store.setHouseholdOriginCountries(groupId, countries);
+  }
+
   /** The household address map as stored (see GrantStore.getHouseholdAddresses). */
   public getHouseholdAddresses(): Readonly<Record<string, Readonly<HouseholdAddressEntry>>> {
     return this.#store.getHouseholdAddresses();

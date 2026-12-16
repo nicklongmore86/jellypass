@@ -21,6 +21,7 @@ import {
   TMDB_NETWORKS,
   TMDB_STUDIOS,
   TMDB_TIMEOUT_MS,
+  TMDB_ORIGIN_FILTERED_LISTS,
   TmdbError,
   tmdbSource,
   type TmdbClient,
@@ -161,6 +162,9 @@ const KIDS_REFUSED: Partial<Record<AppEndpoint, 'app_get_this' | 'app_search' | 
   discover: 'app_discover',
 };
 
+/** A household's country filter while it is off: no catalogue option, and no cache key suffix. */
+const NO_ORIGIN: { key: string; options: { originCountries?: readonly string[] } } = Object.freeze({ key: '', options: Object.freeze({}) });
+
 /** The discover lists the app offers, by their path segment, with the media type of lists that hold only one. */
 const DISCOVER_LISTS: Record<string, { list: TmdbDiscoverList; mediaType?: MediaType }> = {
   trending: { list: 'trending' },
@@ -247,6 +251,12 @@ interface SignOutLimits {
 export interface HouseholdAppOptions {
   enabled?: (householdId: string) => boolean;
   kidsAppAllowed?: (householdId: string, flag: 'getThis' | 'discover') => boolean;
+  /**
+   * A household's allowed countries of origin for its Discover browse rows (GrantStore.getHouseholdOriginCountries),
+   * empty while its filter is off. Only TMDB `discover/*` rows are filtered (see TMDB_ORIGIN_FILTERED_LISTS and the
+   * network and studio rows); search, trending, top rated, title pages, collections and "Get this" never are.
+   */
+  originCountries?: (householdId: string) => readonly string[];
   /** Titles, from TMDB. */
   catalogue: Pick<TmdbClient, 'search' | 'discover' | 'network' | 'networkFilms' | 'studio' | 'movie' | 'collection' | 'tv' | 'season'>;
   /** Seerr's administrator blocklist, read with the admin key. */
@@ -480,6 +490,7 @@ interface Route {
 
 export class HouseholdApp implements HouseholdAppHandler {
   readonly #kidsAppAllowed: HouseholdAppOptions['kidsAppAllowed'];
+  readonly #originCountries: NonNullable<HouseholdAppOptions['originCountries']>;
   readonly #catalogue: HouseholdAppOptions['catalogue'];
   readonly #blocklistSource: HouseholdAppOptions['blocklist'];
   readonly #enabled: NonNullable<HouseholdAppOptions['enabled']>;
@@ -519,6 +530,7 @@ export class HouseholdApp implements HouseholdAppHandler {
 
   public constructor(options: HouseholdAppOptions) {
     this.#kidsAppAllowed = options.kidsAppAllowed;
+    this.#originCountries = options.originCountries ?? (() => []);
     this.#catalogue = options.catalogue;
     this.#blocklistSource = options.blocklist;
     this.#members = options.members;
@@ -858,11 +870,24 @@ export class HouseholdApp implements HouseholdAppHandler {
     list: { list: TmdbDiscoverList; mediaType?: MediaType },
   ): Promise<PageDto> {
     const page = pageParameter(url);
+    const origin = TMDB_ORIGIN_FILTERED_LISTS.has(list.list) ? this.#origin(context) : NO_ORIGIN;
     const [answer, view] = await Promise.all([
-      this.#title(context, `discover\n${list.list}\n${page}`, (signal) => this.#catalogue.discover(list.list, page, { signal })),
+      this.#title(context, `discover\n${list.list}\n${page}${origin.key}`, (signal) => this.#catalogue.discover(list.list, page, { signal, ...origin.options })),
       this.#view(caller, context),
     ]);
     return pageOf(answer, page, list.mediaType, view, context.origin, true);
+  }
+
+  /**
+   * The household's country filter for a `discover/*` call, read now (an administrator's change applies to the next
+   * call): the option the catalogue takes, and a suffix for the cache key, so households with different filters (and a
+   * household before and after a change) never share a cached page. Off, both are empty: the call and its key are
+   * exactly as without the filter.
+   */
+  #origin(context: HouseholdAppRequest): { key: string; options: { originCountries?: readonly string[] } } {
+    const countries = [...this.#originCountries(context.householdId)].sort();
+    if (!countries.length) return NO_ORIGIN;
+    return { key: `\norigin\n${countries.join('|')}`, options: { originCountries: countries } };
   }
 
   /**
@@ -881,12 +906,13 @@ export class HouseholdApp implements HouseholdAppHandler {
   ): Promise<PageDto> {
     const id = sourceParameter(kind, input);
     const page = pageParameter(url);
-    const series = () => this.#title(context, `network\n${id}\n${page}`, (signal) => this.#catalogue.network(id, page, { signal }));
+    const origin = this.#origin(context);
+    const series = () => this.#title(context, `network\n${id}\n${page}${origin.key}`, (signal) => this.#catalogue.network(id, page, { signal, ...origin.options }));
     // A network's films are cached under keys of their own, never its series'.
-    const films = () => this.#title(context, `network-films\n${id}\n${page}`, (signal) => this.#catalogue.networkFilms(id, page, { signal }));
+    const films = () => this.#title(context, `network-films\n${id}\n${page}${origin.key}`, (signal) => this.#catalogue.networkFilms(id, page, { signal, ...origin.options }));
     if (kind === 'studio') {
       const [answer, view] = await Promise.all([
-        this.#title(context, `studio\n${id}\n${page}`, (signal) => this.#catalogue.studio(id, page, { signal })),
+        this.#title(context, `studio\n${id}\n${page}${origin.key}`, (signal) => this.#catalogue.studio(id, page, { signal, ...origin.options })),
         this.#view(caller, context),
       ]);
       return pageOf(answer, page, 'movie', view, context.origin, true);

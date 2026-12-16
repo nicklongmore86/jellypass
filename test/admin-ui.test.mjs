@@ -888,6 +888,113 @@ describe('household feature controls', () => {
   });
 });
 
+describe('household country filter controls', () => {
+  async function originPage(group) {
+    const writes = [];
+    let refuse = null;
+    const page = adminPage((path, init) => {
+      if (path === '/v1/groups') return { status: 200, body: { groups: [group] } };
+      if (path === '/v1/groups/grove/origin-filter') {
+        const body = JSON.parse(init.body);
+        writes.push(body);
+        if (refuse) return refuse;
+        group.originCountries = body.countries;
+        return { status: 200, body: { status: 'saved', originCountries: body.countries } };
+      }
+      return DATA[path];
+    });
+    await page.settle();
+    const byId = (id) => page.document.getElementById(id);
+    const toggle = () => page.document.querySelector('input[aria-label="Country filter"]');
+    return { page, writes, byId, toggle, refuse: (answer) => { refuse = answer; } };
+  }
+  const chips = (byId) => [...byId('origin-countries').querySelectorAll('.pill')].map((pill) => pill.dataset.country);
+
+  it('starts off, and turning it on opens the picker pre-filled with the default list, saved only on confirm', async () => {
+    const group = { id: 'grove', name: 'Grove', userIds: [], originCountries: [] };
+    const { page, writes, byId, toggle } = await originPage(group);
+    assert.equal(toggle().checked, false);
+    assert.match(toggle().closest('label').textContent, /Off/);
+    toggle().checked = true;
+    toggle().dispatchEvent(new page.window.Event('change'));
+    await page.settle();
+    assert.equal(page.open('origin-dialog'), true);
+    assert.equal(toggle().checked, false, 'not on until saved');
+    assert.deepEqual(chips(byId), ['US', 'GB', 'CA', 'AU', 'IE', 'NZ']);
+    assert.equal(byId('origin-off').hidden, true);
+    assert.equal(byId('origin-save').textContent, 'Turn filter on');
+    assert.ok(byId('origin-country-list').querySelectorAll('option').length >= 249);
+    // Remove one, add two (a code and a picked entry), ignore a duplicate, refuse an unknown one.
+    byId('origin-countries').querySelector('[data-country="IE"] button').dispatchEvent(new page.window.Event('click'));
+    byId('origin-add-input').value = 'fr';
+    page.click('origin-add');
+    byId('origin-add-input').value = 'Somewhere (DE)';
+    page.click('origin-add');
+    byId('origin-add-input').value = 'us';
+    page.click('origin-add');
+    byId('origin-add-input').value = 'Atlantis';
+    page.click('origin-add');
+    assert.match(byId('origin-error').textContent, /Not a country/);
+    assert.deepEqual(chips(byId), ['US', 'GB', 'CA', 'AU', 'NZ', 'FR', 'DE']);
+    assert.deepEqual(writes, [], 'nothing saved before confirming');
+    byId('origin-form').dispatchEvent(new page.window.Event('submit'));
+    await page.settle();
+    assert.deepEqual(writes, [{ countries: ['US', 'GB', 'CA', 'AU', 'NZ', 'FR', 'DE'] }]);
+    assert.equal(page.open('origin-dialog'), false);
+    assert.equal(toggle().checked, true);
+    assert.match(toggle().closest('label').textContent, /US, GB, CA, AU, NZ, FR, DE/);
+    assert.match(page.toast(), /Country filter on/);
+  });
+
+  it('cancelling leaves it off, an empty list is refused in the page, and the default list can be restored', async () => {
+    const group = { id: 'grove', name: 'Grove', userIds: [], originCountries: [] };
+    const { page, writes, byId, toggle } = await originPage(group);
+    toggle().checked = true;
+    toggle().dispatchEvent(new page.window.Event('change'));
+    await page.settle();
+    for (const pill of [...byId('origin-countries').querySelectorAll('.pill button')]) pill.dispatchEvent(new page.window.Event('click'));
+    assert.deepEqual(chips(byId), []);
+    byId('origin-form').dispatchEvent(new page.window.Event('submit'));
+    await page.settle();
+    assert.match(byId('origin-error').textContent, /at least one country/);
+    page.click('origin-default');
+    assert.deepEqual(chips(byId), ['US', 'GB', 'CA', 'AU', 'IE', 'NZ']);
+    page.document.querySelector('#origin-dialog .dialog-actions .dialog-close').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.deepEqual(writes, []);
+    assert.equal(toggle().checked, false);
+  });
+
+  it('edits a saved list from its own countries, turns off from the switch, and keeps the saved state on refusal', async () => {
+    const group = { id: 'grove', name: 'Grove', userIds: [], originCountries: ['GB', 'IE'] };
+    const { page, writes, byId, toggle, refuse } = await originPage(group);
+    assert.equal(toggle().checked, true);
+    page.document.querySelector('[data-origin="edit"]').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.deepEqual(chips(byId), ['GB', 'IE'], 'its own list, not the default');
+    assert.equal(byId('origin-off').hidden, false);
+    page.document.querySelector('#origin-dialog .dialog-actions .dialog-close').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    refuse({ status: 400, body: { error: 'refused' } });
+    toggle().checked = false;
+    toggle().dispatchEvent(new page.window.Event('change'));
+    await page.settle();
+    assert.equal(toggle().checked, true);
+    refuse(null);
+    toggle().checked = false;
+    toggle().dispatchEvent(new page.window.Event('change'));
+    await page.settle();
+    assert.deepEqual(writes, [{ countries: [] }, { countries: [] }]);
+    assert.equal(toggle().checked, false);
+    assert.equal(page.toast(), 'Country filter off');
+  });
+
+  it('shows no country filter switch for a JellyPass that does not list it', async () => {
+    const { toggle } = await originPage({ id: 'grove', name: 'Grove', userIds: [] });
+    assert.equal(toggle(), null);
+  });
+});
+
 describe('Kids mode controls', () => {
   const KIDS = {
     groupId: 'grove', enabled: false, unknownDevices: 'all_profiles', profileIds: [], updatedAt: null,
