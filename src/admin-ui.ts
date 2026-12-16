@@ -1,4 +1,4 @@
-import { DEFAULT_ALLOWED_ORIGIN_COUNTRIES, ISO_COUNTRY_CODES } from './origin-filter.js';
+import { DEFAULT_ALLOWED_ORIGIN_COUNTRIES, ISO_COUNTRY_CODES, MAX_ORIGIN_COUNTRIES } from './origin-filter.js';
 
 export const ADMIN_HTML = `<!doctype html>
 <html lang="en">
@@ -179,6 +179,8 @@ export const ADMIN_APP_JS = `
   // The country filter's picker starts with these when it is turned on (src/origin-filter.ts), and offers these codes.
   const DEFAULT_ORIGIN_COUNTRIES = ${JSON.stringify([...DEFAULT_ALLOWED_ORIGIN_COUNTRIES])};
   const ORIGIN_COUNTRY_CODES = ${JSON.stringify([...ISO_COUNTRY_CODES])};
+  // The most countries a household's list may hold, as the server enforces it (MAX_ORIGIN_COUNTRIES).
+  const MAX_ORIGIN_COUNTRIES = ${JSON.stringify(MAX_ORIGIN_COUNTRIES)};
   const loginView = byId('login-view');
   const appView = byId('app-view');
   const toastNode = byId('toast');
@@ -779,6 +781,10 @@ export const ADMIN_APP_JS = `
     if (!input.value.trim()) return;
     const code = parseCountry(input.value);
     if (!code) { byId('origin-error').textContent = 'Not a country JellyPass knows: pick one from the list, or type its two-letter code.'; return; }
+    if (!state.originCountries.includes(code) && state.originCountries.length >= MAX_ORIGIN_COUNTRIES) {
+      byId('origin-error').textContent = 'A household can allow at most ' + MAX_ORIGIN_COUNTRIES + ' countries: remove one before adding another.';
+      return;
+    }
     byId('origin-error').textContent = '';
     if (!state.originCountries.includes(code)) state.originCountries.push(code);
     input.value = '';
@@ -790,6 +796,7 @@ export const ADMIN_APP_JS = `
     const group = state.groups.find((entry) => entry.id === state.originGroup);
     if (!group) return;
     if (!state.originCountries.length) { byId('origin-error').textContent = 'Add at least one country, or turn the filter off.'; return; }
+    if (state.originCountries.length > MAX_ORIGIN_COUNTRIES) { byId('origin-error').textContent = 'A household can allow at most ' + MAX_ORIGIN_COUNTRIES + ' countries.'; return; }
     await busy(async (live) => {
       try {
         await saveOriginCountries(group, state.originCountries);

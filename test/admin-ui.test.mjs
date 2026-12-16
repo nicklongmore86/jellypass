@@ -989,6 +989,39 @@ describe('household country filter controls', () => {
     assert.equal(page.toast(), 'Country filter off');
   });
 
+  it('stops at the server\'s 100-country limit in the picker, saying so as text, and lets a country be swapped', async () => {
+    const all = ['US','GB','CA','AU','IE','NZ','FR','DE','IT','ES','PT','NL','BE','LU','CH','AT','DK','SE','NO','FI','IS','PL','CZ','SK','HU','SI','HR','RO','BG','GR','CY','MT','EE','LV','LT','JP','KR','CN','TW','HK','SG','MY','TH','VN','PH','ID','IN','PK','BD','LK','NP','AE','SA','QA','KW','BH','OM','IL','TR','EG','MA','TN','DZ','ZA','NG','KE','GH','ET','TZ','UG','MX','BR','AR','CL','CO','PE','VE','UY','PY','BO','EC','CR','PA','GT','HN','SV','NI','CU','DO','JM','TT','BS','BB','PR','UA','RS','BA','ME','MK','AL','GE','AM'];
+    assert.equal(all.length, 102);
+    const group = { id: 'grove', name: 'Grove', userIds: [], originCountries: all.slice(0, 100) };
+    const { page, writes, byId } = await originPage(group);
+    page.document.querySelector('[data-origin="edit"]').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.equal(chips(byId).length, 100);
+    byId('origin-add-input').value = all[100];
+    page.click('origin-add');
+    assert.equal(byId('origin-error').textContent, 'A household can allow at most 100 countries: remove one before adding another.');
+    assert.equal(byId('origin-error').children.length, 0, 'plain text');
+    assert.equal(chips(byId).length, 100);
+    assert.equal(byId('origin-add-input').value, all[100], 'kept, to add once there is room');
+    // A country already on the list is no addition.
+    byId('origin-add-input').value = 'us';
+    page.click('origin-add');
+    assert.equal(byId('origin-error').textContent, '');
+    assert.equal(chips(byId).length, 100);
+    // Swap one out, and the new one goes in; the list saved is the 100.
+    byId('origin-countries').querySelector('[data-country="IE"] button').dispatchEvent(new page.window.Event('click'));
+    byId('origin-add-input').value = all[100];
+    page.click('origin-add');
+    assert.equal(byId('origin-error').textContent, '');
+    assert.equal(chips(byId).length, 100);
+    assert.ok(chips(byId).includes(all[100]));
+    byId('origin-form').dispatchEvent(new page.window.Event('submit'));
+    await page.settle();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].countries.length, 100);
+    assert.equal(writes[0].countries.includes('IE'), false);
+  });
+
   it('shows no country filter switch for a JellyPass that does not list it', async () => {
     const { toggle } = await originPage({ id: 'grove', name: 'Grove', userIds: [] });
     assert.equal(toggle(), null);
