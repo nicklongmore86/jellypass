@@ -498,13 +498,27 @@ An administrator can hide titles from other countries in one household's Discove
     (`ORIGIN_LOOKUP_DEADLINE_MS`); a lookup still running then finishes in the background and is used next time. A
     cold page of 20 films costs 20 lookups once; after that, a week of browsing costs none for those titles.
   - **Sparse pages.** A page left with fewer than 10 titles takes the titles of the next TMDB pages, at most 2 more
-    (`MAX_ORIGIN_REFILL_PAGES`), each only if the answer still holds at most 20 titles (the most the TV add-on shows
-    of one answer). `nextPage` is then the first TMDB page not shown, so the next answer starts there, no title is
-    answered twice (a title TMDB lists twice in one answer appears once), and a page that did not fit comes from the
-    household's cache next time. A refill TMDB fails ends the answer there (`nextPage` is that page). `page` is still
-    the one asked for. The trade-off: a household that allows few countries may see short or even empty pages (with a
-    `nextPage`) on these rows, rather than JellyPass reading many TMDB pages per request; the clients page on by
-    `nextPage` and already handle pages shorter than 20 (hidden titles shorten them too).
+    (`MAX_ORIGIN_REFILL_PAGES`), never past TMDB's last page (`total_pages`, read only to stop paging, or page 500).
+    A refill page is taken whole or not at all: only if every one of its titles was judged and the answer still holds
+    at most 20 titles (the most the TV add-on shows of one answer). Otherwise it is left for the next answer, which
+    starts there and reads it from the household's cache. `nextPage` is the first TMDB page not taken, so following
+    `nextPage` never reads again a page an earlier answer took, and no title is lost between answers; it is null
+    after TMDB's last page, even a full one. Within one answer a title appears once, however often TMDB lists it on
+    one page or across its refill pages. A refill TMDB fails ends the answer there (`nextPage` is that page). `page`
+    is still the one asked for.
+  - **Cold cache.** The page asked for always keeps its titles that could not be checked (fail open). But once a
+    request has used its 40 lookups (or its 5-second wait), it reads no more refill pages and takes no title it has
+    not checked from one: the answer is short (even empty) with a `nextPage`, and the next answer judges that page
+    with a share of its own. So right after a restart, or on titles nobody has browsed in a week, a household that
+    allows few countries may need a scroll or two before its rows fill. A cold page of 20 films costs 20 lookups, so
+    the first two pages of a list are judged in full by one request.
+  - **The trade-off.** A household that allows few countries may see short or even empty pages (with a `nextPage`)
+    on these rows, rather than JellyPass reading many TMDB pages per request. The clients page on by `nextPage` and
+    already handle pages shorter than 20 (hidden titles shorten them too).
+  - **Not covered: TMDB's own reshuffles.** Trending changes during the day. If TMDB reorders a list between two
+    requests, a title can move from a page one answer took to a page the next one reads, and so be shown twice, or be
+    skipped. The unfiltered rows do the same (they page by TMDB's page numbers too), and JellyPass keeps no state
+    between requests to prevent it.
   - **Unfiltered households are unchanged.** Their trending and top rated rows take the same code path as before: the
     same TMDB calls, cache keys and bytes, and no lookups. A filtered household's lookups share TMDB's overall rate
     with everyone, in its own fair turn, as any of its calls does.

@@ -453,7 +453,7 @@ export function getThisEligibility(user: unknown, quota: unknown): Record<MediaT
  * key share one upstream call; a failed call is not kept.
  */
 class TtlCache<T> {
-  readonly #entries = new Map<string, { expiresAt: number; value: Promise<T> }>();
+  readonly #entries = new Map<string, { expiresAt: number; value: Promise<T>; settled?: { value: T } }>();
   readonly #ttlMs: number;
   readonly #maxEntries: number;
   readonly #now: () => number;
@@ -473,14 +473,25 @@ class TtlCache<T> {
       return cached.value;
     }
     const value = load();
-    const entry = { expiresAt: now + this.#ttlMs, value };
+    const entry: { expiresAt: number; value: Promise<T>; settled?: { value: T } } = { expiresAt: now + this.#ttlMs, value };
     this.#entries.set(key, entry);
     while (this.#entries.size > this.#maxEntries) this.#entries.delete(this.#entries.keys().next().value as string);
-    // A failed read is not kept.
-    value.catch(() => {
+    value.then((settled) => {
+      entry.settled = { value: settled };
+    }, () => {
+      // A failed read is not kept.
       if (this.#entries.get(key) === entry) this.#entries.delete(key);
     });
     return value;
+  }
+
+  /** The answer kept for `key`, if one has arrived and is still fresh, read at once (it counts as a use); else undefined. */
+  public peek(key: string): { value: T } | undefined {
+    const cached = this.#entries.get(key);
+    if (!cached?.settled || cached.expiresAt <= this.#now()) return undefined;
+    this.#entries.delete(key);
+    this.#entries.set(key, cached);
+    return cached.settled;
   }
 }
 
@@ -523,6 +534,17 @@ interface OriginLookupLimits {
 interface LookupBudget {
   left: number;
   expired: boolean;
+}
+
+/** A title whose countries were not looked up (past the request's share of lookups, or its wait over). */
+const UNCHECKED = 'unchecked';
+
+/** A lookup not made: past the request's share, or its wait over. Never kept in the cache. */
+class SkippedLookup extends Error {
+  public constructor() {
+    super('origin lookup skipped');
+    this.name = 'SkippedLookup';
+  }
 }
 
 /** Which "Get this" budget refused a call, as the log names it. */
@@ -952,10 +974,13 @@ export class HouseholdApp implements HouseholdAppHandler {
    * lookup that fails, is late or is past the request's share, keep the title).
    *
    * A page left with fewer than {@link MIN_ORIGIN_CHECKED_PAGE} titles takes those of the next TMDB pages, at most
-   * {@link MAX_ORIGIN_REFILL_PAGES}, and only a whole page whose titles still fit in {@link CATALOGUE_PAGE_SIZE} (the
-   * most a client shows of one answer). `nextPage` is the first TMDB page not shown, so the next answer starts there
-   * and no title is answered twice; one that did not fit is read again from the household's cache. A failed refill
-   * ends the answer where it is. The answer's `page` is still the one asked for, and `nextPage` only ever goes up.
+   * {@link MAX_ORIGIN_REFILL_PAGES} and never past TMDB's `total_pages` (or {@link MAX_PAGE}), and only a whole page
+   * whose titles were all judged and still fit in {@link CATALOGUE_PAGE_SIZE} (the most a client shows of one answer);
+   * none once the request's lookups are spent. `nextPage` is the first TMDB page not taken, so the next answer starts
+   * there and never reads a page an earlier answer took; one that was not taken is read again from the household's
+   * cache. A title is answered once per answer, however often TMDB lists it on its pages. A failed refill ends the
+   * answer where it is. The answer's `page` is still the one asked for, and `nextPage` only ever goes up; it is null
+   * after TMDB's last page, a short page included.
    */
   async #checkedDiscover(
     caller: JellyfinCaller,
@@ -970,28 +995,32 @@ export class HouseholdApp implements HouseholdAppHandler {
     const allowed = new Set(countries);
     const budget: LookupBudget = { left: this.#originLimits.perRequest, expired: false };
     let timer: NodeJS.Timeout | undefined;
-    const deadline = new Promise<undefined>((resolve) => {
+    const deadline = new Promise<typeof UNCHECKED>((resolve) => {
       timer = setTimeout(() => {
         budget.expired = true;
-        resolve(undefined);
+        resolve(UNCHECKED);
       }, this.#originLimits.deadlineMs);
     });
     const kept: Array<{ entry: unknown; mediaType: MediaType }> = [];
+    // Every title this answer holds, so none is answered twice, on one TMDB page or across its refills.
     const seen = new Set<string>();
     let nextPage: number | null = null;
     try {
       for (let tmdbPage = page; ; tmdbPage += 1) {
+        const refill = tmdbPage !== page;
         let answer: unknown;
         try {
           answer = await this.#title(context, `discover\n${list.list}\n${tmdbPage}`, (signal) => this.#catalogue.discover(list.list, tmdbPage, { signal }));
         } catch (error) {
           // The page asked for fails as any page does; a refill only ends the answer, which goes on from there next.
-          if (tmdbPage === page) throw error;
+          if (!refill) throw error;
           nextPage = tmdbPage;
           break;
         }
         const results = field(answer, 'results');
         const entries = Array.isArray(results) ? results : [];
+        // TMDB's last page, read only to stop paging (never sent on): at most MAX_PAGE.
+        const lastPage = Math.min(MAX_PAGE, positiveInteger(field(answer, 'total_pages')) ?? MAX_PAGE);
         const titles = entries.flatMap((entry) => {
           const declared = field(entry, 'media_type');
           const mediaType = declared === 'movie' || declared === 'tv' ? declared : declared === undefined ? list.mediaType : undefined;
@@ -999,17 +1028,31 @@ export class HouseholdApp implements HouseholdAppHandler {
           return mediaType && tmdbId !== null ? [{ entry, mediaType, tmdbId }] : [];
         });
         const origins = await Promise.all(titles.map((title) => Promise.race([this.#titleOrigin(context, title, budget), deadline])));
-        const fresh = titles.filter((title, index) => !isForeign(origins[index], allowed) && !seen.has(titleKey(title.mediaType, title.tmdbId)));
-        if (tmdbPage !== page && kept.length + fresh.length > CATALOGUE_PAGE_SIZE) {
+        // A refill page is taken whole and judged in full, or not at all: one with a title left unchecked (past the
+        // request's share of lookups, or its wait over) is left for the next answer, which starts there with a share
+        // of its own, rather than adding titles that are likely foreign. The page asked for keeps its unchecked titles.
+        if (refill && origins.includes(UNCHECKED)) {
           nextPage = tmdbPage;
           break;
         }
-        for (const title of fresh) {
-          seen.add(titleKey(title.mediaType, title.tmdbId));
-          kept.push({ entry: title.entry, mediaType: title.mediaType });
+        const fresh: typeof titles = [];
+        const added = new Set<string>();
+        titles.forEach((title, index) => {
+          const key = titleKey(title.mediaType, title.tmdbId);
+          if (seen.has(key) || added.has(key)) return;
+          added.add(key);
+          const origin = origins[index];
+          if (!isForeign(origin === UNCHECKED ? undefined : origin, allowed)) fresh.push(title);
+        });
+        if (refill && kept.length + fresh.length > CATALOGUE_PAGE_SIZE) {
+          nextPage = tmdbPage;
+          break;
         }
-        if (entries.length < CATALOGUE_PAGE_SIZE || tmdbPage >= MAX_PAGE) break;
-        if (kept.length >= MIN_ORIGIN_CHECKED_PAGE || tmdbPage - page >= MAX_ORIGIN_REFILL_PAGES) {
+        for (const key of added) seen.add(key);
+        for (const title of fresh) kept.push({ entry: title.entry, mediaType: title.mediaType });
+        if (entries.length < CATALOGUE_PAGE_SIZE || tmdbPage >= lastPage) break;
+        const spent = budget.left <= 0 || budget.expired;
+        if (kept.length >= MIN_ORIGIN_CHECKED_PAGE || tmdbPage - page >= MAX_ORIGIN_REFILL_PAGES || spent) {
           nextPage = tmdbPage + 1;
           break;
         }
@@ -1027,30 +1070,31 @@ export class HouseholdApp implements HouseholdAppHandler {
 
   /**
    * A title's countries of origin: those its list entry names, or else TMDB's details for it, from the cache all
-   * households share or looked up within the request's share and the household's own turn at TMDB. Undefined when
-   * they cannot be had (past the share, the wait over, or the lookup failed): the title is kept.
+   * households share or looked up within the request's share and the household's own turn at TMDB. Known countries
+   * (listed or cached) are answered at once, so they count even once the request's wait is over. {@link UNCHECKED}
+   * when the lookup was not made (past the share, or the wait over); undefined when it failed. Either way an
+   * unknown title is kept on the page asked for.
    */
-  async #titleOrigin(context: HouseholdAppRequest, title: { entry: unknown; mediaType: MediaType; tmdbId: number }, budget: LookupBudget): Promise<readonly string[] | undefined> {
+  #titleOrigin(context: HouseholdAppRequest, title: { entry: unknown; mediaType: MediaType; tmdbId: number }, budget: LookupBudget): Promise<readonly string[] | typeof UNCHECKED | undefined> {
     const listed = listedOriginCountries(title.entry);
-    if (listed) return listed;
+    if (listed) return Promise.resolve(listed);
     const { mediaType, tmdbId } = title;
-    try {
-      return await this.#titleOrigins.get(`${mediaType}:${tmdbId}`, async () => {
-        if (budget.left <= 0 || budget.expired) throw new Error('origin lookup skipped');
-        budget.left -= 1;
-        const details = await this.#originLookup(context.householdId, (signal) => (mediaType === 'movie'
-          ? this.#catalogue.movie(tmdbId, { signal })
-          : this.#catalogue.tv(tmdbId, { signal })).catch((error: unknown) => {
-          // A title TMDB does not know has no countries to go by.
-          if (error instanceof TmdbError && error.status === 404) return {};
-          throw error;
-        }), () => budget.expired);
-        if (details === undefined) throw new Error('origin lookup skipped');
-        return detailsOriginCountries(details);
-      });
-    } catch {
-      return undefined;
-    }
+    const key = `${mediaType}:${tmdbId}`;
+    const known = this.#titleOrigins.peek(key);
+    if (known) return Promise.resolve(known.value);
+    return this.#titleOrigins.get(key, async () => {
+      if (budget.left <= 0 || budget.expired) throw new SkippedLookup();
+      budget.left -= 1;
+      const details = await this.#originLookup(context.householdId, (signal) => (mediaType === 'movie'
+        ? this.#catalogue.movie(tmdbId, { signal })
+        : this.#catalogue.tv(tmdbId, { signal })).catch((error: unknown) => {
+        // A title TMDB does not know has no countries to go by.
+        if (error instanceof TmdbError && error.status === 404) return {};
+        throw error;
+      }), () => budget.expired);
+      if (details === undefined) throw new SkippedLookup();
+      return detailsOriginCountries(details);
+    }).catch((error: unknown) => (error instanceof SkippedLookup ? UNCHECKED : undefined));
   }
 
   /**
