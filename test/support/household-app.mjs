@@ -92,7 +92,10 @@ export function authorization(userId) {
  * - `tmdbMovies`: more movies TMDB knows, by TMDB ID, as `{ title, release_date }` (and `belongs_to_collection`, which
  *   otherwise is the fixture's); search lists them too;
  * - `tmdbCollections`: more collections TMDB knows, by ID, as changes to the collection fixture (`{ name, parts }`);
- * - `tmdbHang`: TMDB never answers a title call; it only notices when JellyPass gives up on it.
+ * - `tmdbHang`: TMDB never answers a title call; it only notices when JellyPass gives up on it;
+ * - `tmdbLists(pathname, page)`: a trending or top rated page's results in place of the fixture's (undefined: the fixture's;
+ *   a number: the status TMDB answers);
+ * - `tmdbDetails(mediaType, tmdbId)`: a movie's or series' details, merged over the fixture's, or the status TMDB answers.
  */
 export function world(options = {}) {
   return {
@@ -145,6 +148,8 @@ export function world(options = {}) {
     // TMDB's discover lists page by page, if set: `(type, page)` gives that page's results ('movie' or 'tv'), or
     // undefined for the usual fixture (the same results on every page).
     tmdbDiscover: options.tmdbDiscover,
+    tmdbLists: options.tmdbLists,
+    tmdbDetails: options.tmdbDetails,
     // Seerr's quotas, by Seerr user: `{ movie: { limit, days }, tv: { limit, days } }` (none: no limit).
     quotas: { ...options.quotas },
     // New requests are approved at once (Seerr's auto-approve), or left pending.
@@ -604,6 +609,10 @@ export async function createFakeTmdb(state) {
     if (state.failCatalogue) return send(response, state.failCatalogue, { status_code: 7300999, status_message: 'canary upstream failure' });
     const page = Number(url.searchParams.get('page'));
     const list = (results) => send(response, 200, { page, results, total_pages: 7300911, total_results: 7300912 });
+    // `tmdbLists(pathname, page)`: a trending or top rated page's results in place of the fixture's (undefined: the fixture's).
+    const listed = /^\/3\/(trending\/(all|movie|tv)\/day|(movie|tv)\/top_rated)$/.test(url.pathname) ? state.tmdbLists?.(url.pathname, page) : undefined;
+    if (typeof listed === 'number') return send(response, listed, { status_code: 7300997, status_message: 'canary list failure' });
+    if (listed) return list(listed);
     if (url.pathname === '/3/search/multi' || url.pathname === '/3/trending/all/day') return list(searchResults());
     if (url.pathname === '/3/discover/movie' || url.pathname === '/3/discover/tv') {
       const type = url.pathname.endsWith('movie') ? 'movie' : 'tv';
@@ -611,6 +620,22 @@ export async function createFakeTmdb(state) {
       if (paged) return list(paged);
       // TMDB's discover results carry no media_type.
       return list(searchResults().filter((entry) => entry.media_type === type).map(({ media_type: _, ...entry }) => entry));
+    }
+    // `tmdbDetails(mediaType, tmdbId)`: a title's details, merged over the fixture's, or a status TMDB answers with.
+    const details = /^\/3\/(movie|tv)\/([0-9]+)$/.exec(url.pathname);
+    const detailed = details ? state.tmdbDetails?.(details[1], Number(details[2])) : undefined;
+    if (detailed !== undefined) {
+      const reply = () => typeof detailed === 'number'
+        ? send(response, detailed, { status_code: 7300998, status_message: 'canary details failure' })
+        : send(response, 200, { ...tmdbFixture(details[1]), id: Number(details[2]), ...detailed });
+      // `tmdbDetailsDelayMs`: such details are answered this late; `detailsOpen` counts those open now, and the most at once.
+      if (!state.tmdbDetailsDelayMs) return reply();
+      state.detailsOpen = { now: (state.detailsOpen?.now ?? 0) + 1, most: Math.max(state.detailsOpen?.most ?? 0, (state.detailsOpen?.now ?? 0) + 1) };
+      setTimeout(() => {
+        state.detailsOpen.now -= 1;
+        reply();
+      }, state.tmdbDetailsDelayMs);
+      return undefined;
     }
     const trendingOne = /^\/3\/trending\/(movie|tv)\/day$/.exec(url.pathname);
     // TMDB's per-kind trending lists carry media_type, as the mixed one does.
@@ -1118,6 +1143,7 @@ export async function startApp(t, state = world(), options = {}) {
         catalogueLimits: options.catalogueLimits ?? { perSecond: 1000, burst: 1000 },
         ...(options.signOutLimits ? { signOutLimits: options.signOutLimits } : {}),
         ...(options.getThisLimits ? { getThisLimits: options.getThisLimits } : {}),
+        ...(options.originLookupLimits ? { originLookupLimits: options.originLookupLimits } : {}),
       },
     }),
   });

@@ -31,11 +31,23 @@ listed at the top of the release notes.
   turns it on.** Turning it on in the admin page pre-fills the picker with the
   default list `DEFAULT_ALLOWED_ORIGIN_COUNTRIES` (US, GB, CA, AU, IE, NZ),
   which the admin can change. Search, title pages, deep links, collections and
-  "Get this" are never filtered; trending and top-rated rows are not filtered
-  yet. New admin endpoint `PUT /v1/groups/{id}/origin-filter`; `GET /v1/groups`
+  "Get this" are never filtered. New admin endpoint `PUT /v1/groups/{id}/origin-filter`; `GET /v1/groups`
   lists `originCountries`. State stays schema 9 (new optional
   `householdOriginFilters` map, which earlier builds keep without reading); the
   household app API is unchanged (`apiVersion` 7).
+- **Household country filter: trending and top rated rows (step 2).** With a
+  household's filter on, its trending, trending movies, trending series, top
+  rated movies and top rated series rows leave foreign titles out too. TMDB
+  takes no country on these lists, so each title's countries of origin come
+  from the list entry (series) or TMDB's details (`origin_country`, else
+  `production_countries`), remembered for 7 days in one cache shared by all
+  households; each household's own list is applied per request. A title whose
+  countries are unknown, or whose lookup fails or is late, is kept. Lookups are
+  bounded (4 at once per household, 40 per request, a 5-second wait). A page
+  left with fewer than 10 titles is filled from at most 2 more TMDB pages while
+  it stays at 20 titles or fewer; `nextPage` then skips to the first TMDB page
+  not shown, so no title repeats. Households without a filter make exactly the
+  same TMDB calls as before. No app API or client change.
 
 ## [4.7.0] - 2026-12-15
 

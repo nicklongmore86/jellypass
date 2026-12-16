@@ -16,8 +16,20 @@ import {
   type SeerrClient,
   type SeerrMemberClient,
 } from './seerr.js';
+import {
+  MAX_ORIGIN_COUNTRY_ENTRIES,
+  MAX_ORIGIN_LOOKUPS_PER_REQUEST,
+  ORIGIN_COUNTRY_TTL_MS,
+  ORIGIN_LOOKUP_DEADLINE_MS,
+  ORIGIN_LOOKUPS_PER_HOUSEHOLD,
+  TaskLimit,
+  detailsOriginCountries,
+  isForeign,
+  listedOriginCountries,
+} from './origin-lookup.js';
 import { MAX_HOUSEHOLDS } from './store.js';
 import {
+  TMDB_DISCOVER_LISTS,
   TMDB_NETWORKS,
   TMDB_STUDIOS,
   TMDB_TIMEOUT_MS,
@@ -165,6 +177,19 @@ const KIDS_REFUSED: Partial<Record<AppEndpoint, 'app_get_this' | 'app_search' | 
 /** A household's country filter while it is off: no catalogue option, and no cache key suffix. */
 const NO_ORIGIN: { key: string; options: { originCountries?: readonly string[] } } = Object.freeze({ key: '', options: Object.freeze({}) });
 
+/**
+ * TMDB's own lists (trending and top rated), which take no country parameter: a household's country filter leaves
+ * foreign titles out of them after the fact, from each title's countries of origin (see {@link HouseholdApp}'s
+ * `#checkedDiscover` and ./origin-lookup.ts).
+ */
+const ORIGIN_CHECKED_LISTS: ReadonlySet<TmdbDiscoverList> = new Set(TMDB_DISCOVER_LISTS.filter((list) => !TMDB_ORIGIN_FILTERED_LISTS.has(list)));
+/**
+ * A checked list's page with fewer titles left than this, of TMDB's 20, is filled from the TMDB pages after it, at most
+ * {@link MAX_ORIGIN_REFILL_PAGES} of them, and only while the answer keeps to {@link CATALOGUE_PAGE_SIZE} titles.
+ */
+const MIN_ORIGIN_CHECKED_PAGE = 10;
+export const MAX_ORIGIN_REFILL_PAGES = 2;
+
 /** The discover lists the app offers, by their path segment, with the media type of lists that hold only one. */
 const DISCOVER_LISTS: Record<string, { list: TmdbDiscoverList; mediaType?: MediaType }> = {
   trending: { list: 'trending' },
@@ -253,8 +278,9 @@ export interface HouseholdAppOptions {
   kidsAppAllowed?: (householdId: string, flag: 'getThis' | 'discover') => boolean;
   /**
    * A household's allowed countries of origin for its Discover browse rows (GrantStore.getHouseholdOriginCountries),
-   * empty while its filter is off. Only TMDB `discover/*` rows are filtered (see TMDB_ORIGIN_FILTERED_LISTS and the
-   * network and studio rows); search, trending, top rated, title pages, collections and "Get this" never are.
+   * empty while its filter is off. TMDB `discover/*` rows ask TMDB for those countries (see TMDB_ORIGIN_FILTERED_LISTS
+   * and the network and studio rows); trending and top rated leave foreign titles out after the fact (see
+   * ORIGIN_CHECKED_LISTS). Search, title pages, collections and "Get this" never are filtered.
    */
   originCountries?: (householdId: string) => readonly string[];
   /** Titles, from TMDB. */
@@ -297,6 +323,8 @@ export interface HouseholdAppOptions {
   signOutLimits?: Partial<SignOutLimits>;
   /** The "Get this" submission budgets (GET_THIS_LIMIT_* and GET_THIS_WINDOW_SECONDS); DEFAULT_GET_THIS_LIMITS unless set. */
   getThisLimits?: Partial<GetThisLimits>;
+  /** The country filter's details lookups on trending and top rated (for tests; see ./origin-lookup.ts). */
+  originLookupLimits?: Partial<OriginLookupLimits>;
   logLevel?: string;
 }
 
@@ -478,6 +506,25 @@ class AppAnswer extends Error {
   }
 }
 
+/** Bounds on the country filter's details lookups (see ./origin-lookup.ts for the defaults). */
+interface OriginLookupLimits {
+  /** How long a title's countries are reused, all households together, and how many titles are remembered. */
+  ttlMs: number;
+  maxEntries: number;
+  /** Lookups one request may start. */
+  perRequest: number;
+  /** Lookups one household has at TMDB or waiting for it at once. */
+  perHousehold: number;
+  /** How long a request waits for its lookups. */
+  deadlineMs: number;
+}
+
+/** One request's share of lookups: how many it may still start, and whether its wait is over. */
+interface LookupBudget {
+  left: number;
+  expired: boolean;
+}
+
 /** Which "Get this" budget refused a call, as the log names it. */
 type GetThisLimiter = 'user' | 'ip' | 'household';
 
@@ -527,6 +574,14 @@ export class HouseholdApp implements HouseholdAppHandler {
   readonly #signOutsByHousehold: AttemptCounter;
   readonly #signOutLimits: SignOutLimits;
   readonly #tmdb: FairDispatcher;
+  readonly #originLimits: OriginLookupLimits;
+  /**
+   * Titles' countries of origin, by `mediaType:tmdbId`, for every household alike: TMDB's data about a title, not a
+   * household's. Each household's filter is applied to them per request; nothing household-specific is kept here.
+   */
+  readonly #titleOrigins: TtlCache<readonly string[]>;
+  /** Each household's lookups at TMDB or waiting for it (see ORIGIN_LOOKUPS_PER_HOUSEHOLD), while it has any. */
+  readonly #originLookups = new Map<string, TaskLimit>();
 
   public constructor(options: HouseholdAppOptions) {
     this.#kidsAppAllowed = options.kidsAppAllowed;
@@ -563,6 +618,14 @@ export class HouseholdApp implements HouseholdAppHandler {
       perHousehold: options.signOutLimits?.perHousehold ?? MAX_SIGN_OUTS_PER_HOUSEHOLD,
       tracked: options.signOutLimits?.tracked ?? MAX_SIGN_OUT_TRACKED,
     };
+    this.#originLimits = {
+      ttlMs: options.originLookupLimits?.ttlMs ?? ORIGIN_COUNTRY_TTL_MS,
+      maxEntries: options.originLookupLimits?.maxEntries ?? MAX_ORIGIN_COUNTRY_ENTRIES,
+      perRequest: options.originLookupLimits?.perRequest ?? MAX_ORIGIN_LOOKUPS_PER_REQUEST,
+      perHousehold: options.originLookupLimits?.perHousehold ?? ORIGIN_LOOKUPS_PER_HOUSEHOLD,
+      deadlineMs: options.originLookupLimits?.deadlineMs ?? ORIGIN_LOOKUP_DEADLINE_MS,
+    };
+    this.#titleOrigins = new TtlCache(this.#originLimits.ttlMs, this.#originLimits.maxEntries, this.#now);
     const limits = options.catalogueLimits ?? {};
     const queuePerHousehold = limits.queuePerHousehold ?? TMDB_QUEUE_PER_HOUSEHOLD;
     this.#tmdb = new FairDispatcher({
@@ -870,12 +933,142 @@ export class HouseholdApp implements HouseholdAppHandler {
     list: { list: TmdbDiscoverList; mediaType?: MediaType },
   ): Promise<PageDto> {
     const page = pageParameter(url);
+    if (ORIGIN_CHECKED_LISTS.has(list.list)) {
+      const checked = this.#origin(context).options.originCountries;
+      if (checked) return this.#checkedDiscover(caller, context, page, list, checked);
+    }
     const origin = TMDB_ORIGIN_FILTERED_LISTS.has(list.list) ? this.#origin(context) : NO_ORIGIN;
     const [answer, view] = await Promise.all([
       this.#title(context, `discover\n${list.list}\n${page}${origin.key}`, (signal) => this.#catalogue.discover(list.list, page, { signal, ...origin.options })),
       this.#view(caller, context),
     ]);
     return pageOf(answer, page, list.mediaType, view, context.origin, true);
+  }
+
+  /**
+   * A trending or top rated page for a household whose country filter is on. TMDB's own lists take no country, so
+   * TMDB's pages are read exactly as for any household (the same calls, under the same cache keys), and each title whose
+   * countries of origin are all outside `countries` is left out (see ./origin-lookup.ts: unknown countries, and any
+   * lookup that fails, is late or is past the request's share, keep the title).
+   *
+   * A page left with fewer than {@link MIN_ORIGIN_CHECKED_PAGE} titles takes those of the next TMDB pages, at most
+   * {@link MAX_ORIGIN_REFILL_PAGES}, and only a whole page whose titles still fit in {@link CATALOGUE_PAGE_SIZE} (the
+   * most a client shows of one answer). `nextPage` is the first TMDB page not shown, so the next answer starts there
+   * and no title is answered twice; one that did not fit is read again from the household's cache. A failed refill
+   * ends the answer where it is. The answer's `page` is still the one asked for, and `nextPage` only ever goes up.
+   */
+  async #checkedDiscover(
+    caller: JellyfinCaller,
+    context: HouseholdAppRequest,
+    page: number,
+    list: { list: TmdbDiscoverList; mediaType?: MediaType },
+    countries: readonly string[],
+  ): Promise<PageDto> {
+    const viewing = this.#view(caller, context);
+    // Read once the titles are; until then a failure must not go unhandled.
+    viewing.catch(() => undefined);
+    const allowed = new Set(countries);
+    const budget: LookupBudget = { left: this.#originLimits.perRequest, expired: false };
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => {
+        budget.expired = true;
+        resolve(undefined);
+      }, this.#originLimits.deadlineMs);
+    });
+    const kept: Array<{ entry: unknown; mediaType: MediaType }> = [];
+    const seen = new Set<string>();
+    let nextPage: number | null = null;
+    try {
+      for (let tmdbPage = page; ; tmdbPage += 1) {
+        let answer: unknown;
+        try {
+          answer = await this.#title(context, `discover\n${list.list}\n${tmdbPage}`, (signal) => this.#catalogue.discover(list.list, tmdbPage, { signal }));
+        } catch (error) {
+          // The page asked for fails as any page does; a refill only ends the answer, which goes on from there next.
+          if (tmdbPage === page) throw error;
+          nextPage = tmdbPage;
+          break;
+        }
+        const results = field(answer, 'results');
+        const entries = Array.isArray(results) ? results : [];
+        const titles = entries.flatMap((entry) => {
+          const declared = field(entry, 'media_type');
+          const mediaType = declared === 'movie' || declared === 'tv' ? declared : declared === undefined ? list.mediaType : undefined;
+          const tmdbId = positiveInteger(field(entry, 'id'));
+          return mediaType && tmdbId !== null ? [{ entry, mediaType, tmdbId }] : [];
+        });
+        const origins = await Promise.all(titles.map((title) => Promise.race([this.#titleOrigin(context, title, budget), deadline])));
+        const fresh = titles.filter((title, index) => !isForeign(origins[index], allowed) && !seen.has(titleKey(title.mediaType, title.tmdbId)));
+        if (tmdbPage !== page && kept.length + fresh.length > CATALOGUE_PAGE_SIZE) {
+          nextPage = tmdbPage;
+          break;
+        }
+        for (const title of fresh) {
+          seen.add(titleKey(title.mediaType, title.tmdbId));
+          kept.push({ entry: title.entry, mediaType: title.mediaType });
+        }
+        if (entries.length < CATALOGUE_PAGE_SIZE || tmdbPage >= MAX_PAGE) break;
+        if (kept.length >= MIN_ORIGIN_CHECKED_PAGE || tmdbPage - page >= MAX_ORIGIN_REFILL_PAGES) {
+          nextPage = tmdbPage + 1;
+          break;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    const view = await viewing;
+    const results = kept.flatMap(({ entry, mediaType }) => {
+      const card = cardOf(entry, mediaType, view, context.origin);
+      return card && !card.hidden ? [card] : [];
+    });
+    return { page, nextPage, results };
+  }
+
+  /**
+   * A title's countries of origin: those its list entry names, or else TMDB's details for it, from the cache all
+   * households share or looked up within the request's share and the household's own turn at TMDB. Undefined when
+   * they cannot be had (past the share, the wait over, or the lookup failed): the title is kept.
+   */
+  async #titleOrigin(context: HouseholdAppRequest, title: { entry: unknown; mediaType: MediaType; tmdbId: number }, budget: LookupBudget): Promise<readonly string[] | undefined> {
+    const listed = listedOriginCountries(title.entry);
+    if (listed) return listed;
+    const { mediaType, tmdbId } = title;
+    try {
+      return await this.#titleOrigins.get(`${mediaType}:${tmdbId}`, async () => {
+        if (budget.left <= 0 || budget.expired) throw new Error('origin lookup skipped');
+        budget.left -= 1;
+        const details = await this.#originLookup(context.householdId, (signal) => (mediaType === 'movie'
+          ? this.#catalogue.movie(tmdbId, { signal })
+          : this.#catalogue.tv(tmdbId, { signal })).catch((error: unknown) => {
+          // A title TMDB does not know has no countries to go by.
+          if (error instanceof TmdbError && error.status === 404) return {};
+          throw error;
+        }), () => budget.expired);
+        if (details === undefined) throw new Error('origin lookup skipped');
+        return detailsOriginCountries(details);
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * One details lookup, in the household's own turn at TMDB (see {@link FairDispatcher}), with at most
+   * {@link ORIGIN_LOOKUPS_PER_HOUSEHOLD} of the household's at or waiting for TMDB at once, so its other rows keep
+   * their places in its queue. Undefined when `skip` says so as its turn comes.
+   */
+  async #originLookup(householdId: string, load: (signal: AbortSignal) => Promise<unknown>, skip: () => boolean): Promise<unknown> {
+    let limit = this.#originLookups.get(householdId);
+    if (!limit) {
+      limit = new TaskLimit(this.#originLimits.perHousehold);
+      this.#originLookups.set(householdId, limit);
+    }
+    try {
+      return await limit.run(() => this.#tmdb.run(householdId, load), skip);
+    } finally {
+      if (limit.idle && this.#originLookups.get(householdId) === limit) this.#originLookups.delete(householdId);
+    }
   }
 
   /**

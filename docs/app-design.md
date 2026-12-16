@@ -476,12 +476,43 @@ An administrator can hide titles from other countries in one household's Discove
   network row, network films row (and the mix of both) and studio row. A title made in several countries is foreign only
   when none of them is allowed. **Search, title pages, deep links, collections and "Get this" are never filtered**: a
   member can still find a foreign title by searching and ask for it.
-- **Not yet filtered (step 2):** `trending*` and `top-*` are TMDB's own lists, which take no country parameter; they
-  would need each title's countries looked up. The TMDB client refuses a country filter on them.
+- **Trending and top rated (step 2).** `trending`, `trending-movies`, `trending-tv`, `top-movies` and `top-tv` are
+  TMDB's own lists, which take no country parameter, so foreign titles are left out after the fact
+  (`ORIGIN_CHECKED_LISTS` in `src/app-api.ts`, `src/origin-lookup.ts`). TMDB's pages are read exactly as for an
+  unfiltered household (the same calls, the same cache keys in the household's own cache); then each title is judged
+  by its countries of origin, by the same rule: foreign only when it names at least one country and none is allowed.
+  - **Countries of a title.** A list entry's own `origin_country` (series carry it) is used as is. Any other title
+    (movies, usually) is looked up in TMDB's details (`/3/movie/:id` or `/3/tv/:id`): its `origin_country`, or else
+    its `production_countries`. The answer is kept for 7 days (`ORIGIN_COUNTRY_TTL_MS`, at most 20,000 titles, least
+    recently used forgotten first) in **one cache shared by all households**: a title's country of origin is TMDB's
+    data, not a household's, and the cache holds nothing else. Each household's own list is applied per request; no
+    filtered page is cached, and an unfiltered household never reads or fills this cache.
+  - **Fail open.** A title whose countries are unknown or empty, whose lookup fails (any TMDB error, the household's
+    TMDB queue full), is late or is past the request's share is **kept**: the filter never hides a title because of an
+    error. A failed lookup is not remembered, so the next request tries again; a title TMDB does not know (`404`)
+    counts as unknown.
+  - **Bounded lookups.** Lookups go through the household's own turn at TMDB (the fair dispatcher and its budgets),
+    at most 4 of a household's at or waiting for TMDB at once across all its requests
+    (`ORIGIN_LOOKUPS_PER_HOUSEHOLD`, so its other rows keep their places in its queue of 20), at most 40 started per
+    request (`MAX_ORIGIN_LOOKUPS_PER_REQUEST`), and a request waits at most 5 seconds for them
+    (`ORIGIN_LOOKUP_DEADLINE_MS`); a lookup still running then finishes in the background and is used next time. A
+    cold page of 20 films costs 20 lookups once; after that, a week of browsing costs none for those titles.
+  - **Sparse pages.** A page left with fewer than 10 titles takes the titles of the next TMDB pages, at most 2 more
+    (`MAX_ORIGIN_REFILL_PAGES`), each only if the answer still holds at most 20 titles (the most the TV add-on shows
+    of one answer). `nextPage` is then the first TMDB page not shown, so the next answer starts there, no title is
+    answered twice (a title TMDB lists twice in one answer appears once), and a page that did not fit comes from the
+    household's cache next time. A refill TMDB fails ends the answer there (`nextPage` is that page). `page` is still
+    the one asked for. The trade-off: a household that allows few countries may see short or even empty pages (with a
+    `nextPage`) on these rows, rather than JellyPass reading many TMDB pages per request; the clients page on by
+    `nextPage` and already handle pages shorter than 20 (hidden titles shorten them too).
+  - **Unfiltered households are unchanged.** Their trending and top rated rows take the same code path as before: the
+    same TMDB calls, cache keys and bytes, and no lookups. A filtered household's lookups share TMDB's overall rate
+    with everyone, in its own fair turn, as any of its calls does.
 - **Cache.** A filtered call's cache key ends with the sorted countries, so a household's filtered and unfiltered pages
   (before and after a change) never share an entry, and the change applies to the next call. An unfiltered household's
   calls and keys are exactly as before. Caches are per household anyway (see "One cache per household").
-- **No app API change.** Pages just come back with fewer foreign titles; `apiVersion` stays 7 and no client changes.
+- **No app API change.** Pages just come back with fewer foreign titles (on trending and top rated, a `nextPage` that
+  may skip ahead); `apiVersion` stays 7 and no client changes.
 
 ### One cache per household
 

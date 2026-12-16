@@ -281,8 +281,10 @@ describe('country filter: household app', { timeout: 60_000 }, () => {
         assert.doesNotMatch(call, /with_origin_country/, 'search, trending, top rated, titles and collections are never filtered');
       }
     }
-    // Otherwise exactly the calls an unfiltered household makes.
-    assert.deepEqual(filtered.map((call) => call.replace('&with_origin_country=AU|GB|US', '')).sort(), unfiltered);
+    // Otherwise exactly the calls an unfiltered household makes, but for the one country lookup of each film in the
+    // trending and top rated rows (step 2, see test/origin-filter-trending.test.mjs).
+    const lookups = ['/3/movie/900001?language=en-US', '/3/movie/900003?language=en-US'];
+    assert.deepEqual(filtered.map((call) => call.replace('&with_origin_country=AU|GB|US', '')).sort(), [...unfiltered, ...lookups].sort());
     assert.equal(filtered.filter((call) => call.includes('with_origin_country')).length, 10, 'nine rows, the mixed one twice');
     // Search, trending, top rated, title pages and collections answer exactly as for an unfiltered household.
     for (const pathname of UNFILTERED) assert.equal(serialized(await app.get(pathname)), serialized(await plain.get(pathname)), pathname);
