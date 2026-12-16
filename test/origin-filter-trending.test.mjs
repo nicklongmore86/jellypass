@@ -518,12 +518,32 @@ describe('country filter on trending and top rated: deadline and the last page',
     const app = await startApp(t, state, { now: () => NOW, originLookupLimits: { deadlineMs: 150 } });
     await app.store.setHouseholdOriginCountries('grove', ['US']);
     await app.store.setHouseholdOriginCountries('mill', ['US']);
-    // Household B fills the shared cache (a lookup still running when B's own wait ends finishes all the same).
-    await app.get(`${APP}/discover/trending-movies`, { host: HOST_B, user: BOB });
-    while (detailCalls(app).length < 20) await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Household B fills the shared cache. One request cannot: with lookups taking 100 ms and 4 places, its 150 ms wait
+    // ends with titles still waiting for a place, and those are skipped. So B asks again, after its lookups at TMDB
+    // have answered, until a request starts no lookup (each starts one for every title not yet known), at most 10 times.
+    state.tmdbDetailsDelayMs = 100;
+    const settle = async () => {
+      for (let wait = 0; wait < 100 && (state.detailsOpen?.now ?? 0) > 0; wait += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(state.detailsOpen?.now ?? 0, 0, 'every lookup at TMDB has answered');
+      // The answers reach the cache.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    let warmed = false;
+    let rounds = 0;
+    for (; rounds < 10 && !warmed; rounds += 1) {
+      const before = detailCalls(app).length;
+      await app.get(`${APP}/discover/trending-movies`, { host: HOST_B, user: BOB });
+      await settle();
+      warmed = detailCalls(app).length === before && before > 0;
+    }
+    assert.ok(warmed, 'the shared cache is warm');
+    assert.ok(rounds > 2, 'the first request alone did not fill it');
+    state.tmdbDetailsDelayMs = 0;
+    // Full: each of the 20 films looked up exactly once (only an answer is kept, and a kept one is never asked again).
+    const looked = detailCalls(app);
+    assert.equal(looked.length, 20);
+    assert.equal(new Set(looked).size, 20);
     assert.deepEqual(ids(await app.get(`${APP}/discover/trending-movies`, { host: HOST_B, user: BOB })), range(102, 120));
-    assert.equal(detailCalls(app).length, 20);
     // Household A's own page comes from TMDB after A's 150 ms wait is over: the cached countries still count.
     state.tmdbListDelayMs = 500;
     assert.deepEqual(ids(await app.get(`${APP}/discover/trending-movies`)), range(102, 120));
