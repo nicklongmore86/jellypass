@@ -1,0 +1,1771 @@
+import { validPolicyState, validLibraryNotices, normalizedIdKey } from './kids-policy.js';
+import { ids, validateRestrictions } from './kids-restrictions.js';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+/**
+ * The most households (groups) the household app supports. With the app enabled, creating another is refused; the app
+ * keeps one cache partition and one TMDB queue per household, sized for this many (see docs/app-design.md, "Shared
+ * upstreams"). With the app off there is no limit, as before 2.3.0.
+ */
+export const MAX_HOUSEHOLDS = 100;
+/** Refusing a TV switch change while the deprecated TV_ADDON_HOUSEHOLDS decides them (see GrantStore's constructor). */
+export const TV_ADDON_LOCKED = 'TV add-on access is set by TV_ADDON_HOUSEHOLDS, which wins over this switch; remove it from the environment and restart to manage TV access here';
+/**
+ * Settled household app "Get this" records (completed, declined, deleted or failed) are kept for this long after they
+ * were made (see GrantStore.writeAppRequests); pending records are never pruned.
+ */
+export const APP_REQUEST_RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
+/**
+ * The requester a held grant records for a request whose requester's Jellyfin ID is not known (AppWithdrawal
+ * `titleHold`): never an owner, as the requester withdrew the request (see GrantStore.resolveOwners), and the
+ * withdrawal is kept for as long as a grant records it.
+ */
+export const UNKNOWN_REQUESTER = '';
+/** Whether a withdrawal becomes a title hold once Seerr no longer has its request (AppWithdrawal `seerrGoneAt`). */
+export function becomesTitleHold(withdrawal) {
+    return withdrawal.requester === true && (withdrawal.requesterId !== undefined || withdrawal.titleHold === true);
+}
+/** The most settled "Get this" records kept per household; its own oldest are pruned first. Pending ones are never. */
+export const MAX_APP_REQUESTS_PER_HOUSEHOLD = 2000;
+/**
+ * The most titles one member hides in one household (see GrantState.appHiddenTitles). Past it a new title is refused,
+ * never another one forgotten to make room. There is no household or server total: one would let a member's hides
+ * decide whether another member's, or another household's, are accepted.
+ */
+export const MAX_HIDDEN_TITLES_PER_MEMBER = 2000;
+/** The most deferred webhooks remembered (see GrantStore.deferWebhook); beyond it the oldest are left to the backfill. */
+export const MAX_DEFERRED_REQUESTS = 1000;
+const EMPTY_STATE = { version: 9, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
+export class GrantStore {
+    #file;
+    #state = structuredClone(EMPTY_STATE);
+    /** The latest state-file write, started or queued; writes never overlap. */
+    #writing = Promise.resolve();
+    /** A queued write that has not started yet; saves requested meanwhile share it. */
+    #queued;
+    #closed = false;
+    /**
+     * The request intents the state file on disk holds: those it was loaded with, then those of the last completed write.
+     * See isAppRequestIntentDurable.
+     */
+    #durableIntents = new Set();
+    /** "Get this" record IDs by household, rebuilt after each change (see #appIndex). */
+    #appIndexCache;
+    #limitHouseholds;
+    /** The deprecated TV_ADDON_HOUSEHOLDS selection while it is set (see Config.tvAddonHouseholds). */
+    #tvAddonHouseholds;
+    /** See getHouseholdAddresses; dropped whenever the map changes. */
+    #addressesSnapshot;
+    /** See getHouseholdKids; dropped whenever the map changes. */
+    #kidsSnapshot;
+    /**
+     * `limitHouseholds` (set when the household app is enabled) refuses new groups beyond {@link MAX_HOUSEHOLDS}.
+     * `tvAddonHouseholds`, the deprecated TV_ADDON_HOUSEHOLDS selection while it is set, decides every household's TV
+     * switch: load() and upsertGroup() store what it selects (so removing it later keeps the access it gave), and
+     * setHouseholdFeatures() refuses to change a TV switch.
+     */
+    constructor(file, options = {}) {
+        this.#file = file;
+        this.#limitHouseholds = options.limitHouseholds ?? false;
+        this.#tvAddonHouseholds = options.tvAddonHouseholds === 'all' ? 'all' : options.tvAddonHouseholds?.map((id) => id.toLowerCase());
+    }
+    /** True while TV_ADDON_HOUSEHOLDS decides the TV switches (see the constructor). */
+    get tvAddonFromEnvironment() {
+        return this.#tvAddonHouseholds !== undefined;
+    }
+    /** The TV switch TV_ADDON_HOUSEHOLDS gives a household, or undefined when it is not set. */
+    #tvAddonSelected(groupId) {
+        const selection = this.#tvAddonHouseholds;
+        if (selection === undefined)
+            return undefined;
+        return selection === 'all' || selection.includes(groupId.toLowerCase());
+    }
+    /** True once close() was called; every later change is refused. */
+    get closed() {
+        return this.#closed;
+    }
+    async load() {
+        this.#assertOpen();
+        let text;
+        try {
+            text = await readFile(this.#file, 'utf8');
+        }
+        catch (error) {
+            if (error.code !== 'ENOENT')
+                throw error;
+            this.#assertOpen();
+            await this.#save();
+            return;
+        }
+        // close() may have been called while the file was being read; state must not change after it.
+        this.#assertOpen();
+        const original = JSON.parse(text);
+        const originalVersion = original?.version;
+        const migrated = migrateState(original);
+        if (migrated.changed) {
+            await writePreV9Backup(this.#file, `${this.#file}.v${originalVersion}.bak`, text);
+            this.#assertOpen();
+        }
+        this.#state = migrated.state;
+        this.#addressesSnapshot = undefined;
+        this.#kidsSnapshot = undefined;
+        this.#durableIntents = new Set(Object.keys(this.#state.appRequestIntents ?? {}));
+        // Written only by unreleased builds of "Get this" that counted quotas; dropped with the next write.
+        delete this.#state.appQuotaLedger;
+        this.#appIndexCache = undefined;
+        const lifted = liftRemovals(this.#state);
+        const prunedHidden = this.#pruneHiddenTitles();
+        const prunedKids = this.#pruneHouseholdKids();
+        let tvSynced = false;
+        for (const group of Object.values(this.#state.groups)) {
+            const selected = this.#tvAddonSelected(group.id);
+            if (selected === undefined || group.tvAddonEnabled === selected)
+                continue;
+            group.tvAddonEnabled = selected;
+            tvSynced = true;
+        }
+        // Requests already on grants (including ones recorded before handledRequestIds existed)
+        // count as handled, so the backfill never re-imports one an administrator later removed.
+        const handled = new Set(this.#state.handledRequestIds ?? []);
+        const before = handled.size;
+        for (const grant of Object.values(this.#state.grants))
+            Object.keys(grant.requests).forEach((id) => handled.add(id));
+        const seeded = this.#state.handledRequestIds === undefined || handled.size !== before;
+        if (seeded)
+            this.#state.handledRequestIds = [...handled];
+        if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || tvSynced)
+            await this.#save();
+        if (migrated.seedCounts) {
+            const { on, total, unmatched } = migrated.seedCounts;
+            console.info(JSON.stringify({ level: 'info', message: `seeded TV on for ${on} of ${total} households, ${unmatched} entries unmatched` }));
+        }
+        if (this.#limitHouseholds && this.countGroups() > MAX_HOUSEHOLDS) {
+            console.warn(JSON.stringify({
+                level: 'warn',
+                message: `the household app supports at most ${MAX_HOUSEHOLDS} households; no new group can be created until there are fewer, and the app caches nothing while there are more`,
+                groups: this.countGroups(),
+            }));
+        }
+    }
+    list() {
+        return Object.values(this.#state.grants).map(clone);
+    }
+    get(itemId) {
+        const grant = this.#state.grants[normalizeId(itemId)];
+        return grant ? clone(grant) : undefined;
+    }
+    getKidsRestrictions(groupId) {
+        const id = normalizeId(groupId);
+        if (!this.#state.groups[id])
+            throw new Error('group not found');
+        return structuredClone(this.#state.kidsRestrictions?.[id] ?? null);
+    }
+    async saveKidsRestrictions(groupId, input) {
+        this.#assertOpen();
+        const id = normalizeId(groupId);
+        const previous = this.getKidsRestrictions(id);
+        const value = validateRestrictions(input);
+        value.revision = (previous?.revision ?? 0) + 1;
+        value.updatedAt = new Date().toISOString();
+        (this.#state.kidsRestrictions ??= {})[id] = value;
+        await this.#refreshKidsNotices();
+        await this.#save();
+        return structuredClone(value);
+    }
+    getKidsPolicies() { return clone(this.#state.kidsProfilePolicies ?? {}); }
+    async setKidsPolicy(userId, value) {
+        this.#assertOpen();
+        ids([userId]);
+        if (value && !validPolicyState(value))
+            throw new Error('invalid kids policy state');
+        const next = value && clone(value);
+        if (next?.drift && !this.#state.householdKids?.[next.householdId]?.profileIds.some(id => memberKey(id) === memberKey(userId)))
+            delete next.drift;
+        if (JSON.stringify(this.#state.kidsProfilePolicies?.[userId]) === JSON.stringify(next))
+            return;
+        if (next)
+            (this.#state.kidsProfilePolicies ??= {})[userId] = next;
+        else if (this.#state.kidsProfilePolicies)
+            delete this.#state.kidsProfilePolicies[userId];
+        await this.#save();
+    }
+    getKidsNotices(groupId) { this.getKidsRestrictions(groupId); return clone(this.#state.kidsLibraryNotices?.[normalizeId(groupId)] ?? {}); }
+    /** Without a catalog, only clear reviews; an empty catalog explicitly removes all stale notices. */
+    async #refreshKidsNotices(libraries) {
+        const next = clone(this.#state.kidsLibraryNotices ?? {});
+        const present = libraries && new Set(libraries.map(l => normalizedIdKey(l.id)));
+        for (const [groupId, restrictions] of Object.entries(this.#state.kidsRestrictions ?? {})) {
+            const notices = next[groupId] ?? {};
+            const reviewed = new Set(Object.keys(restrictions.libraries.reviewed).map(normalizedIdKey));
+            for (const id of Object.keys(notices))
+                if (reviewed.has(normalizedIdKey(id)) || present && !present.has(normalizedIdKey(id)))
+                    delete notices[id];
+            for (const library of libraries ?? []) {
+                ids([library.id]);
+                if (!reviewed.has(normalizedIdKey(library.id)) && !Object.keys(notices).some(id => normalizedIdKey(id) === normalizedIdKey(library.id)))
+                    notices[library.id] = { name: library.name, firstSeenAt: new Date().toISOString() };
+            }
+            if (Object.keys(notices).length)
+                next[groupId] = notices;
+            else
+                delete next[groupId];
+        }
+        if (!Object.values(next).every(validLibraryNotices))
+            throw new Error('invalid kids library notices');
+        if (JSON.stringify(next) === JSON.stringify(this.#state.kidsLibraryNotices ?? {}))
+            return false;
+        if (Object.keys(next).length)
+            this.#state.kidsLibraryNotices = next;
+        else
+            delete this.#state.kidsLibraryNotices;
+        return true;
+    }
+    async updateKidsNotices(libraries) {
+        this.#assertOpen();
+        if (await this.#refreshKidsNotices(libraries))
+            await this.#save();
+    }
+    async dismissKidsNotice(groupId, libraryId) {
+        this.#assertOpen();
+        ids([libraryId]);
+        this.getKidsRestrictions(groupId);
+        const notices = this.#state.kidsLibraryNotices?.[normalizeId(groupId)];
+        const key = Object.keys(notices ?? {}).find(id => normalizedIdKey(id) === normalizedIdKey(libraryId));
+        const notice = key ? notices?.[key] : undefined;
+        if (!notice)
+            throw new Error('library notice not found');
+        if (notice.dismissedAt)
+            return;
+        const next = { ...notices, [key]: { ...notice, dismissedAt: new Date().toISOString() } };
+        if (!validLibraryNotices(next))
+            throw new Error('invalid kids library notices');
+        this.#state.kidsLibraryNotices[normalizeId(groupId)] = next;
+        await this.#save();
+    }
+    listGroups() {
+        return Object.values(this.#state.groups).map(clone);
+    }
+    async setHouseholdFeatures(groupId, features) {
+        this.#assertOpen();
+        const group = this.#state.groups[normalizeId(groupId)];
+        if (!group)
+            throw new Error('group not found');
+        if (features.tvAddonEnabled !== undefined && this.#tvAddonHouseholds !== undefined && features.tvAddonEnabled !== group.tvAddonEnabled) {
+            throw new Error(TV_ADDON_LOCKED);
+        }
+        Object.assign(group, features, { updatedAt: new Date().toISOString() });
+        await this.#save();
+        return clone(group);
+    }
+    countGroups() {
+        return Object.keys(this.#state.groups).length;
+    }
+    getGroup(groupId) {
+        const group = this.#state.groups[normalizeId(groupId)];
+        return group ? clone(group) : undefined;
+    }
+    /**
+     * The household address map (see GrantState.householdAddresses). The same object until the map changes, so a caller
+     * can keep what it built from it until then.
+     */
+    getHouseholdAddresses() {
+        this.#addressesSnapshot ??= Object.freeze(clone(this.#state.householdAddresses ?? {}));
+        return this.#addressesSnapshot;
+    }
+    /**
+     * Replaces one household's entry in the address map, or removes it (undefined). The caller has checked the whole map
+     * (HouseholdAddresses); an unknown group is refused.
+     */
+    async setHouseholdAddresses(groupIdInput, entry) {
+        this.#assertOpen();
+        const groupId = normalizeId(groupIdInput);
+        if (!this.#state.groups[groupId])
+            throw new Error('group not found');
+        const { [groupId]: _, ...others } = this.#state.householdAddresses ?? {};
+        const next = entry ? { ...others, [groupId]: clone(entry) } : others;
+        if (Object.keys(next).length > 0)
+            this.#state.householdAddresses = next;
+        else
+            delete this.#state.householdAddresses;
+        this.#addressesSnapshot = undefined;
+        await this.#save();
+    }
+    /**
+     * A household's Kids mode (see GrantState.householdKids), or undefined when it has never had one. Frozen and the same
+     * object until the map changes, so the household gateway reads it on every request without copying it.
+     */
+    getHouseholdKids(groupIdInput) {
+        this.#kidsSnapshot ??= deepFreeze(clone(this.#state.householdKids ?? {}));
+        return this.#kidsSnapshot[normalizeId(groupIdInput)];
+    }
+    /**
+     * Changes a household's Kids switch and kids profiles, creating its Kids mode (off, no profiles, no devices) if it has
+     * none. Every kids profile must be a member of the household now and in no other household's kids profiles; whether it
+     * is a Jellyfin administrator is the caller's to check. Bindings are kept whatever changes.
+     */
+    async setHouseholdKids(groupIdInput, change, actor) {
+        this.#assertOpen();
+        const groupId = normalizeId(groupIdInput);
+        if (!this.#state.groups[groupId])
+            throw new Error('group not found');
+        const current = this.#state.householdKids?.[groupId] ?? emptyKids(actor);
+        let profileIds = current.profileIds;
+        if (change.profileIds !== undefined) {
+            profileIds = [...new Set(change.profileIds.map(normalizeId))].sort();
+            const outsider = profileIds.find((id) => !this.#isMember(groupId, memberKey(id)));
+            if (outsider)
+                throw new Error(`profileIds must contain only members of the household: ${outsider} is not one`);
+            for (const [otherId, other] of Object.entries(this.#state.householdKids ?? {})) {
+                const shared = otherId === groupId ? undefined : profileIds.find((id) => other.profileIds.some((otherProfile) => memberKey(otherProfile) === memberKey(id)));
+                if (shared)
+                    throw new Error(`profileIds must contain only profiles that are no other household's kids profile: ${shared} is one of ${otherId}`);
+            }
+        }
+        const next = { ...current, enabled: change.enabled ?? current.enabled, profileIds, updatedAt: new Date().toISOString(), updatedBy: actor };
+        this.#setKids(groupId, next);
+        await this.#save();
+        return clone(next);
+    }
+    /**
+     * Binds a device to a household's Kids mode (creating it, off, if the household has none). A device already bound to
+     * this household is refused.
+     */
+    async addKidsDevice(groupIdInput, binding) {
+        this.#assertOpen();
+        const groupId = normalizeId(groupIdInput);
+        if (!this.#state.groups[groupId])
+            throw new Error('group not found');
+        const current = this.#state.householdKids?.[groupId] ?? emptyKids(binding.boundBy);
+        if (Object.values(current.devices).some((existing) => existing.deviceId === binding.deviceId))
+            throw new Error('device is already in use as a kids device of this household');
+        if (Object.hasOwn(current.devices, binding.id))
+            throw new Error('binding ID is already in use');
+        const next = { ...current, devices: { ...current.devices, [binding.id]: clone(binding) }, updatedAt: binding.boundAt, updatedBy: binding.boundBy };
+        this.#setKids(groupId, next);
+        await this.#save();
+        return clone(next);
+    }
+    /** Unbinds a device from a household's Kids mode: the binding removed, or undefined (nothing written) if there was none. */
+    async removeKidsDevice(groupIdInput, bindingId, actor) {
+        this.#assertOpen();
+        const groupId = normalizeId(groupIdInput);
+        const current = this.#state.householdKids?.[groupId];
+        if (!current || !Object.hasOwn(current.devices, bindingId))
+            return undefined;
+        const { [bindingId]: removed, ...devices } = current.devices;
+        this.#setKids(groupId, { ...current, devices, updatedAt: new Date().toISOString(), updatedBy: actor });
+        await this.#save();
+        return clone(removed);
+    }
+    /** Replaces (or, with undefined, removes) one household's Kids mode in memory. */
+    #setKids(groupId, kids) {
+        const { [groupId]: _, ...others } = this.#state.householdKids ?? {};
+        const next = kids ? { ...others, [groupId]: kids } : others;
+        if (Object.keys(next).length > 0)
+            this.#state.householdKids = next;
+        else
+            delete this.#state.householdKids;
+        this.#kidsSnapshot = undefined;
+        this.#clearRemovedKidsDrift();
+    }
+    #clearRemovedKidsDrift() {
+        let changed = false;
+        for (const [id, policy] of Object.entries(this.#state.kidsProfilePolicies ?? {})) {
+            const kids = this.#state.householdKids?.[policy.householdId];
+            if (policy.drift && !kids?.profileIds.some(profile => memberKey(profile) === memberKey(id))) {
+                delete policy.drift;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+    /**
+     * Drops Kids mode of households that no longer exist and kids profiles that are no longer members (a state file an
+     * earlier build changed groups in). Returns whether anything was dropped.
+     */
+    #pruneHouseholdKids() {
+        let pruned = this.#clearRemovedKidsDrift();
+        for (const groupId of Object.keys(this.#state.kidsLibraryNotices ?? {}))
+            if (!this.#state.groups[groupId]) {
+                delete this.#state.kidsLibraryNotices[groupId];
+                pruned = true;
+            }
+        for (const [groupId, kids] of Object.entries(this.#state.householdKids ?? {})) {
+            if (!this.#state.groups[groupId]) {
+                this.#setKids(groupId, undefined);
+                pruned = true;
+                continue;
+            }
+            const profileIds = kids.profileIds.filter((id) => this.#isMember(groupId, memberKey(id)));
+            if (profileIds.length === kids.profileIds.length)
+                continue;
+            this.#setKids(groupId, { ...kids, profileIds });
+            pruned = true;
+        }
+        return pruned;
+    }
+    /**
+     * The titles a member hid in a household (see GrantState.appHiddenTitles), as `mediaType:tmdbId` keys: theirs only,
+     * read from their own entry, so the work depends on their own count alone. Empty for a non-member.
+     */
+    hiddenTitleKeys(householdIdInput, userIdInput) {
+        return new Set(Object.keys(this.#hiddenTitlesOf(householdIdInput, userIdInput) ?? {}));
+    }
+    /** A member's hidden titles in a household, newest first (then by key, so the order is stable). */
+    listHiddenTitles(householdIdInput, userIdInput) {
+        return Object.entries(this.#hiddenTitlesOf(householdIdInput, userIdInput) ?? {})
+            .sort(([leftKey, left], [rightKey, right]) => (left === right ? (leftKey < rightKey ? -1 : 1) : left < right ? 1 : -1))
+            .map(([key, hiddenAt]) => {
+            const [mediaType, tmdbId] = key.split(':');
+            return { mediaType, tmdbId: Number(tmdbId), hiddenAt };
+        });
+    }
+    /**
+     * Hides a title for a member of a household, as of `at`: a title already hidden keeps when it was first hidden. A new
+     * one past {@link MAX_HIDDEN_TITLES_PER_MEMBER} is refused (`limit`), and a caller who is not a member of the
+     * household now is refused (`not_member`) without writing, so a session verified before a member left never makes
+     * them an entry again. Every accepted call is written before it returns, changed or not.
+     */
+    async hideTitle(input) {
+        this.#assertOpen();
+        const householdId = normalizeId(input.householdId);
+        const member = memberKey(input.userId);
+        if (!this.#isMember(householdId, member))
+            return 'not_member';
+        const key = `${input.mediaType}:${input.tmdbId}`;
+        const own = this.#state.appHiddenTitles?.[householdId]?.[member] ?? {};
+        if (!Object.hasOwn(own, key)) {
+            if (Object.keys(own).length >= MAX_HIDDEN_TITLES_PER_MEMBER)
+                return 'limit';
+            const households = this.#state.appHiddenTitles ?? {};
+            this.#state.appHiddenTitles = { ...households, [householdId]: { ...households[householdId], [member]: { ...own, [key]: input.at } } };
+        }
+        await this.#save();
+        return 'hidden';
+    }
+    /**
+     * Unhides a title for a member of a household; one not hidden is the same call. Refused (`not_member`) without
+     * writing for a caller who is not a member now. Every accepted call is written before it returns, changed or not.
+     */
+    async unhideTitle(input) {
+        this.#assertOpen();
+        const householdId = normalizeId(input.householdId);
+        const member = memberKey(input.userId);
+        if (!this.#isMember(householdId, member))
+            return 'not_member';
+        const key = `${input.mediaType}:${input.tmdbId}`;
+        const own = this.#state.appHiddenTitles?.[householdId]?.[member];
+        if (own && Object.hasOwn(own, key)) {
+            const { [key]: _, ...rest } = own;
+            this.#setHiddenTitles(householdId, member, rest);
+        }
+        await this.#save();
+        return 'unhidden';
+    }
+    /** A member's own entry, or undefined (none, or not a member of that household now). */
+    #hiddenTitlesOf(householdIdInput, userIdInput) {
+        const householdId = normalizeId(householdIdInput);
+        const member = memberKey(userIdInput);
+        if (!this.#isMember(householdId, member))
+            return undefined;
+        const households = this.#state.appHiddenTitles;
+        if (!households || !Object.hasOwn(households, householdId))
+            return undefined;
+        const members = households[householdId];
+        return Object.hasOwn(members, member) ? members[member] : undefined;
+    }
+    #isMember(householdId, member) {
+        const group = Object.hasOwn(this.#state.groups, householdId) ? this.#state.groups[householdId] : undefined;
+        return group?.userIds.some((id) => memberKey(id) === member) ?? false;
+    }
+    /** Replaces a member's entry (removing it, and an emptied household, when it is empty). */
+    #setHiddenTitles(householdId, member, titles) {
+        const { [householdId]: members = {}, ...households } = this.#state.appHiddenTitles ?? {};
+        const { [member]: _, ...others } = members;
+        const next = Object.keys(titles).length > 0 ? { ...others, [member]: titles } : others;
+        const all = Object.keys(next).length > 0 ? { ...households, [householdId]: next } : households;
+        if (Object.keys(all).length > 0)
+            this.#state.appHiddenTitles = all;
+        else
+            delete this.#state.appHiddenTitles;
+    }
+    listPasswordlessUserIds() {
+        return [...this.#state.passwordlessUserIds];
+    }
+    async setUserPasswordless(userIdInput, passwordless) {
+        this.#assertOpen();
+        const userId = normalizeId(userIdInput);
+        const current = new Set(this.#state.passwordlessUserIds);
+        if (passwordless)
+            current.add(userId);
+        else
+            current.delete(userId);
+        this.#state.passwordlessUserIds = [...current].sort();
+        await this.#save();
+        return [...this.#state.passwordlessUserIds];
+    }
+    getJellyfinVersionConfirmed() {
+        return this.#state.jellyfinVersionConfirmed;
+    }
+    async setJellyfinVersionConfirmed(version) {
+        this.#assertOpen();
+        if (version === undefined)
+            delete this.#state.jellyfinVersionConfirmed;
+        else
+            this.#state.jellyfinVersionConfirmed = version;
+        await this.#save();
+    }
+    getCatalog() {
+        return {
+            ...(this.#state.catalog.lastSyncedAt ? { lastSyncedAt: this.#state.catalog.lastSyncedAt } : {}),
+            items: Object.values(this.#state.catalog.items).map(clone),
+        };
+    }
+    async replaceCatalog(items) {
+        this.#assertOpen();
+        const lastSyncedAt = new Date().toISOString();
+        this.#state.catalog = {
+            lastSyncedAt,
+            items: Object.fromEntries(items.map((item) => [normalizeId(item.id), clone(item)])),
+        };
+        await this.#save();
+        return { lastSyncedAt, items: items.map(clone) };
+    }
+    /**
+     * The users a grant gives access to: each request's requester (except a requester who withdrew the request, see
+     * AppWithdrawal), its manual users and the members of its groups.
+     */
+    resolveOwners(grant) {
+        const withdrawals = this.#state.appWithdrawals ?? {};
+        const requesters = Object.entries(grant.requests).filter(([requestId]) => !withdrawals[requestId]?.requester).map(([, userId]) => userId);
+        const groupUsers = grant.groupIds.flatMap((id) => this.#state.groups[id]?.userIds ?? []);
+        return [...new Set([...requesters, ...grant.manualUserIds, ...groupUsers].map(normalizeId))].sort();
+    }
+    listGroupIdsForUser(userIdInput) {
+        const userId = normalizeId(userIdInput);
+        return Object.values(this.#state.groups)
+            .filter((group) => group.userIds.includes(userId))
+            .map((group) => group.id)
+            .sort();
+    }
+    hasHandledRequest(requestId) {
+        return (this.#state.handledRequestIds ?? []).includes(requestId);
+    }
+    /** Whether an administrator revoked the request from that item (see GrantState.revokedRequests). */
+    isRequestRevoked(requestId, itemId) {
+        return this.#state.revokedRequests?.[requestId]?.includes(normalizeId(itemId)) ?? false;
+    }
+    /** Whether an administrator removed the user or group from that item (see GrantState.removedAccess). */
+    isAccessRemoved(itemId, kind, id) {
+        return this.#state.removedAccess?.[normalizeId(itemId)]?.[kind]?.includes(normalizeId(id)) ?? false;
+    }
+    /** The users and groups an administrator removed from that item (see GrantState.removedAccess). */
+    getRemovals(itemId) {
+        return clone(this.#state.removedAccess?.[normalizeId(itemId)] ?? {});
+    }
+    /** The grant that currently records a request, if any. */
+    findGrantForRequest(requestId) {
+        const grant = Object.values(this.#state.grants).find((entry) => requestId in entry.requests);
+        return grant ? clone(grant) : undefined;
+    }
+    /**
+     * Adds a request to an item's grant. `groupIds` (the requester's households) are merged
+     * into the grant's existing groups; groups and manual users already on the grant are kept.
+     * A request an administrator revoked from the item is never recorded on it again (see
+     * GrantState.revokedRequests); it still counts as handled. A new request is a new grant
+     * decision, so it adds its requester's households even if an administrator removed them
+     * earlier; replays of handled requests never reach here (see processWebhook).
+     */
+    async grant(input) {
+        this.#assertOpen();
+        const itemId = normalizeId(input.itemId);
+        const userId = normalizeId(input.userId);
+        const previous = this.#state.grants[itemId];
+        const requests = this.isRequestRevoked(input.requestId, itemId)
+            ? { ...(previous?.requests ?? {}) }
+            : { ...(previous?.requests ?? {}), [input.requestId]: userId };
+        const manualUserIds = previous?.manualUserIds ?? [];
+        const requesterGroupIds = (input.groupIds ?? []).map(normalizeId).filter((id) => this.#state.groups[id]);
+        const groupIds = [...new Set([...(previous?.groupIds ?? []), ...requesterGroupIds])].sort();
+        const next = this.#makeGrant(itemId, requests, manualUserIds, groupIds, previous, input.mediaType);
+        this.#state.grants[itemId] = next;
+        this.#state.handledRequestIds = [...new Set([...(this.#state.handledRequestIds ?? []), input.requestId])];
+        const withdrawal = this.#state.appWithdrawals?.[input.requestId];
+        if (withdrawal)
+            withdrawal.grantedAt ??= new Date().toISOString();
+        this.#pruneWithdrawals();
+        await this.#save();
+        return clone(next);
+    }
+    async revokeRequest(itemIdInput, requestId) {
+        this.#assertOpen();
+        const result = this.#revokeRequest(itemIdInput, requestId);
+        if (!result)
+            return result;
+        this.#pruneWithdrawals();
+        await this.#save();
+        return result;
+    }
+    /** What revokeRequest would store, without storing anything (see #preview). */
+    previewRevokeRequest(itemIdInput, requestId) {
+        return this.#preview(() => this.#revokeRequest(itemIdInput, requestId));
+    }
+    #revokeRequest(itemIdInput, requestId) {
+        const itemId = normalizeId(itemIdInput);
+        const previous = this.#state.grants[itemId];
+        if (!previous || !(requestId in previous.requests))
+            return undefined;
+        const requests = { ...previous.requests };
+        const requester = requests[requestId];
+        delete requests[requestId];
+        const result = this.#replaceGrant(previous, requests, previous.manualUserIds, previous.groupIds);
+        // Only this item: a copy of the request on another grant (a move's source or target) keeps its own access.
+        const revokedFrom = this.#state.revokedRequests?.[requestId] ?? [];
+        this.#state.revokedRequests = { ...this.#state.revokedRequests, [requestId]: [...new Set([...revokedFrom, itemId])].sort() };
+        // Revoking a user's request removes that user's access; a household join must not quietly restore it.
+        if (!Object.values(requests).includes(requester) && !previous.manualUserIds.includes(requester)) {
+            const removals = this.#state.removedAccess?.[itemId] ?? {};
+            this.#setRemovals(itemId, { ...removals, userIds: [...(removals.userIds ?? []), requester] });
+        }
+        return result;
+    }
+    async setGrantGroups(itemIdInput, groupIdsInput) {
+        this.#assertOpen();
+        const result = this.#setGrantGroups(itemIdInput, groupIdsInput);
+        await this.#save();
+        return result;
+    }
+    /** What setGrantGroups would store, without storing anything (see #preview). */
+    previewGrantGroups(itemIdInput, groupIdsInput) {
+        return this.#preview(() => this.#setGrantGroups(itemIdInput, groupIdsInput));
+    }
+    #setGrantGroups(itemIdInput, groupIdsInput) {
+        const itemId = normalizeId(itemIdInput);
+        const previous = this.#state.grants[itemId];
+        if (!previous)
+            throw new Error(`grant not found: ${itemId}`);
+        const groupIds = [...new Set(groupIdsInput.map(normalizeId))].sort();
+        const missing = groupIds.filter((id) => !this.#state.groups[id]);
+        if (missing.length > 0)
+            throw new Error(`group not found: ${missing.join(', ')}`);
+        const result = this.#replaceGrant(previous, previous.requests, previous.manualUserIds, groupIds);
+        this.#recordAdministratorChange(itemId, previous, previous.manualUserIds, groupIds);
+        return result;
+    }
+    async setManualAccess(input) {
+        return (await this.setManualAccessBatch([input]))[0];
+    }
+    async setManualAccessBatch(inputs) {
+        this.#assertOpen();
+        const results = this.#atomically(() => this.#setManualAccessBatch(inputs));
+        await this.#save();
+        return results;
+    }
+    /** What setManualAccessBatch would store, without storing anything (see #preview). */
+    previewManualAccessBatch(inputs) {
+        return this.#preview(() => this.#setManualAccessBatch(inputs));
+    }
+    #setManualAccessBatch(inputs) {
+        const results = [];
+        for (const input of inputs) {
+            const itemId = normalizeId(input.itemId);
+            const previous = this.#state.grants[itemId];
+            const manualUserIds = [...new Set(input.userIds.map(normalizeId))].sort();
+            const groupIds = [...new Set(input.groupIds.map(normalizeId))].sort();
+            const missing = groupIds.filter((id) => !this.#state.groups[id]);
+            if (missing.length > 0)
+                throw new Error(`group not found: ${missing.join(', ')}`);
+            const current = this.#makeGrant(itemId, previous?.requests ?? {}, manualUserIds, groupIds, previous, input.mediaType);
+            this.#state.grants[itemId] = current;
+            this.#recordAdministratorChange(itemId, previous, manualUserIds, groupIds);
+            results.push({ ...(previous ? { previous: clone(previous) } : {}), current: clone(current) });
+        }
+        return results;
+    }
+    async upsertGroup(input) {
+        this.#assertOpen();
+        const id = normalizeId(input.id);
+        const now = new Date().toISOString();
+        const previous = this.#state.groups[id];
+        if (this.#limitHouseholds && !previous && this.countGroups() >= MAX_HOUSEHOLDS)
+            throw new Error(`groups must be at most ${MAX_HOUSEHOLDS}`);
+        const group = {
+            id,
+            appEnabled: previous?.appEnabled ?? true,
+            tvAddonEnabled: this.#tvAddonSelected(id) ?? previous?.tvAddonEnabled ?? false,
+            name: input.name.trim(),
+            userIds: [...new Set(input.userIds.map(normalizeId))].sort(),
+            createdAt: previous?.createdAt ?? now,
+            updatedAt: now,
+        };
+        this.#state.groups[id] = group;
+        // A member who leaves takes their hidden titles with them: rejoining starts with none.
+        for (const member of Object.keys(this.#state.appHiddenTitles?.[id] ?? {})) {
+            if (!this.#isMember(id, member))
+                this.#setHiddenTitles(id, member, {});
+        }
+        // ...and stops being one of its kids profiles; its Kids mode and bound devices are kept.
+        this.#pruneHouseholdKids();
+        for (const grant of Object.values(this.#state.grants)) {
+            if (grant.groupIds.includes(id)) {
+                grant.owners = this.resolveOwners(grant);
+                grant.updatedAt = now;
+                grant.sync = pendingSync(grant.sync);
+            }
+        }
+        await this.#save();
+        return clone(group);
+    }
+    async deleteGroup(groupIdInput) {
+        this.#assertOpen();
+        const groupId = normalizeId(groupIdInput);
+        if (!this.#state.groups[groupId])
+            return [];
+        delete this.#state.groups[groupId];
+        this.#pruneHouseholdKids();
+        if (this.#state.kidsRestrictions) {
+            delete this.#state.kidsRestrictions[groupId];
+            if (!Object.keys(this.#state.kidsRestrictions).length)
+                delete this.#state.kidsRestrictions;
+        }
+        // A group created later under the same ID is a different household: it has no address until one is given.
+        if (this.#state.householdAddresses?.[groupId]) {
+            const { [groupId]: _address, ...addresses } = this.#state.householdAddresses;
+            if (Object.keys(addresses).length > 0)
+                this.#state.householdAddresses = addresses;
+            else
+                delete this.#state.householdAddresses;
+            this.#addressesSnapshot = undefined;
+        }
+        // Its members' hidden titles go with it: a group created later under the same ID starts with none.
+        if (this.#state.appHiddenTitles?.[groupId]) {
+            const { [groupId]: _hidden, ...hidden } = this.#state.appHiddenTitles;
+            if (Object.keys(hidden).length > 0)
+                this.#state.appHiddenTitles = hidden;
+            else
+                delete this.#state.appHiddenTitles;
+        }
+        // Its Kids mode goes with it: a group created later under the same ID starts without one.
+        if (this.#state.householdKids?.[groupId])
+            this.#setKids(groupId, undefined);
+        // A group created later under the same ID is a different household, with a new epoch.
+        const { [groupId]: _, ...epochs } = this.#state.householdEpochs ?? {};
+        if (Object.keys(epochs).length > 0)
+            this.#state.householdEpochs = epochs;
+        else
+            delete this.#state.householdEpochs;
+        this.#appIndexCache = undefined;
+        // A group created later under the same ID is a different household and starts unmarked.
+        for (const [itemId, removals] of Object.entries(this.#state.removedAccess ?? {})) {
+            if (removals.groupIds?.includes(groupId))
+                this.#setRemovals(itemId, { ...removals, groupIds: removals.groupIds.filter((id) => id !== groupId) });
+        }
+        // Its "Get this" records are kept (a request's grant still follows its record), but no household sees or joins them again.
+        for (const record of Object.values(this.#state.appRequests ?? {})) {
+            if (record.householdId === groupId)
+                record.detached = true;
+        }
+        const results = [];
+        for (const previous of Object.values({ ...this.#state.grants })) {
+            if (!previous.groupIds.includes(groupId))
+                continue;
+            results.push(this.#replaceGrant(previous, previous.requests, previous.manualUserIds, previous.groupIds.filter((id) => id !== groupId)));
+        }
+        await this.#save();
+        return results;
+    }
+    /**
+     * Historical library join: adds the caller's households (`groupIds`), or the caller as a manual user when they
+     * belong to none, to the grant of `itemId`. Only an active grant that records at least one request is joined, the
+     * same grants the request backfill adds requests to; manual-only grants and items without a grant are left alone, and
+     * so is a grant left behind on a deleted item (orphaned, or carrying a `remap` note) for an administrator to resolve.
+     * Nothing is ever removed, and a join never undoes an administrator's removal (GrantState.removedAccess for the item,
+     * including removals that followed the grant from a deleted item it was moved off):
+     *
+     * - a marked caller (an administrator's change took their access) joins nothing at all, whichever household they
+     *   belong to now;
+     * - a marked household is never added; the caller's other households still are;
+     * - a caller in no household is added as a user, unless they are marked.
+     *
+     * A mark is personal: it does not stop another member of the caller's household from joining it, which then gives
+     * the whole household, the marked caller included, access. Removing the household itself is what blocks that.
+     * Returns undefined, without writing, when nothing changes.
+     */
+    async joinGrant(input) {
+        this.#assertOpen();
+        const planned = this.#planJoin(input);
+        if (!planned)
+            return undefined;
+        const { previous, join } = planned;
+        const result = this.#replaceGrant(previous, previous.requests, join.userAdded ? [...previous.manualUserIds, join.userId].sort() : previous.manualUserIds, [...previous.groupIds, ...join.groupIds].sort(), { joins: [...(previous.joins ?? []), join] });
+        await this.#save();
+        return result;
+    }
+    #planJoin(input) {
+        const itemId = normalizeId(input.itemId);
+        const userId = normalizeId(input.userId);
+        const previous = this.#state.grants[itemId];
+        if (!previous?.active || Object.keys(previous.requests).length === 0)
+            return undefined;
+        if (previous.sync.state === 'orphaned' || previous.remap)
+            return undefined;
+        if (this.isAccessRemoved(itemId, 'userIds', userId))
+            return undefined;
+        const households = [...new Set(input.groupIds.map(normalizeId))].filter((id) => this.#state.groups[id]);
+        const addedGroupIds = households
+            .filter((id) => !previous.groupIds.includes(id) && !this.isAccessRemoved(itemId, 'groupIds', id))
+            .sort();
+        const userAdded = households.length === 0 && !this.resolveOwners(previous).includes(userId);
+        if (addedGroupIds.length === 0 && !userAdded)
+            return undefined;
+        return { previous, join: { userId, groupIds: addedGroupIds, userAdded, joinedAt: new Date().toISOString() } };
+    }
+    async markSyncSuccess(itemIdInput) {
+        await this.markSyncSuccessBatch([itemIdInput]);
+    }
+    async markSyncSuccessBatch(itemIds) {
+        this.#assertOpen();
+        const now = new Date().toISOString();
+        // Every ID is normalized before any grant changes, so a bad one throws with the state untouched.
+        const normalized = itemIds.map(normalizeId);
+        let changed = false;
+        for (const itemId of normalized) {
+            const grant = this.#state.grants[itemId];
+            if (!grant)
+                continue;
+            grant.sync = { state: 'synced', attempts: 0, lastAttemptAt: now, lastSuccessAt: now };
+            changed = true;
+        }
+        if (!changed)
+            return;
+        await this.#save();
+    }
+    async markSyncError(itemIdInput, error) {
+        await this.markSyncErrorBatch([itemIdInput], error);
+    }
+    async markSyncErrorBatch(itemIds, error) {
+        this.#assertOpen();
+        const now = new Date();
+        // As in markSyncSuccessBatch; a bad `error` already throws on the first grant, before it changes.
+        const normalized = itemIds.map(normalizeId);
+        let changed = false;
+        for (const itemId of normalized) {
+            const grant = this.#state.grants[itemId];
+            if (!grant)
+                continue;
+            const attempts = grant.sync.attempts + 1;
+            const delaySeconds = Math.min(3600, 2 ** Math.min(attempts, 10) * 15);
+            grant.sync = {
+                state: 'error',
+                attempts,
+                lastAttemptAt: now.toISOString(),
+                nextRetryAt: new Date(now.getTime() + delaySeconds * 1000).toISOString(),
+                lastError: error.slice(0, 1000),
+                ...(grant.sync.lastSuccessAt ? { lastSuccessAt: grant.sync.lastSuccessAt } : {}),
+            };
+            changed = true;
+        }
+        if (!changed)
+            return;
+        await this.#save();
+    }
+    async purgeInactive(itemIdInput) {
+        this.#assertOpen();
+        const itemId = normalizeId(itemIdInput);
+        const grant = this.#state.grants[itemId];
+        if (!grant || grant.active)
+            return;
+        delete this.#state.grants[itemId];
+        await this.#save();
+    }
+    /** Every household app "Get this" record, with its ID (see AppRequestRecord). */
+    listAppRequests() {
+        return Object.entries(this.#state.appRequests ?? {}).map(([id, record]) => [id, clone(record)]);
+    }
+    /** One household app "Get this" record, by ID, as it is now (see AppRequestRecord). */
+    getAppRequest(id) {
+        const record = this.#state.appRequests?.[id];
+        return record ? clone(record) : undefined;
+    }
+    /**
+     * One household's "Get this" records (detached ones included), from an index: the work depends on that household's
+     * own records only, never on how many other households have.
+     */
+    listAppRequestsForHousehold(householdId) {
+        const records = this.#state.appRequests ?? {};
+        const epoch = this.#state.householdEpochs?.[normalizeId(householdId)];
+        return (this.#appIndex().get(normalizeId(householdId)) ?? []).flatMap((id) => {
+            if (!records[id])
+                return [];
+            const record = clone(records[id]);
+            // Made for a household since replaced under the same ID.
+            if (record.householdEpoch !== undefined && record.householdEpoch !== epoch)
+                record.detached = true;
+            return [[id, record]];
+        });
+    }
+    /** Every "Get this" request intent, with its ID (see AppRequestIntent). */
+    listAppRequestIntents() {
+        return Object.entries(this.#state.appRequestIntents ?? {}).map(([id, intent]) => [id, clone(intent)]);
+    }
+    /** Whether an intent names this title (see AppRequestIntent): webhooks and the backfill grant none of its requests. */
+    hasAppRequestIntent(mediaType, tmdbId) {
+        return Object.values(this.#state.appRequestIntents ?? {}).some((intent) => intent.mediaType === mediaType && intent.tmdbId === tmdbId);
+    }
+    /**
+     * Whether the state file on disk holds this request intent: written and renamed into place, not merely in memory.
+     * "Get this" checks it immediately before sending the intent's Seerr request (see HouseholdRequests), so a request is
+     * never sent before the decision that protects its grant would survive a crash.
+     *
+     * "On disk" means the atomic write-and-rename completed, not power-loss durability: neither the file nor its directory
+     * is fsynced, so an OS crash or power cut right after the rename can still lose the intent (a documented leftover, see
+     * docs/app-design.md); a process crash cannot.
+     */
+    isAppRequestIntentDurable(id) {
+        return this.#durableIntents.has(id);
+    }
+    /** The key the household app derives opaque IDs from, or undefined before the first "Get this" record. */
+    getAppIdKey() {
+        return this.#state.appIdKey;
+    }
+    /**
+     * A number that identifies this household for as long as it exists: a household deleted and created again under the
+     * same ID has another. Undefined when there is no such household. Kept in the state file (given the first time it is
+     * asked for, and written with the next write, such as the intent that names it), so an intent reconciled after a
+     * restart tells a household replaced meanwhile from the one it was made for.
+     */
+    householdEpoch(householdId) {
+        const id = normalizeId(householdId);
+        if (!this.#state.groups[id])
+            return undefined;
+        let epoch = this.#state.householdEpochs?.[id];
+        if (epoch === undefined) {
+            epoch = Math.max(this.#state.nextHouseholdEpoch ?? 1, ...Object.values(this.#state.householdEpochs ?? {}).map((value) => value + 1));
+            this.#state.nextHouseholdEpoch = epoch + 1;
+            this.#state.householdEpochs = { ...this.#state.householdEpochs, [id]: epoch };
+        }
+        return epoch;
+    }
+    /** Every household app safety tombstone (see AppSafetyTombstone). */
+    listAppSafetyTombstones() {
+        return Object.values(this.#state.appSafetyTombstones ?? {}).map(clone);
+    }
+    /**
+     * The safety tombstones that still decide a grant (see outstandingTombstone), as of `now`: what a version that does
+     * not read them would decide differently, so a rollback waits until there are none.
+     */
+    listOutstandingAppSafetyTombstones(now = Date.now()) {
+        const handled = new Set(this.#state.handledRequestIds ?? []);
+        return Object.values(this.#state.appSafetyTombstones ?? {}).filter((tombstone) => outstandingTombstone(tombstone, handled, now)).map(clone);
+    }
+    /** Every household app withdrawal, by the Seerr request ID it names (see AppWithdrawal). */
+    listAppWithdrawals() {
+        return Object.entries(this.#state.appWithdrawals ?? {}).map(([id, withdrawal]) => [id, clone(withdrawal)]);
+    }
+    /** The withdrawal that names this Seerr request, if any (see AppWithdrawal). */
+    getAppWithdrawal(requestId) {
+        const withdrawal = this.#state.appWithdrawals?.[requestId];
+        return withdrawal ? clone(withdrawal) : undefined;
+    }
+    /**
+     * The withdrawals that still decide a grant, as of `now` (see AppWithdrawal): one naming a request not handled yet,
+     * and one whose requester withdrew a request a grant records. What a version that does not read them would decide
+     * differently, so a rollback waits until there are none (docs/app-design.md, "Cancelling (step 2c)").
+     */
+    listOutstandingAppWithdrawals(now = Date.now()) {
+        const handled = new Set(this.#state.handledRequestIds ?? []);
+        return Object.entries(this.#state.appWithdrawals ?? {})
+            .filter(([id, withdrawal]) => this.#keepsWithdrawal(id, withdrawal, handled, now))
+            .map(([id, withdrawal]) => [id, clone(withdrawal)]);
+    }
+    /**
+     * The title holds (see AppWithdrawal `seerrGoneAt`): withdrawals whose requester withdrew a genuine request that Seerr
+     * no longer has, by request ID. A hold that granted some of its title's items is still one (its request is handled)
+     * until every item has an active grant (`dropTitleHolds` in writeAppRequests).
+     */
+    listAppTitleHolds(now = Date.now()) {
+        return this.listOutstandingAppWithdrawals(now).filter(([, withdrawal]) => withdrawal.seerrGoneAt !== undefined && becomesTitleHold(withdrawal));
+    }
+    /** Records requests as handled without granting them (a "Get this" request granted as a join); see hasHandledRequest. */
+    async markRequestsHandled(requestIds) {
+        this.#assertOpen();
+        const handled = new Set(this.#state.handledRequestIds ?? []);
+        if (requestIds.every((id) => handled.has(id)))
+            return;
+        this.#state.handledRequestIds = [...new Set([...handled, ...requestIds])];
+        await this.#save();
+    }
+    /**
+     * Writes a "Get this" request intent (see AppRequestIntent) and resolves once the state file has it: only then may
+     * the request be sent. Resolves with its ID (see isAppRequestIntentDurable). `claim` is called with the ID before the
+     * intent is in memory, so its owner holds it before anything that lists intents can see it.
+     */
+    async addAppRequestIntent(intent, claim) {
+        this.#assertOpen();
+        const id = randomUUID();
+        claim?.(id);
+        this.#state.appRequestIntents = { ...this.#state.appRequestIntents, [id]: clone(intent) };
+        await this.#save();
+        return id;
+    }
+    /**
+     * Adds household app "Get this" records, changes the status (and joined items, ready seasons, grant rule or whether
+     * it awaits a grant) of existing ones, settles or removes request intents, and adds safety tombstones (see
+     * AppSafetyTombstone) and exemptions from them, in one write. Records added with a `householdEpoch` other than their
+     * household's current one (it was deleted, or deleted and created again, while the call ran) are added detached.
+     * Then settled records are pruned (see pruneAppRequests): never a pending one; and tombstones that can no longer
+     * matter (see pruneTombstones), never by how many records there are. The state changes before this returns its
+     * promise. Resolves with the IDs of the added records.
+     */
+    async writeAppRequests(input) {
+        this.#assertOpen();
+        const now = new Date().toISOString();
+        const records = { ...this.#state.appRequests };
+        const added = (input.add ?? []).map((record) => {
+            const id = randomUUID();
+            const stale = input.householdEpoch !== undefined && this.householdEpoch(record.householdId) !== input.householdEpoch;
+            records[id] = stale
+                ? { ...clone(record), detached: true }
+                : { ...clone(record), ...(input.householdEpoch !== undefined ? { householdEpoch: input.householdEpoch } : {}) };
+            return id;
+        });
+        for (const change of input.update ?? []) {
+            const record = records[change.id];
+            if (!record)
+                continue;
+            // A withdrawn record stays withdrawn: no later write (a refresh that read it before the cancel, say) makes it
+            // followed, listed or settled again.
+            if (record.withdrawn && !change.withdrawn)
+                continue;
+            const { awaitingGrant: _, ...rest } = record;
+            const awaiting = change.awaitingGrant ?? record.awaitingGrant === true;
+            records[change.id] = {
+                ...rest,
+                updatedAt: now,
+                ...(change.status ? { status: change.status } : {}),
+                ...(change.itemIds ? { itemIds: [...new Set([...(record.itemIds ?? []), ...change.itemIds.map(normalizeId)])].sort() } : {}),
+                ...(change.readySeasons ? { readySeasons: [...new Set(change.readySeasons)].sort((left, right) => left - right) } : {}),
+                ...(change.joinOnGrant ? { joinOnGrant: change.joinOnGrant } : {}),
+                ...(awaiting ? { awaitingGrant: true } : {}),
+                ...(change.withdrawn ? { withdrawn: true } : {}),
+            };
+        }
+        const tombstones = { ...this.#state.appSafetyTombstones };
+        for (const tombstone of input.tombstones ?? [])
+            tombstones[randomUUID()] = clone(tombstone);
+        for (const exemption of input.exempt ?? []) {
+            for (const [id, tombstone] of Object.entries(tombstones)) {
+                if (tombstone.jellyfinUserId !== normalizeId(exemption.jellyfinUserId) || tombstone.mediaType !== exemption.mediaType
+                    || tombstone.tmdbId !== exemption.tmdbId || tombstone.requestIds.includes(exemption.requestId))
+                    continue;
+                tombstones[id] = { ...tombstone, exemptRequestIds: [...new Set([...(tombstone.exemptRequestIds ?? []), exemption.requestId])].sort() };
+            }
+        }
+        const kept = pruneTombstones(tombstones, new Set(this.#state.handledRequestIds ?? []), Date.now());
+        if (Object.keys(kept).length > 0)
+            this.#state.appSafetyTombstones = kept;
+        else
+            delete this.#state.appSafetyTombstones;
+        const intents = { ...this.#state.appRequestIntents };
+        for (const { id, seerrRequestId } of input.settleIntents ?? []) {
+            const intent = intents[id];
+            if (intent)
+                intents[id] = { ...intent, status: 'settling', seerrRequestId };
+        }
+        for (const id of input.removeIntents ?? [])
+            delete intents[id];
+        if (Object.keys(intents).length > 0)
+            this.#state.appRequestIntents = intents;
+        else
+            delete this.#state.appRequestIntents;
+        this.#state.appRequests = pruneAppRequests(records, Date.now());
+        const withdrawals = { ...this.#state.appWithdrawals };
+        for (const entry of input.withdraw ?? []) {
+            const before = withdrawals[entry.requestId];
+            const requesterId = before?.requesterId ?? (entry.requester && entry.requesterId ? normalizeId(entry.requesterId) : undefined);
+            withdrawals[entry.requestId] = {
+                mediaType: entry.mediaType,
+                tmdbId: entry.tmdbId,
+                householdIds: [...new Set([...(before?.householdIds ?? []), normalizeId(entry.householdId)])].sort(),
+                ...(entry.requester || before?.requester ? { requester: true } : {}),
+                ...(requesterId ? { requesterId } : {}),
+                ...(before?.titleHold || (entry.requester && entry.titleHold) ? { titleHold: true } : {}),
+                createdAt: before?.createdAt ?? now,
+                ...(before?.grantedAt ? { grantedAt: before.grantedAt } : {}),
+                ...(before?.seerrGoneAt ? { seerrGoneAt: before.seerrGoneAt } : {}),
+                ...(before?.declinedAt || entry.declined ? { declinedAt: before?.declinedAt ?? now } : {}),
+            };
+        }
+        for (const id of input.forgetWithdrawals ?? [])
+            delete withdrawals[id];
+        const handled = new Set(this.#state.handledRequestIds ?? []);
+        for (const id of input.requestsGone ?? []) {
+            const withdrawal = withdrawals[id];
+            if (!withdrawal || handled.has(id))
+                continue;
+            if (becomesTitleHold(withdrawal))
+                withdrawals[id] = { ...withdrawal, seerrGoneAt: withdrawal.seerrGoneAt ?? now };
+            else
+                delete withdrawals[id];
+        }
+        for (const id of input.dropTitleHolds ?? []) {
+            const withdrawal = withdrawals[id];
+            if (!withdrawal)
+                continue;
+            if (handled.has(id)) {
+                const { seerrGoneAt: _, ...kept } = withdrawal;
+                withdrawals[id] = kept;
+            }
+            else
+                delete withdrawals[id];
+        }
+        this.#state.appWithdrawals = withdrawals;
+        this.#pruneWithdrawals();
+        this.#state.appIdKey ??= randomBytes(32).toString('hex');
+        this.#appIndexCache = undefined;
+        await this.#save();
+        return added;
+    }
+    /** The webhooks deferred for a "Get this" request intent (see GrantState.deferredWebhooks), oldest first. */
+    listDeferredWebhooks() {
+        return clone(this.#state.deferredWebhooks ?? []);
+    }
+    /**
+     * Remembers a deferred webhook (only what granting it reads), replacing an earlier one for the same request, at most
+     * {@link MAX_DEFERRED_REQUESTS} of them (the oldest are forgotten, left to the backfill).
+     */
+    async deferWebhook(event) {
+        this.#assertOpen();
+        const kept = {
+            notificationType: event.notificationType,
+            ...(event.media ? { media: {
+                    ...(event.media.jellyfinMediaId ? { jellyfinMediaId: event.media.jellyfinMediaId } : {}),
+                    ...(event.media.mediaType ? { mediaType: event.media.mediaType } : {}),
+                } } : {}),
+            request: {
+                id: event.request.id,
+                ...(event.request.is4k !== undefined ? { is4k: event.request.is4k } : {}),
+                ...(event.request.requestedBy?.jellyfinUserId ? { requestedBy: { jellyfinUserId: event.request.requestedBy.jellyfinUserId } } : {}),
+            },
+        };
+        const deferred = (this.#state.deferredWebhooks ?? []).filter((entry) => entry.request.id !== event.request.id);
+        this.#state.deferredWebhooks = [...deferred, kept].slice(-MAX_DEFERRED_REQUESTS);
+        await this.#save();
+    }
+    /** Forgets deferred webhooks that were granted (or need nothing any more), by request ID. */
+    async forgetDeferredWebhooks(requestIds) {
+        this.#assertOpen();
+        const forget = new Set(requestIds);
+        const before = this.#state.deferredWebhooks ?? [];
+        const deferred = before.filter((entry) => !forget.has(entry.request.id));
+        if (deferred.length === before.length)
+            return;
+        if (deferred.length > 0)
+            this.#state.deferredWebhooks = deferred;
+        else
+            delete this.#state.deferredWebhooks;
+        await this.#save();
+    }
+    /** Drops the withdrawals that no longer decide a grant (see listOutstandingAppWithdrawals), and the field once empty. */
+    #pruneWithdrawals() {
+        const handled = new Set(this.#state.handledRequestIds ?? []);
+        const now = Date.now();
+        const kept = Object.entries(this.#state.appWithdrawals ?? {}).filter(([id, withdrawal]) => this.#keepsWithdrawal(id, withdrawal, handled, now));
+        if (kept.length > 0)
+            this.#state.appWithdrawals = Object.fromEntries(kept);
+        else
+            delete this.#state.appWithdrawals;
+    }
+    /**
+     * Whether a withdrawal still decides a grant: its request is not handled yet (for at most APP_REQUEST_RETENTION_MS),
+     * or its requester withdrew it and a grant records it (that requester is no owner of the grant through it).
+     */
+    #keepsWithdrawal(requestId, withdrawal, handled, now) {
+        if (!handled.has(requestId))
+            return now - Date.parse(withdrawal.createdAt) <= APP_REQUEST_RETENTION_MS;
+        return withdrawal.requester === true && Object.values(this.#state.grants).some((grant) => requestId in grant.requests);
+    }
+    #appIndex() {
+        if (this.#appIndexCache)
+            return this.#appIndexCache;
+        const index = new Map();
+        for (const [id, record] of Object.entries(this.#state.appRequests ?? {})) {
+            index.set(record.householdId, [...index.get(record.householdId) ?? [], id]);
+        }
+        this.#appIndexCache = index;
+        return index;
+    }
+    /** Throws once close() has been called, so a caller can refuse before starting work it could not record. */
+    assertOpen() {
+        this.#assertOpen();
+    }
+    /**
+     * The grant an item would have after `move` off the grant on `fromItemId` is merged into it, without storing anything
+     * (see #preview): requests, manual users and groups are added to whatever grant the item already has (nothing on it
+     * is dropped). Groups that no longer exist, requests an administrator revoked from that item and users and groups an
+     * administrator removed from it (GrantState.removedAccess) are left out of the moved ones. The source's library joins
+     * that go with the move are added as mergeGrants describes.
+     */
+    previewMerge(fromItemIdInput, move) {
+        return this.#preview(() => this.#mergeGrants(fromItemIdInput, [move]))[0];
+    }
+    /**
+     * The first step of moving a grant: merges each move into its target item's grant (see previewMerge) in one write,
+     * leaving the source grant as it is. A crash before the targets are applied therefore loses nobody: the targets are
+     * stored (pending), the source still records everyone, and merging the same move again changes nothing. Moved
+     * requests stay handled, so the backfill never re-imports them. Finish with retireMovedGrant once the targets are applied.
+     *
+     * What an administrator removed from the source item follows the grant to each target, so a move never lets anyone
+     * regain access an administrator took (by a later household library join, webhook, backfill or move): the source's
+     * removal marks (GrantState.removedAccess) and its revoked requests are recorded for each target too. Marks only ever
+     * restrict, so they never give anyone access. A user or group the target's grant already gave access to on its own
+     * keeps it, and so does a request it already records: removing access from a stale copy of a grant never takes it
+     * from the item that copy was moved to. The source keeps its own marks. The source's library joins (an audit trail,
+     * which gives no access) move with the households they added: all of them when the whole audience moves, otherwise
+     * those whose households or user moved to that target; the source keeps its own list until it is deleted.
+     */
+    async mergeGrants(fromItemIdInput, moves) {
+        this.#assertOpen();
+        const currents = this.#atomically(() => this.#mergeGrants(fromItemIdInput, moves));
+        await this.#save();
+        return currents;
+    }
+    #mergeGrants(fromItemIdInput, moves) {
+        const fromItemId = normalizeId(fromItemIdInput);
+        if (!this.#state.grants[fromItemId])
+            throw new Error(`grant not found: ${fromItemId}`);
+        const targetIds = moves.map((move) => normalizeId(move.itemId));
+        if (targetIds.length === 0 || targetIds.includes(fromItemId) || new Set(targetIds).size !== targetIds.length) {
+            throw new Error('grant move targets are invalid');
+        }
+        const source = this.#state.grants[fromItemId];
+        const currents = moves.map((move) => {
+            const before = this.#state.grants[normalizeId(move.itemId)];
+            const current = this.#mergedMove(source, move);
+            this.#carryRemovals(fromItemId, current.itemId, before);
+            return current;
+        });
+        for (const current of currents)
+            this.#state.grants[current.itemId] = current;
+        return currents.map(clone);
+    }
+    /**
+     * Runs one of the synchronous mutations behind a write on a copy of the state and discards the copy, so a dry run
+     * returns exactly what the write would store (audit fields, remap notes and sync status included) and cannot drift
+     * from it. It stores nothing, so it is allowed after close().
+     */
+    #preview(mutate) {
+        const state = this.#state;
+        this.#state = clone(state);
+        try {
+            return clone(mutate());
+        }
+        finally {
+            this.#state = state;
+        }
+    }
+    /**
+     * Runs one of the synchronous mutations behind a write that changes the state in several steps on a copy of the
+     * state, and keeps the copy only if it completes: a mutation that throws partway (on a later item of a batch, say)
+     * leaves the state exactly as it was, so no later save can store half of it.
+     */
+    #atomically(mutate) {
+        const state = this.#state;
+        this.#state = clone(state);
+        try {
+            return mutate();
+        }
+        catch (error) {
+            this.#state = state;
+            throw error;
+        }
+    }
+    /**
+     * The last step of moving a grant: deletes the source grant or, given `remainder` (the part of its audience that was
+     * not moved), replaces it with that part, records the items the rest went to (`remap.splitTo`) and marks it orphaned
+     * with `remainder.reason`. Resolves true only when the grant was newly orphaned.
+     */
+    async retireMovedGrant(fromItemIdInput, remainder) {
+        this.#assertOpen();
+        const fromItemId = normalizeId(fromItemIdInput);
+        const previous = this.#state.grants[fromItemId];
+        if (!previous)
+            return false;
+        if (!remainder) {
+            delete this.#state.grants[fromItemId];
+            await this.#save();
+            return false;
+        }
+        const groupIds = [...new Set(remainder.groupIds.map(normalizeId))].filter((id) => this.#state.groups[id]).sort();
+        const manualUserIds = [...new Set(remainder.manualUserIds.map(normalizeId))].sort();
+        const next = this.#makeGrant(fromItemId, { ...remainder.requests }, manualUserIds, groupIds, previous, previous.mediaType);
+        const splitTo = [...new Set([...(previous.remap?.splitTo ?? []), ...remainder.movedTo.map(normalizeId)])].sort();
+        next.remap = { ...next.remap, splitTo };
+        next.sync = orphanedSync(previous.sync, remainder.reason);
+        this.#state.grants[fromItemId] = next;
+        await this.#save();
+        return previous.sync.state !== 'orphaned';
+    }
+    /**
+     * Records that a grant's item existed again when a move off it to `movedTo` finished (see GrantRemapNote), leaving
+     * the grant's audience as it is. It becomes pending, so the next reconciliation applies it to the item again.
+     */
+    async markSourceReappeared(itemIdInput, movedTo) {
+        this.#assertOpen();
+        const grant = this.#state.grants[normalizeId(itemIdInput)];
+        if (!grant)
+            return;
+        grant.remap = { ...grant.remap, sourceReappeared: { at: new Date().toISOString(), movedTo: movedTo.map(normalizeId).sort() } };
+        grant.sync = pendingSync(grant.sync);
+        await this.#save();
+    }
+    /** Marks a grant orphaned (see SyncStatus); resolves true only when it was not orphaned already. */
+    async markOrphaned(itemIdInput, reason) {
+        this.#assertOpen();
+        const grant = this.#state.grants[normalizeId(itemIdInput)];
+        if (!grant)
+            return false;
+        const newlyOrphaned = grant.sync.state !== 'orphaned';
+        grant.sync = orphanedSync(grant.sync, reason);
+        await this.#save();
+        return newlyOrphaned;
+    }
+    /** The target's grant once `move` off `source` is merged into it (see mergeGrants). */
+    #mergedMove(source, move) {
+        const itemId = normalizeId(move.itemId);
+        const previous = this.#state.grants[itemId];
+        const moved = Object.entries(move.requests).filter(([requestId]) => !this.isRequestRevoked(requestId, itemId));
+        const requests = { ...(previous?.requests ?? {}), ...Object.fromEntries(moved) };
+        const movedUserIds = move.manualUserIds.map(normalizeId).filter((id) => !this.isAccessRemoved(itemId, 'userIds', id));
+        const manualUserIds = [...new Set([...(previous?.manualUserIds ?? []), ...movedUserIds])].sort();
+        const movedGroupIds = move.groupIds.map(normalizeId)
+            .filter((id) => this.#state.groups[id] && !this.isAccessRemoved(itemId, 'groupIds', id));
+        const groupIds = [...new Set([...(previous?.groupIds ?? []), ...movedGroupIds])].sort();
+        // The same join merged again (a repeated move) is recorded once.
+        const allJoins = [...(previous?.joins ?? []), ...this.#movedJoins(source, move)];
+        const mergedJoins = allJoins
+            .filter((join, index) => allJoins.findIndex((other) => other.userId === join.userId && other.joinedAt === join.joinedAt) === index)
+            .sort((left, right) => left.joinedAt.localeCompare(right.joinedAt));
+        return this.#makeGrant(itemId, requests, manualUserIds, groupIds, previous, previous?.mediaType ?? move.mediaType, {
+            joins: mergedJoins,
+        });
+    }
+    /** The source's library joins that go with `move` (see mergeGrants). */
+    #movedJoins(source, move) {
+        const groupIds = new Set(move.groupIds.map(normalizeId));
+        const manualUserIds = new Set(move.manualUserIds.map(normalizeId));
+        const whole = source.groupIds.every((id) => groupIds.has(id)) && source.manualUserIds.every((id) => manualUserIds.has(id));
+        return (source.joins ?? []).filter((join) => whole
+            || join.groupIds.some((id) => groupIds.has(id))
+            || (join.userAdded && manualUserIds.has(join.userId)));
+    }
+    /**
+     * Records the source item's removal marks and revoked requests for a move's target (see mergeGrants), except for what
+     * the target's grant before the move (`before`) already gave access to.
+     */
+    #carryRemovals(fromItemId, toItemId, before) {
+        const source = this.#state.removedAccess?.[fromItemId];
+        if (source) {
+            const owners = new Set(before ? this.resolveOwners(before) : []);
+            const target = this.#state.removedAccess?.[toItemId] ?? {};
+            this.#setRemovals(toItemId, {
+                userIds: [...(target.userIds ?? []), ...(source.userIds ?? []).filter((id) => !owners.has(id))],
+                groupIds: [...(target.groupIds ?? []), ...(source.groupIds ?? []).filter((id) => !before?.groupIds.includes(id))],
+            });
+        }
+        for (const [requestId, itemIds] of Object.entries(this.#state.revokedRequests ?? {})) {
+            if (!itemIds.includes(fromItemId) || itemIds.includes(toItemId) || (before && requestId in before.requests))
+                continue;
+            this.#state.revokedRequests = { ...this.#state.revokedRequests, [requestId]: [...itemIds, toItemId].sort() };
+        }
+    }
+    /**
+     * Records an administrator setting an item's groups and manual users (see GrantState.removedAccess), from its grant
+     * before the change, if any. Whatever they took off is marked: each removed group, each removed manual user, and every
+     * user who loses access through the change (such as the members of a removed household), so that user cannot regain
+     * it by joining directly or through another household, or through a move. Whatever they assign is unmarked: the
+     * groups and manual users they set, and the members of each group they add. Members of a group that merely stays on
+     * the grant keep their marks.
+     */
+    #recordAdministratorChange(itemId, previous, manualUserIds, groupIds) {
+        const removals = this.#state.removedAccess?.[itemId] ?? {};
+        const before = previous ?? { requests: {}, manualUserIds: [], groupIds: [] };
+        const removedGroupIds = [...(removals.groupIds ?? []), ...before.groupIds].filter((id) => !groupIds.includes(id));
+        const owners = new Set(this.resolveOwners({ requests: before.requests, manualUserIds, groupIds }));
+        const lostAccess = this.resolveOwners(before).filter((id) => !owners.has(id));
+        const assigned = new Set([
+            ...manualUserIds,
+            ...groupIds.filter((id) => !before.groupIds.includes(id)).flatMap((id) => this.#state.groups[id]?.userIds ?? []),
+        ]);
+        const removedUserIds = [...(removals.userIds ?? []), ...before.manualUserIds, ...lostAccess].filter((id) => !assigned.has(id));
+        this.#setRemovals(itemId, { userIds: removedUserIds, groupIds: removedGroupIds });
+    }
+    #setRemovals(itemId, removals) {
+        const next = {
+            ...(removals.userIds?.length ? { userIds: [...new Set(removals.userIds)].sort() } : {}),
+            ...(removals.groupIds?.length ? { groupIds: [...new Set(removals.groupIds)].sort() } : {}),
+        };
+        const { [itemId]: _, ...others } = this.#state.removedAccess ?? {};
+        if (next.userIds || next.groupIds)
+            this.#state.removedAccess = { ...others, [itemId]: next };
+        else if (Object.keys(others).length > 0)
+            this.#state.removedAccess = others;
+        else
+            delete this.#state.removedAccess;
+    }
+    #makeGrant(itemId, requests, manualUserIds, groupIds, previous, mediaType, audit = {}) {
+        const resolvedMediaType = mediaType ?? previous?.mediaType;
+        const joins = 'joins' in audit ? audit.joins : previous?.joins;
+        const placeholder = {
+            itemId,
+            active: Object.keys(requests).length > 0 || manualUserIds.length > 0 || groupIds.length > 0,
+            owners: [],
+            requests,
+            manualUserIds: [...manualUserIds],
+            groupIds: [...groupIds],
+            ...(joins?.length ? { joins: clone(joins) } : {}),
+            sync: pendingSync(previous?.sync),
+            updatedAt: new Date().toISOString(),
+            ...(resolvedMediaType ? { mediaType: resolvedMediaType } : {}),
+        };
+        if (previous?.remap)
+            placeholder.remap = clone(previous.remap);
+        placeholder.owners = this.resolveOwners(placeholder);
+        return placeholder;
+    }
+    /** Synchronous, so a mutation and the save that persists it are never split by close(). */
+    #replaceGrant(previous, requests, manualUserIds, groupIds, audit = {}) {
+        const next = this.#makeGrant(previous.itemId, requests, manualUserIds, groupIds, previous, previous.mediaType, audit);
+        this.#state.grants[previous.itemId] = next;
+        return { previous: clone(previous), current: clone(next) };
+    }
+    /**
+     * Drops hidden titles of households that no longer exist and of members no longer in them (a state file an earlier
+     * build changed groups in). Returns whether anything was dropped.
+     */
+    #pruneHiddenTitles() {
+        let pruned = false;
+        for (const [householdId, members] of Object.entries(this.#state.appHiddenTitles ?? {})) {
+            for (const member of Object.keys(members)) {
+                if (this.#isMember(householdId, member))
+                    continue;
+                this.#setHiddenTitles(householdId, member, {});
+                pruned = true;
+            }
+        }
+        return pruned;
+    }
+    /** Every mutator calls this before touching state, so a change refused after close() leaves memory untouched too. */
+    #assertOpen() {
+        if (this.#closed)
+            throw new Error('state store is closed');
+    }
+    /**
+     * Persists the state. One write runs at a time; saves requested while a write is in flight
+     * share the next one, which serializes the state when it starts and so includes every change
+     * made before it.
+     */
+    #save() {
+        if (this.#closed)
+            return Promise.reject(new Error('state store is closed'));
+        if (this.#queued)
+            return this.#queued;
+        const queued = this.#writing.catch(() => undefined).then(() => {
+            this.#queued = undefined;
+            return this.#write();
+        });
+        this.#queued = queued;
+        this.#writing = queued;
+        return queued;
+    }
+    /**
+     * Refuses further changes, then waits for the write in flight and any queued behind it, so the state file is complete
+     * when the process exits. Rejects if the last write failed: the file on disk is then missing changes.
+     */
+    async close() {
+        this.#closed = true;
+        await this.#writing;
+    }
+    async #write() {
+        await mkdir(path.dirname(this.#file), { recursive: true });
+        // A unique name per write, so a stray concurrent writer can never rename another's file.
+        const temporary = `${this.#file}.${randomUUID()}.tmp`;
+        // The intents this write holds, taken with the state it serializes.
+        const intents = Object.keys(this.#state.appRequestIntents ?? {});
+        try {
+            await writeFile(temporary, `${JSON.stringify(this.#state, null, 2)}\n`, { mode: 0o600 });
+            await rename(temporary, this.#file);
+            this.#durableIntents = new Set(intents);
+        }
+        catch (error) {
+            await rm(temporary, { force: true }).catch(() => undefined);
+            throw error;
+        }
+    }
+}
+/** Publish only complete, synced backups; a rollback followed by another upgrade must preserve its new source too. */
+async function writePreV9Backup(file, primary, contents) {
+    const temporary = `${primary}.${randomUUID()}.tmp`;
+    let backup = primary;
+    let createdTemporary = false;
+    try {
+        try {
+            const handle = await open(temporary, 'wx', 0o600);
+            createdTemporary = true;
+            try {
+                await handle.writeFile(contents, 'utf8');
+                await handle.sync();
+            }
+            finally {
+                await handle.close();
+            }
+            for (;;) {
+                try {
+                    // link publishes atomically without replacing any existing backup.
+                    await link(temporary, backup);
+                    break;
+                }
+                catch (error) {
+                    if (error.code !== 'EEXIST')
+                        throw error;
+                    if (await readFile(backup, 'utf8') === contents)
+                        break;
+                    backup = `${primary.slice(0, -4)}.${new Date().toISOString().replace(/[-:]|\.\d{3}/g, '')}.${randomUUID()}.bak`;
+                }
+            }
+            // Make the published directory entry durable before the state file can advance to v9.
+            const directory = await open(path.dirname(file), 'r');
+            try {
+                await directory.sync();
+            }
+            catch (error) {
+                if (!['EINVAL', 'EPERM', 'ENOTSUP'].includes(error.code ?? ''))
+                    throw error;
+            }
+            finally {
+                await directory.close();
+            }
+            if (backup !== primary)
+                console.info(JSON.stringify({ level: 'info', message: 'pre-v9 state backup saved', path: backup }));
+        }
+        finally {
+            if (createdTemporary)
+                await rm(temporary, { force: true }).catch(() => undefined);
+        }
+    }
+    catch (error) {
+        throw new Error(`could not write pre-v9 state backup ${backup}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+}
+/** A household's Kids mode before anything is set: off, with no profiles and no devices. */
+function emptyKids(actor) {
+    return { enabled: false, profileIds: [], unknownDevices: 'all_profiles', devices: {}, updatedAt: new Date().toISOString(), updatedBy: actor };
+}
+/** Whether a state file's householdKids is a map of HouseholdKids, each binding a DeviceId as a non-empty string. */
+function validHouseholdKids(value) {
+    const record = (entry) => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
+    if (!record(value))
+        return false;
+    return Object.values(value).every((kids) => record(kids)
+        && typeof kids.enabled === 'boolean'
+        && Array.isArray(kids.profileIds) && kids.profileIds.every((id) => typeof id === 'string')
+        && kids.unknownDevices === 'all_profiles'
+        && record(kids.devices)
+        && Object.values(kids.devices).every((binding) => record(binding) && typeof binding.id === 'string'
+            && typeof binding.deviceId === 'string' && binding.deviceId !== '' && binding.scope === 'kids'));
+}
+function deepFreeze(value) {
+    if (value && typeof value === 'object') {
+        for (const nested of Object.values(value))
+            deepFreeze(nested);
+        Object.freeze(value);
+    }
+    return value;
+}
+export function normalizeId(value) {
+    return value.trim().toLowerCase();
+}
+/** A member's key in GrantState.appHiddenTitles: their Jellyfin ID, lower case and without dashes, as the app compares it. */
+function memberKey(userId) {
+    return normalizeId(userId).replace(/-/g, '');
+}
+const HIDDEN_TITLE_KEY = /^(?:movie|tv):[1-9][0-9]{0,9}$/;
+const ISO_INSTANT = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z$/;
+/** Whether `value` is a well-formed GrantState.appHiddenTitles: members by key, each at most the limit of valid entries. */
+function validHiddenTitles(value) {
+    const isRecord = (entry) => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
+    if (!isRecord(value))
+        return false;
+    return Object.values(value).every((members) => isRecord(members) && Object.entries(members).every(([member, titles]) => /^[0-9a-z]{1,64}$/.test(member)
+        && isRecord(titles)
+        && Object.keys(titles).length <= MAX_HIDDEN_TITLES_PER_MEMBER
+        && Object.entries(titles).every(([key, at]) => HIDDEN_TITLE_KEY.test(key) && Number(key.split(':')[1]) <= 2_147_483_647
+            && typeof at === 'string' && ISO_INSTANT.test(at) && Number.isFinite(Date.parse(at)))));
+}
+function pendingSync(previous) {
+    return {
+        state: 'pending',
+        attempts: previous?.attempts ?? 0,
+        ...(previous?.lastSuccessAt ? { lastSuccessAt: previous.lastSuccessAt } : {}),
+    };
+}
+function orphanedSync(previous, reason) {
+    return {
+        state: 'orphaned',
+        attempts: previous.attempts,
+        lastAttemptAt: new Date().toISOString(),
+        lastError: reason.slice(0, 1000),
+        ...(previous.lastSuccessAt ? { lastSuccessAt: previous.lastSuccessAt } : {}),
+    };
+}
+/**
+ * See GrantStore.writeAppRequests. A pending record is never pruned (it is still being followed). Settled records
+ * (completed, declined, deleted, failed) are kept for APP_REQUEST_RETENTION_MS, at most MAX_APP_REQUESTS_PER_HOUSEHOLD
+ * of them per household (its own newest; one household's volume never prunes another's).
+ */
+function pruneAppRequests(records, now) {
+    const kept = [];
+    const settled = [];
+    for (const entry of Object.entries(records))
+        (entry[1].status === 'pending' ? kept : settled).push(entry);
+    const perHousehold = new Map();
+    settled.sort(([, left], [, right]) => right.createdAt.localeCompare(left.createdAt));
+    for (const entry of settled) {
+        const [, record] = entry;
+        const count = (perHousehold.get(record.householdId) ?? 0) + 1;
+        perHousehold.set(record.householdId, count);
+        if (now - Date.parse(record.createdAt) <= APP_REQUEST_RETENTION_MS && count <= MAX_APP_REQUESTS_PER_HOUSEHOLD)
+            kept.push(entry);
+    }
+    return Object.fromEntries(kept);
+}
+/**
+ * See GrantStore.writeAppRequests. A tombstone is kept until its `expiresAt`, and after it while any of its
+ * `requestIds` is not handled yet (once handled, a request is never granted again), at most APP_REQUEST_RETENTION_MS
+ * after it was made.
+ */
+function pruneTombstones(tombstones, handled, now) {
+    return Object.fromEntries(Object.entries(tombstones).filter(([, tombstone]) => now < Date.parse(tombstone.expiresAt)
+        || (tombstone.requestIds.some((id) => !handled.has(id)) && now - Date.parse(tombstone.createdAt) <= APP_REQUEST_RETENTION_MS)));
+}
+/**
+ * Whether a tombstone still decides a grant: it names a request not handled yet (until it is pruned, at most
+ * APP_REQUEST_RETENTION_MS after it was made), or it is member-wide and before its `expiresAt` (the member's later
+ * requests for the title are still joins). One that is neither is kept only until the next write prunes it.
+ */
+function outstandingTombstone(tombstone, handled, now) {
+    return (tombstone.requestIds.some((id) => !handled.has(id)) && now - Date.parse(tombstone.createdAt) <= APP_REQUEST_RETENTION_MS)
+        || (tombstone.jellyfinUserId !== undefined && now < Date.parse(tombstone.expiresAt));
+}
+function clone(value) {
+    return structuredClone(value);
+}
+/**
+ * Gathers removal records written by earlier development builds into GrantState.removedAccess, keeping every mark:
+ * per-grant `removedUserIds` / `removedGroupIds` (household library joins) and the state's `removedManualAccess`
+ * (grant moves). Both were keyed by item like removedAccess, with the same meaning per kind. Resolves true when the state
+ * changed and must be saved. A 2.1.1 state file has neither and is left as it is.
+ */
+function liftRemovals(state) {
+    const legacy = state;
+    const found = Object.entries(legacy.removedManualAccess ?? {});
+    for (const grant of Object.values(state.grants)) {
+        const marked = grant;
+        if (!marked.removedUserIds && !marked.removedGroupIds)
+            continue;
+        found.push([grant.itemId, { userIds: marked.removedUserIds ?? [], groupIds: marked.removedGroupIds ?? [] }]);
+        delete marked.removedUserIds;
+        delete marked.removedGroupIds;
+    }
+    if (!legacy.removedManualAccess && found.length === 0)
+        return false;
+    delete legacy.removedManualAccess;
+    const removedAccess = { ...state.removedAccess };
+    for (const [itemIdInput, removals] of found) {
+        const itemId = normalizeId(itemIdInput);
+        const userIds = [...new Set([...(removedAccess[itemId]?.userIds ?? []), ...(removals.userIds ?? []).map(normalizeId)])].sort();
+        const groupIds = [...new Set([...(removedAccess[itemId]?.groupIds ?? []), ...(removals.groupIds ?? []).map(normalizeId)])].sort();
+        if (userIds.length === 0 && groupIds.length === 0)
+            continue;
+        removedAccess[itemId] = { ...(userIds.length ? { userIds } : {}), ...(groupIds.length ? { groupIds } : {}) };
+    }
+    if (Object.keys(removedAccess).length > 0)
+        state.removedAccess = removedAccess;
+    return true;
+}
+function migrateState(value) {
+    if (!value || typeof value !== 'object')
+        throw new Error('state file must be a JSON object');
+    const candidate = value;
+    if (!candidate.grants || typeof candidate.grants !== 'object')
+        throw new Error('state file is missing grants');
+    if (typeof candidate.version === 'number' && candidate.version >= 1 && candidate.version < 7) {
+        throw new Error('1.x state (schema v1–v6) is unsupported: upgrade via 3.9.x first');
+    }
+    if (candidate.version !== 9 && candidate.version !== 8 && candidate.version !== 7)
+        throw new Error('unsupported state schema version');
+    if (!candidate.groups || typeof candidate.groups !== 'object')
+        throw new Error('state file is missing groups');
+    if (!candidate.catalog || typeof candidate.catalog !== 'object')
+        throw new Error('state file is missing catalog');
+    if (!Array.isArray(candidate.passwordlessUserIds))
+        throw new Error('state file is missing passwordlessUserIds');
+    const addresses = value.householdAddresses;
+    if (addresses !== undefined && (!addresses || typeof addresses !== 'object' || Array.isArray(addresses))) {
+        throw new Error('state file has an invalid householdAddresses');
+    }
+    const hidden = value.appHiddenTitles;
+    if (hidden !== undefined && !validHiddenTitles(hidden))
+        throw new Error('state file has an invalid appHiddenTitles');
+    const extra = value;
+    const safeMap = (v) => {
+        if (!v || typeof v !== 'object' || Array.isArray(v))
+            return false;
+        try {
+            ids(Object.keys(v));
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    if (extra.kidsRestrictions !== undefined) {
+        if (!safeMap(extra.kidsRestrictions))
+            throw new Error('invalid kidsRestrictions');
+        for (const r of Object.values(extra.kidsRestrictions)) {
+            validateRestrictions(r);
+            if (!Number.isSafeInteger(r.revision) || r.revision < 1 || !Number.isFinite(Date.parse(r.updatedAt)))
+                throw new Error('invalid kidsRestrictions metadata');
+        }
+    }
+    if (extra.kidsProfilePolicies !== undefined && (!safeMap(extra.kidsProfilePolicies) || !Object.values(extra.kidsProfilePolicies).every(validPolicyState)))
+        throw new Error('invalid kidsProfilePolicies');
+    if (extra.kidsLibraryNotices !== undefined && (!safeMap(extra.kidsLibraryNotices) || !Object.values(extra.kidsLibraryNotices).every(validLibraryNotices)))
+        throw new Error('invalid kidsLibraryNotices');
+    const kids = value.householdKids;
+    if (kids !== undefined && !validHouseholdKids(kids))
+        throw new Error('state file has an invalid householdKids');
+    if (candidate.version !== 9) {
+        const state = value;
+        const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();
+        const selected = new Set(legacy?.split(',').map((id) => id.trim()).filter(Boolean));
+        for (const group of Object.values(state.groups)) {
+            group.appEnabled = true;
+            group.tvAddonEnabled = legacy === '*' || selected.has(group.id.toLowerCase());
+        }
+        state.version = 9;
+        const groups = Object.values(state.groups);
+        const ids = new Set(groups.map((group) => group.id.toLowerCase()));
+        return { state, changed: true, ...(legacy !== undefined ? { seedCounts: {
+                    on: groups.filter((group) => group.tvAddonEnabled).length,
+                    total: groups.length,
+                    unmatched: legacy === '*' ? 0 : [...selected].filter((id) => !ids.has(id)).length,
+                } } : {}) };
+    }
+    for (const group of Object.values(value.groups)) {
+        if (typeof group.appEnabled !== 'boolean' || typeof group.tvAddonEnabled !== 'boolean')
+            throw new Error('state file has invalid household features');
+    }
+    return { state: value, changed: false };
+}
