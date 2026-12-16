@@ -21,9 +21,27 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+## [4.8.0] - 2026-12-16
+
+This is a minor release adding the opt-in **household country filter** for
+Discover browse rows (#205–#207). **Off for every household until an admin
+turns it on:** use the **Country filter** switch on each household card in the
+admin page. The picker is pre-filled with US, GB, CA, AU, IE, NZ and can be edited.
+No environment setting needs changing. Search, title pages, deep links,
+collections and Get this stay unfiltered.
+
+- **Upgrade:** state stays schema 9, with a new optional
+  `householdOriginFilters` map. No mobile or TV add-on update is needed;
+  the household app API stays `v1`, `apiVersion` 7.
+- **Cold cache:** a filtered household's trending and top rated rows can be
+  short or empty on a cold country cache and fill in over later loads.
+- **Rollback:** 4.7.0 safely preserves the setting without applying the filter,
+  proven by the v4.7.0 store round-trip test. Set `JELLYPASS_IMAGE` back to
+  `ghcr.io/nicklongmore86/jellypass:4.7.0` and recreate the container.
+
 ### Added
 
-- **Household country filter for Discover rows (step 1).** An administrator can
+- **Household country filter for Discover rows.** An administrator can
   turn on, per household, a list of allowed countries of origin: the popular,
   upcoming, new and network/studio rows then list only titles made in one of
   those countries (TMDB `with_origin_country`; a co-production counts if any of
@@ -35,7 +53,7 @@ listed at the top of the release notes.
   lists `originCountries`. State stays schema 9 (new optional
   `householdOriginFilters` map, which earlier builds keep without reading); the
   household app API is unchanged (`apiVersion` 7).
-- **Household country filter: trending and top rated rows (step 2).** With a
+- **Household country filter: trending and top rated rows.** With a
   household's filter on, its trending, trending movies, trending series, top
   rated movies and top rated series rows leave foreign titles out too. TMDB
   takes no country on these lists, so each title's countries of origin come
@@ -4211,7 +4229,8 @@ This release has three breaking changes. Read
 
 First versioned release.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...HEAD
+[4.8.0]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/nicklongmore86/jellypass/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/nicklongmore86/jellypass/compare/v4.5.0...v4.6.0
 [4.5.0]: https://github.com/nicklongmore86/jellypass/compare/v4.4.0...v4.5.0

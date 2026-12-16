@@ -82,6 +82,22 @@ describe('CHANGELOG.md comparison links', () => {
 });
 
 describe('changelogSection with the real CHANGELOG.md', () => {
+  it('extracts 4.8.0 with opt-in, cold-cache and safe rollback guidance', () => {
+    const notes = changelogSection(CHANGELOG, 'v4.8.0');
+    assertSection(notes, {
+      version: '4.8.0', nextVersion: '4.7.0', subheadings: ['Added'],
+    });
+    const flat = notes.replace(/\s+/g, ' ');
+    for (const text of ['Off for every household until an admin', 'Country filter',
+      'US, GB, CA, AU, IE, NZ', 'schema 9', 'householdOriginFilters',
+      'No mobile or TV add-on update is needed', 'apiVersion', 'short or empty',
+      'fill in over later loads', '4.7.0 safely preserves the setting',
+      'v4.7.0 store round-trip test']) {
+      assert.ok(flat.includes(text), `release notes include ${text}`);
+    }
+    assertNoServerDetails(notes);
+  });
+
   it('extracts 4.7.0 with opt-in, policy-write and unverified TV caveats', () => {
     const notes = changelogSection(CHANGELOG, 'v4.7.0');
     assertSection(notes, {
@@ -1385,6 +1401,6 @@ describe('changelog-section command line', () => {
 const privateTerms = loadPrivateDenylist();
 if (!privateTerms) console.log('NOTICE: private release-note checks skipped; no private deny-list configured.');
 function assertNoServerDetails(notes) {
-  assert.doesNotMatch(notes, /\b(?:\d{1,3}\.){3}\d{1,3}\b|LXC|\.local\b|\bjelly(?:-[a-z0-9-]+)?\.(?!example\.)[a-z0-9-]+\.[a-z]|design-ref|production|TU7000|sdb\b/i, 'no server-specific details');
+  assert.doesNotMatch(notes, /\b(?:\d{1,3}\.){3}\d{1,3}\b|LXC|\.local\b|\bjelly(?:-[a-z0-9-]+)?\.(?!example\.)[a-z0-9-]+\.[a-z]|design-ref|(?<!co-)\bproduction\b|TU7000|sdb\b/i, 'no server-specific details');
   if (privateTerms) assert.equal(privateMatchCount(notes, privateTerms), 0, 'no private deployment details');
 }
