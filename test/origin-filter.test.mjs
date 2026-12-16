@@ -197,6 +197,32 @@ describe('country filter: stored per household', () => {
     assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'householdOriginFilters'), false);
   });
 
+  it('survives a build that does not know it: loaded, saved through other writes and loaded back unchanged', async (t) => {
+    // A build before the country filter (4.7.0) reads no householdOriginFilters: its store parses the state file, keeps
+    // every top-level field it does not know as it is, and writes the whole state back. Simulated here by a state file
+    // that also carries a top-level field this build does not know, put through writes that never touch either field
+    // (checked by hand against 4.7.0's own store too).
+    const map = { grove: { countries: ['US', 'GB', 'AU'] }, mill: { countries: ['NZ'] } };
+    const unknown = { from: 'a later build', values: [1, 2, 3] };
+    const { file, store } = await storeWith(t, { ...V9, householdOriginFilters: map, laterBuildField: unknown });
+    await store.upsertGroup({ id: 'grove', name: 'Grove renamed', userIds: [ALICE] });
+    await store.setHouseholdFeatures('mill', { appEnabled: false });
+    await store.setHouseholdAddresses('grove', { origin: 'https://grove.example.test' });
+    await store.upsertGroup({ id: 'heath', name: 'Heath', userIds: [] });
+    await store.deleteGroup('heath');
+    const raw = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(raw.laterBuildField, unknown, 'an unknown top-level field is kept as it is');
+    assert.deepEqual(raw.householdOriginFilters, map);
+    assert.equal(JSON.stringify(raw.householdOriginFilters), JSON.stringify(map), 'same keys, same order');
+    assert.equal(raw.version, 9);
+    // Loaded back by this build: the same lists, and the file still unchanged.
+    const reloaded = new GrantStore(file);
+    await reloaded.load();
+    assert.deepEqual(reloaded.getHouseholdOriginCountries('grove'), ['US', 'GB', 'AU']);
+    assert.deepEqual(reloaded.getHouseholdOriginCountries('mill'), ['NZ']);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).householdOriginFilters, map);
+  });
+
   it('prunes, at load, the list of a household an older build removed, and refuses an invalid map', async (t) => {
     const { file, store } = await storeWith(t, { ...V9, householdOriginFilters: { grove: { countries: ['US', 'GB'] }, gone: { countries: ['FR'] } } });
     assert.deepEqual(store.getHouseholdOriginCountries('grove'), ['US', 'GB']);
