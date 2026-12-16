@@ -263,8 +263,9 @@ describe('country filter: household app', { timeout: 60_000 }, () => {
   ];
 
   it('asks TMDB for a filtered household\'s discover/* rows from its countries only, and for nothing else differently', async (t) => {
-    const app = await startApp(t);
-    const plain = await startApp(t);
+    // One fixed clock for both, so upcoming and new-movies ask for the same dates even when a run crosses UTC midnight.
+    const app = await startApp(t, world(), { now: () => NOW });
+    const plain = await startApp(t, world(), { now: () => NOW });
     await app.store.setHouseholdOriginCountries('grove', ['US', 'GB', 'AU']);
     for (const pathname of [...FILTERED, ...UNFILTERED]) {
       assert.equal((await app.get(pathname)).status, 200, pathname);
