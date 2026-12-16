@@ -206,11 +206,11 @@ as semantic-version tags. For predictable production upgrades, set
 `JELLYPASS_IMAGE` in `.env` to a versioned image such as:
 
 ```dotenv
-JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.7.0
+JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.8.0
 ```
 
-Each release is published as a semantic-version image tag, such as `4.7.0`,
-plus floating `4.7` and `4` tags that move to the newest release in that minor
+Each release is published as a semantic-version image tag, such as `4.8.0`,
+plus floating `4.8` and `4` tags that move to the newest release in that minor
 or major line; see [CHANGELOG.md](../CHANGELOG.md) for what each one contains. `latest` is rebuilt on
 every push to `main` and may include unreleased changes, so use it, or build
 from source, only to test ahead of a release.
@@ -1057,6 +1057,14 @@ Nothing changes until an admin turns it on; state remains schema 9. Release
 applied policies before rollback to restore original Jellyfin values; see the
 [4.7.0 notes](../CHANGELOG.md#470---2026-12-15) and
 [Kids restrictions setup](../README.md#kids-restrictions-setup).
+4.8.0 adds the household country filter, off for every household until an admin
+turns on **Country filter** on its household card in the admin page. The picker
+is pre-filled with US, GB, CA, AU, IE, NZ and can be edited. State stays schema 9
+with an optional `householdOriginFilters` map; rollback to 4.7.0 is safe and
+keeps the setting (verified by the v4.7.0 store round-trip test). Filtered
+trending and top rated rows can be short or empty on a cold country cache and
+fill in over later loads. No mobile or TV add-on update is needed (`apiVersion` 7).
+See the [4.8.0 notes](../CHANGELOG.md#480---2026-12-16).
 If you build from source with `compose.example.yaml`, its service is now named
 `jellypass` instead of `access-bridge`: run
 `docker compose -f compose.example.yaml up --build -d --remove-orphans` once

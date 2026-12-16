@@ -247,6 +247,15 @@ drain before rolling back the household app are in
 4.7.0 adds opt-in Kids mode; nothing changes until an admin turns it on.
 See the [4.7.0 notes](CHANGELOG.md#470---2026-12-15) for policy and rollback details.
 
+4.8.0 adds the household country filter, off for every household until an admin
+turns on **Country filter** on its household card in the admin page. The picker
+is pre-filled with US, GB, CA, AU, IE, NZ and can be edited. State stays schema 9
+with an optional `householdOriginFilters` map; rollback to 4.7.0 is safe and
+keeps the setting (verified by the v4.7.0 store round-trip test). Filtered
+trending and top rated rows can be short or empty on a cold country cache and
+fill in over later loads. No mobile or TV add-on update is needed (`apiVersion` 7).
+See the [4.8.0 notes](CHANGELOG.md#480---2026-12-16) for details.
+
 ### Kids restrictions setup
 
 In **Kids mode…**, choose the household's kids profiles and bind a recent
