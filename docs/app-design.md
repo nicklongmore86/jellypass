@@ -508,17 +508,30 @@ An administrator can hide titles from other countries in one household's Discove
     is still the one asked for.
   - **Cold cache.** The page asked for always keeps its titles that could not be checked (fail open). But once a
     request has used its 40 lookups (or its 5-second wait), it reads no more refill pages and takes no title it has
-    not checked from one: the answer is short (even empty) with a `nextPage`, and the next answer judges that page
-    with a share of its own. So right after a restart, or on titles nobody has browsed in a week, a household that
-    allows few countries may need a scroll or two before its rows fill. A cold page of 20 films costs 20 lookups, so
-    the first two pages of a list are judged in full by one request.
-  - **The trade-off.** A household that allows few countries may see short or even empty pages (with a `nextPage`)
-    on these rows, rather than JellyPass reading many TMDB pages per request. The clients page on by `nextPage` and
-    already handle pages shorter than 20 (hidden titles shorten them too).
-  - **Not covered: TMDB's own reshuffles.** Trending changes during the day. If TMDB reorders a list between two
-    requests, a title can move from a page one answer took to a page the next one reads, and so be shown twice, or be
-    skipped. The unfiltered rows do the same (they page by TMDB's page numbers too), and JellyPass keeps no state
-    between requests to prevent it.
+    not checked from one: the answer is short (even empty) with a `nextPage`, and an answer for that page judges it
+    with a share of its own. A cold page of 20 films costs 20 lookups, so one request judges at most the first two
+    pages of a list in full. So right after a restart, or on titles nobody has browsed in a week, a household that
+    allows few countries can get an **empty first page** on a row. The lookups it made stay in the shared country
+    cache (and those still running when the wait ended finish in the background), so the same row fills in on later
+    loads as that cache warms, not by scrolling the row.
+  - **What the clients do with a short or empty page** (no client changed). Home rows ask for page 1 only:
+    - **Web app:** a Discover row with no titles shows "Nothing to show here right now." and has no continuation; the
+      row never asks for a further page (`app/src/main.ts`, `titleRow` in `app/src/render.ts`).
+    - **TV add-on:** the row keeps its **See all** link even when empty, and the list page it opens offers **Load
+      more** whenever the answer has a `nextPage`, even with no cards shown (`tv/src/discover.ts`,
+      `tv/src/discover-source.ts`).
+    - **Mobile app:** Home asks for page 1 only and shows an empty state, but keeps the row heading's link to the
+      list page, which offers **Load more** while there is a `nextPage` (`mobile/src/home/useHome.ts`,
+      `HomeScreen.tsx`, `SourceScreen.tsx`).
+    So a member reaches the titles after a sparse page only through the TV and mobile list pages; on the web, the row
+    shows what page 1 (with its refills) kept.
+  - **The trade-off.** A household that allows few countries may see short or even empty rows, rather than
+    JellyPass reading many TMDB pages per request; hidden titles already shorten pages the same way.
+  - **Duplicates.** Within one answer a title appears once, and following `nextPage` never reads a TMDB page an
+    earlier answer used. Across answers a title can still appear twice (or be skipped) when TMDB's own pages
+    overlap, as they sometimes list the same title on two pages, or when TMDB reorders a list between two requests
+    (trending changes during the day). The unfiltered rows behave the same way (they page by TMDB's page numbers
+    too), and JellyPass keeps no state between requests to prevent it.
   - **Unfiltered households are unchanged.** Their trending and top rated rows take the same code path as before: the
     same TMDB calls, cache keys and bytes, and no lookups. A filtered household's lookups share TMDB's overall rate
     with everyone, in its own fair turn, as any of its calls does.

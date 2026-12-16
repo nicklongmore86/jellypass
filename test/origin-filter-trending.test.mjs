@@ -432,9 +432,12 @@ describe('country filter on trending and top rated: paging, duplicates and looku
     for (const answer of answers) assert.ok(answer.results.length <= 20);
     // Each TMDB page read once (a page left for the next answer comes from the household's cache), never past the last.
     assert.deepEqual(listCalls(app), [1, 2, 3, 4, 5, 6, 7, 8]);
-    // Each answer starts where the one before stopped: the pages taken never overlap.
-    const pagesTaken = answers.map((answer, index) => [answer.page, (answers[index + 1]?.page ?? 9) - 1]);
-    for (let index = 1; index < pagesTaken.length; index += 1) assert.equal(pagesTaken[index][0], pagesTaken[index - 1][1] + 1);
+    // The answers, worked out by hand from the shares (kept: 5, 17, 0, 0, 11, 6, 20, 2): page 1 keeps 5 and leaves
+    // page 2 (17 more would make 22); page 3 keeps nothing, refills page 4 (nothing), and then has used its 40 lookups;
+    // page 6 keeps 6 and leaves page 7 (20 more); page 8 is TMDB's last.
+    assert.deepEqual(answers.map((answer) => answer.page), [1, 2, 3, 5, 6, 7, 8]);
+    assert.deepEqual(answers.map((answer) => answer.nextPage), [2, 3, 5, 6, 7, 8, null]);
+    assert.deepEqual(answers.map((answer) => answer.results.length), [5, 17, 0, 11, 6, 20, 2]);
   });
 
   it('ends the list at TMDB\'s last page even when it is full, and never refills past it', async (t) => {
@@ -505,5 +508,48 @@ describe('country filter on trending and top rated: paging, duplicates and looku
     state.tmdbDetailsDelayMs = 0;
     // The place is free again: the next request's lookups go through and are judged.
     assert.deepEqual(ids(await app.get(`${APP}/discover/trending-movies`)), range(102, 120));
+  });
+});
+
+describe('country filter on trending and top rated: deadline and the last page', { timeout: 60_000 }, () => {
+  it('still judges a title by its cached countries after the request\'s wait is over', async (t) => {
+    const { pages, countries } = pagesOf({ foreign: [0, 1] });
+    const state = world(catalogue({ pages, countries }));
+    const app = await startApp(t, state, { now: () => NOW, originLookupLimits: { deadlineMs: 150 } });
+    await app.store.setHouseholdOriginCountries('grove', ['US']);
+    await app.store.setHouseholdOriginCountries('mill', ['US']);
+    // Household B fills the shared cache (a lookup still running when B's own wait ends finishes all the same).
+    await app.get(`${APP}/discover/trending-movies`, { host: HOST_B, user: BOB });
+    while (detailCalls(app).length < 20) await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(ids(await app.get(`${APP}/discover/trending-movies`, { host: HOST_B, user: BOB })), range(102, 120));
+    assert.equal(detailCalls(app).length, 20);
+    // Household A's own page comes from TMDB after A's 150 ms wait is over: the cached countries still count.
+    state.tmdbListDelayMs = 500;
+    assert.deepEqual(ids(await app.get(`${APP}/discover/trending-movies`)), range(102, 120));
+    assert.equal(detailCalls(app).length, 20, 'no lookups: all known');
+  });
+
+  it('never pages or refills past page 500, even when TMDB counts more pages', async (t) => {
+    const pages = {};
+    const countries = new Map();
+    for (const page of [499, 500]) {
+      const built = filmPage(page, range(0, 15));
+      pages[page] = built.entries;
+      for (const [id, value] of built.countries) countries.set(id, value);
+    }
+    const app = await filteredApp(t, catalogue({ pages, countries, totalPages: 1000 }));
+    // Page 500 keeps 5, but there is no page 501 to fill from, and no next page.
+    const last = (await app.get(`${APP}/discover/trending-movies?page=500`)).json();
+    assert.deepEqual({ nextPage: last.nextPage, results: last.results.map((card) => card.tmdbId) }, { nextPage: null, results: range(50015, 50020) });
+    assert.deepEqual(listCalls(app), [500]);
+    // Page 499 keeps 5 and fills from page 500, then stops.
+    const before = (await app.get(`${APP}/discover/trending-movies?page=499`, { host: HOST_B, user: BOB })).json();
+    assert.deepEqual(before.nextPage, 500, 'household B is unfiltered: its own path, unchanged');
+    await app.store.setHouseholdOriginCountries('mill', ['US']);
+    const refilled = (await app.get(`${APP}/discover/trending-movies?page=499`, { host: HOST_B, user: BOB })).json();
+    assert.deepEqual({ nextPage: refilled.nextPage, results: refilled.results.map((card) => card.tmdbId) },
+      { nextPage: null, results: [...range(49915, 49920), ...range(50015, 50020)] });
+    assert.equal(listCalls(app).some((page) => page > 500), false);
   });
 });

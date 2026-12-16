@@ -612,6 +612,11 @@ export async function createFakeTmdb(state) {
     // `tmdbLists(pathname, page)`: a trending or top rated page's results in place of the fixture's (undefined: the fixture's).
     const listed = /^\/3\/(trending\/(all|movie|tv)\/day|(movie|tv)\/top_rated)$/.test(url.pathname) ? state.tmdbLists?.(url.pathname, page) : undefined;
     if (typeof listed === 'number') return send(response, listed, { status_code: 7300997, status_message: 'canary list failure' });
+    // `tmdbListDelayMs`: such pages are answered this late.
+    if (listed && state.tmdbListDelayMs) {
+      setTimeout(() => (Array.isArray(listed) ? list(listed) : send(response, 200, { page, results: listed.results, total_pages: listed.total_pages, total_results: 7300912 })), state.tmdbListDelayMs);
+      return undefined;
+    }
     // `{ results, total_pages }`: a page with TMDB's own count of pages.
     if (listed && !Array.isArray(listed)) return send(response, 200, { page, results: listed.results, total_pages: listed.total_pages, total_results: 7300912 });
     if (listed) return list(listed);
