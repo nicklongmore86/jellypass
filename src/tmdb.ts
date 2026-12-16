@@ -31,8 +31,10 @@ export type TmdbDiscoverList = typeof TMDB_DISCOVER_LISTS[number];
 
 /**
  * The discover lists drawn from TMDB's `discover/*` (with network, network films and studio rows, always), the only
- * ones a household's country filter applies to: `with_origin_country` is a `discover/*` parameter. Trending and top
- * rated are TMDB's own lists, which take no such filter, and are never filtered (step 2 of the country filter).
+ * ones that take a household's country filter as a parameter: `with_origin_country` is a `discover/*` parameter.
+ * Trending and top rated are TMDB's own lists, which take no such parameter: the household app leaves foreign titles
+ * out of them after the fact, by each title's countries of origin (src/origin-lookup.ts), and never asks TMDB for
+ * them differently.
  */
 export const TMDB_ORIGIN_FILTERED_LISTS: ReadonlySet<TmdbDiscoverList> = new Set(['popular-movies', 'popular-tv', 'new-movies', 'upcoming', 'upcoming-tv']);
 
