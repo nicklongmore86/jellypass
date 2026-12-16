@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -24,6 +25,13 @@ const V9 = {
   catalog: { items: {} },
   passwordlessUserIds: [],
   handledRequestIds: [],
+};
+
+/** test/fixtures/store-v4.7.0, as compiled from 1e698ba (see its README). */
+const STORE_470_SHA256 = {
+  'store.js': 'f3c7c4c57c815491c308083e88a909dcbde0f3cc33a3b10c7fe3b07c8dae6f70',
+  'kids-policy.js': 'a7731960c5c77693febce3f9b347d5fc98791f028d45de4655651e132b9b3755',
+  'kids-restrictions.js': '19544a7d8ad722bb03fd1ffa751f0613109402c1210f9de4439a5e2d4723aa40',
 };
 
 /** A TMDB call as `pathname?query` without the key. */
@@ -197,30 +205,46 @@ describe('country filter: stored per household', () => {
     assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'householdOriginFilters'), false);
   });
 
-  it('survives a build that does not know it: loaded, saved through other writes and loaded back unchanged', async (t) => {
-    // A build before the country filter (4.7.0) reads no householdOriginFilters: its store parses the state file, keeps
-    // every top-level field it does not know as it is, and writes the whole state back. Simulated here by a state file
-    // that also carries a top-level field this build does not know, put through writes that never touch either field
-    // (checked by hand against 4.7.0's own store too).
-    const map = { grove: { countries: ['US', 'GB', 'AU'] }, mill: { countries: ['NZ'] } };
-    const unknown = { from: 'a later build', values: [1, 2, 3] };
-    const { file, store } = await storeWith(t, { ...V9, householdOriginFilters: map, laterBuildField: unknown });
-    await store.upsertGroup({ id: 'grove', name: 'Grove renamed', userIds: [ALICE] });
-    await store.setHouseholdFeatures('mill', { appEnabled: false });
-    await store.setHouseholdAddresses('grove', { origin: 'https://grove.example.test' });
-    await store.upsertGroup({ id: 'heath', name: 'Heath', userIds: [] });
-    await store.deleteGroup('heath');
+  it('survives the 4.7.0 store, which does not know it: loaded and saved there, then read back here unchanged', async (t) => {
+    // The real store of 4.7.0, the release before the filter (see test/fixtures/store-v4.7.0), checked byte for byte.
+    const fixture = new URL('./fixtures/store-v4.7.0/', import.meta.url);
+    for (const [name, sha256] of Object.entries(STORE_470_SHA256)) {
+      assert.equal(createHash('sha256').update(await readFile(new URL(name, fixture))).digest('hex'), sha256, name);
+    }
+    assert.doesNotMatch(await readFile(new URL('store.js', fixture), 'utf8'), /householdOriginFilters|origin-filter/, 'unaware of the filter');
+    const { GrantStore: GrantStore470 } = await import(new URL('store.js', fixture).href);
+
+    // Written by this build.
+    const { file, store } = await storeWith(t);
+    await store.setHouseholdOriginCountries('grove', ['us', 'GB', 'au']);
+    await store.setHouseholdOriginCountries('mill', ['NZ']);
+    const written = JSON.parse(await readFile(file, 'utf8')).householdOriginFilters;
+    assert.deepEqual(written, { grove: { countries: ['US', 'GB', 'AU'] }, mill: { countries: ['NZ'] } });
+
+    // Loaded by 4.7.0 and saved by it through writes of its own that touch everything but the map.
+    const older = new GrantStore470(file);
+    await older.load();
+    await older.upsertGroup({ id: 'grove', name: 'Grove renamed', userIds: [ALICE, ANN] });
+    await older.setHouseholdFeatures('mill', { appEnabled: false });
+    await older.setHouseholdAddresses('grove', { origin: 'https://grove.example.test' });
+    await older.setHouseholdKids('grove', { enabled: true, profileIds: [ANN] }, { kind: 'root' });
+    await older.upsertGroup({ id: 'heath', name: 'Heath', userIds: [] });
+    await older.deleteGroup('heath');
     const raw = JSON.parse(await readFile(file, 'utf8'));
-    assert.deepEqual(raw.laterBuildField, unknown, 'an unknown top-level field is kept as it is');
-    assert.deepEqual(raw.householdOriginFilters, map);
-    assert.equal(JSON.stringify(raw.householdOriginFilters), JSON.stringify(map), 'same keys, same order');
+    assert.equal(raw.groups.grove.name, 'Grove renamed', '4.7.0 did save');
+    assert.equal(raw.groups.mill.appEnabled, false);
+    assert.equal(Object.hasOwn(raw.groups, 'heath'), false);
     assert.equal(raw.version, 9);
-    // Loaded back by this build: the same lists, and the file still unchanged.
+    assert.deepEqual(raw.householdOriginFilters, written, '4.7.0 kept the map');
+    assert.equal(JSON.stringify(raw.householdOriginFilters), JSON.stringify(written), 'same keys, same order');
+
+    // Read back by this build: the same lists, and nothing to prune or rewrite.
+    const before = await readFile(file, 'utf8');
     const reloaded = new GrantStore(file);
     await reloaded.load();
     assert.deepEqual(reloaded.getHouseholdOriginCountries('grove'), ['US', 'GB', 'AU']);
     assert.deepEqual(reloaded.getHouseholdOriginCountries('mill'), ['NZ']);
-    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).householdOriginFilters, map);
+    assert.equal(await readFile(file, 'utf8'), before);
   });
 
   it('prunes, at load, the list of a household an older build removed, and refuses an invalid map', async (t) => {
