@@ -29,6 +29,13 @@ export const TMDB_DISCOVER_LISTS = [
 ] as const;
 export type TmdbDiscoverList = typeof TMDB_DISCOVER_LISTS[number];
 
+/**
+ * The discover lists drawn from TMDB's `discover/*` (with network, network films and studio rows, always), the only
+ * ones a household's country filter applies to: `with_origin_country` is a `discover/*` parameter. Trending and top
+ * rated are TMDB's own lists, which take no such filter, and are never filtered (step 2 of the country filter).
+ */
+export const TMDB_ORIGIN_FILTERED_LISTS: ReadonlySet<TmdbDiscoverList> = new Set(['popular-movies', 'popular-tv', 'new-movies', 'upcoming', 'upcoming-tv']);
+
 /** A TMDB network or production company the app offers a list of, with its name and TMDB logo file. */
 export interface TmdbSource {
   id: number;
@@ -135,6 +142,17 @@ export interface TmdbCallOptions {
   signal?: AbortSignal;
 }
 
+/** Options of a `discover/*` call. */
+export interface TmdbDiscoverOptions extends TmdbCallOptions {
+  /**
+   * A household's allowed countries of origin (ISO 3166-1 alpha-2, upper case): only titles from at least one of them
+   * are listed (TMDB's `with_origin_country`, `|`, OR). Absent or empty: no filter, the call exactly as without it.
+   * Taken only by the lists in {@link TMDB_ORIGIN_FILTERED_LISTS}, and network, network films and studio rows; a
+   * TypeError for any other list.
+   */
+  originCountries?: readonly string[];
+}
+
 export class TmdbClient {
   readonly #baseUrl: string;
   readonly #now: () => number;
@@ -172,8 +190,10 @@ export class TmdbClient {
    * `release_date.*` used together as TMDB documents); Seerr has no equivalent. The top lists are TMDB's own
    * `movie/top_rated` and `tv/top_rated` (the all-time best, which TMDB itself only ranks above a vote floor).
    */
-  public discover(list: TmdbDiscoverList, page = 1, options: TmdbCallOptions = {}): Promise<unknown> {
+  public discover(list: TmdbDiscoverList, page = 1, options: TmdbDiscoverOptions = {}): Promise<unknown> {
     const parameters = { page: pageNumber(page) };
+    const origin = originParameter(options.originCountries);
+    if (origin.with_origin_country !== undefined && !TMDB_ORIGIN_FILTERED_LISTS.has(list)) throw new TypeError('discover list takes no country filter');
     if (list === 'trending') return this.#get('/3/trending/all/day', '/3/trending/all/day', parameters, options);
     if (list === 'trending-movies') return this.#get('/3/trending/movie/day', '/3/trending/movie/day', parameters, options);
     if (list === 'trending-tv') return this.#get('/3/trending/tv/day', '/3/trending/tv/day', parameters, options);
@@ -190,18 +210,19 @@ export class TmdbClient {
         with_release_type: '2|3',
         'release_date.gte': since.toISOString().slice(0, 10),
         'release_date.lte': today.toISOString().slice(0, 10),
+        ...origin,
       }, options);
     }
     if (list === 'popular-movies') {
-      return this.#get('/3/discover/movie', '/3/discover/movie', { ...parameters, sort_by: 'popularity.desc', include_adult: 'false' }, options);
+      return this.#get('/3/discover/movie', '/3/discover/movie', { ...parameters, sort_by: 'popularity.desc', include_adult: 'false', ...origin }, options);
     }
     if (list === 'popular-tv') {
-      return this.#get('/3/discover/tv', '/3/discover/tv', { ...parameters, sort_by: 'popularity.desc', include_null_first_air_dates: 'false' }, options);
+      return this.#get('/3/discover/tv', '/3/discover/tv', { ...parameters, sort_by: 'popularity.desc', include_null_first_air_dates: 'false', ...origin }, options);
     }
     if (list === 'upcoming') {
       const today = new Date(this.#now()).toISOString().slice(0, 10);
       return this.#get('/3/discover/movie', '/3/discover/movie',
-        { ...parameters, sort_by: 'popularity.desc', include_adult: 'false', 'primary_release_date.gte': today }, options);
+        { ...parameters, sort_by: 'popularity.desc', include_adult: 'false', 'primary_release_date.gte': today, ...origin }, options);
     }
     if (list === 'upcoming-tv') {
       const today = new Date(this.#now());
@@ -212,6 +233,7 @@ export class TmdbClient {
         include_null_first_air_dates: 'false',
         'first_air_date.gte': today.toISOString().slice(0, 10),
         'first_air_date.lte': until.toISOString().slice(0, 10),
+        ...origin,
       }, options);
     }
     throw new TypeError('discover list is invalid');
@@ -222,7 +244,7 @@ export class TmdbClient {
    * TMDB discover by popularity with `with_networks`; a network listed with several {@link TmdbSource.networkIds} asks
    * for the series of any of them (TMDB's `|`, OR). Throws a TypeError for any other network.
    */
-  public network(networkId: number, page = 1, options: TmdbCallOptions = {}): Promise<unknown> {
+  public network(networkId: number, page = 1, options: TmdbDiscoverOptions = {}): Promise<unknown> {
     const source = tmdbSource('network', networkId);
     if (!source) throw new TypeError('network is not allowed');
     return this.#get('/3/discover/tv', '/3/discover/tv', {
@@ -230,6 +252,7 @@ export class TmdbClient {
       sort_by: 'popularity.desc',
       include_null_first_air_dates: 'false',
       with_networks: (source.networkIds ?? [source.id]).join('|'),
+      ...originParameter(options.originCountries),
     }, options);
   }
 
@@ -238,7 +261,7 @@ export class TmdbClient {
    * {@link TmdbSource.movieProviderIds}): TMDB discover by popularity of the movies any of its providers streams by
    * subscription (`flatrate`) in {@link TMDB_WATCH_REGION} (TMDB's `|`, OR). Throws a TypeError for any other network.
    */
-  public networkFilms(networkId: number, page = 1, options: TmdbCallOptions = {}): Promise<unknown> {
+  public networkFilms(networkId: number, page = 1, options: TmdbDiscoverOptions = {}): Promise<unknown> {
     const providers = tmdbSource('network', networkId)?.movieProviderIds;
     if (!providers?.length) throw new TypeError('network films are not allowed');
     return this.#get('/3/discover/movie', '/3/discover/movie', {
@@ -248,6 +271,7 @@ export class TmdbClient {
       watch_region: TMDB_WATCH_REGION,
       with_watch_providers: providers.join('|'),
       with_watch_monetization_types: 'flatrate',
+      ...originParameter(options.originCountries),
     }, options);
   }
 
@@ -255,13 +279,14 @@ export class TmdbClient {
    * Popular movies of one allowlisted studio ({@link TMDB_STUDIOS}), as Seerr 3.5.1's `discover/movies/studio/:id`:
    * TMDB discover by popularity with `with_companies`. Throws a TypeError for any other company.
    */
-  public studio(companyId: number, page = 1, options: TmdbCallOptions = {}): Promise<unknown> {
+  public studio(companyId: number, page = 1, options: TmdbDiscoverOptions = {}): Promise<unknown> {
     if (!tmdbSource('studio', companyId)) throw new TypeError('studio is not allowed');
     return this.#get('/3/discover/movie', '/3/discover/movie', {
       page: pageNumber(page),
       sort_by: 'popularity.desc',
       include_adult: 'false',
       with_companies: companyId,
+      ...originParameter(options.originCountries),
     }, options);
   }
 
@@ -336,6 +361,16 @@ function retryAfter(value: string | null, now: number): number | undefined {
 
 function stringValues(parameters: Record<string, string | number>): Record<string, string> {
   return Object.fromEntries(Object.entries(parameters).map(([name, value]) => [name, String(value)]));
+}
+
+/**
+ * `with_origin_country` for a household's allowed countries (TMDB's `|`, OR), or nothing when there are none, so an
+ * unfiltered call is exactly as before. Throws a TypeError for anything but ISO 3166-1 alpha-2 shaped codes.
+ */
+function originParameter(countries: readonly string[] | undefined): { with_origin_country?: string } {
+  if (countries === undefined || countries.length === 0) return {};
+  if (countries.length > 249 || !countries.every((code) => typeof code === 'string' && /^[A-Z]{2}$/.test(code))) throw new TypeError('origin countries are invalid');
+  return { with_origin_country: countries.join('|') };
 }
 
 function pageNumber(page: number): number {

@@ -168,6 +168,7 @@ export function makeServers(
           app: new HouseholdApp({
             ...options.householdApp,
             kidsAppAllowed: (householdId, flag) => service.kidsAppAllowed(householdId, flag),
+            originCountries: (householdId) => service.getHouseholdOriginCountries(householdId),
             enabled: (householdId) => service.getHouseholdFeatures(householdId).appEnabled,
             householdName: (householdId) => service.getHouseholdName(householdId),
             householdTotal: () => service.getHouseholdTotal(),
@@ -462,8 +463,16 @@ export function makeServers(
             // Every address that selects the household, the canonical one first (shown where householdUrl is).
             ...(householdGateway ? { householdAddresses: [origin, ...aliases, legacy].filter((address) => address !== undefined) } : {}),
             ...(options?.kids ? { kids: options.kids.summary(group.id) } : {}),
+            // The household's country filter for Discover rows: its allowed countries, empty while it is off.
+            originCountries: [...service.getHouseholdOriginCountries(group.id)],
           };
         }) });
+      }
+      if (request.method === 'PUT' && segments.length === 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'origin-filter') {
+        const body = recordBody(await readJson(request));
+        if (Object.keys(body).length !== 1 || !Object.hasOwn(body, 'countries')) throw new Error('body must contain only countries');
+        const countries = await service.setHouseholdOriginCountries(validId(segments[2], 'groupId'), body.countries);
+        return json(response, 200, { status: 'saved', originCountries: countries });
       }
       if (request.method === 'PUT' && segments.length === 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'features') {
         const body = recordBody(await readJson(request));

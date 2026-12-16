@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { HouseholdAddressEntry } from './household-addresses.js';
+import { normalizeOriginCountries, validOriginFilters } from './origin-filter.js';
 import type {
   AccessGroup,
   AccessRemovals,
@@ -93,6 +94,8 @@ export class GrantStore {
   #addressesSnapshot: Readonly<Record<string, Readonly<HouseholdAddressEntry>>> | undefined;
   /** See getHouseholdKids; dropped whenever the map changes. */
   #kidsSnapshot: Readonly<Record<string, Readonly<HouseholdKids>>> | undefined;
+  /** See getHouseholdOriginCountries; dropped whenever the map changes. */
+  #originSnapshot: Readonly<Record<string, readonly string[]>> | undefined;
 
   /**
    * `limitHouseholds` (set when the household app is enabled) refuses new groups beyond {@link MAX_HOUSEHOLDS}.
@@ -146,6 +149,7 @@ export class GrantStore {
     this.#state = migrated.state;
     this.#addressesSnapshot = undefined;
     this.#kidsSnapshot = undefined;
+    this.#originSnapshot = undefined;
     this.#durableIntents = new Set(Object.keys(this.#state.appRequestIntents ?? {}));
     // Written only by unreleased builds of "Get this" that counted quotas; dropped with the next write.
     delete (this.#state as { appQuotaLedger?: unknown }).appQuotaLedger;
@@ -153,6 +157,7 @@ export class GrantStore {
     const lifted = liftRemovals(this.#state);
     const prunedHidden = this.#pruneHiddenTitles();
     const prunedKids = this.#pruneHouseholdKids();
+    const prunedOrigin = this.#pruneOriginFilters();
     let tvSynced = false;
     for (const group of Object.values(this.#state.groups)) {
       const selected = this.#tvAddonSelected(group.id);
@@ -167,7 +172,7 @@ export class GrantStore {
     for (const grant of Object.values(this.#state.grants)) Object.keys(grant.requests).forEach((id) => handled.add(id));
     const seeded = this.#state.handledRequestIds === undefined || handled.size !== before;
     if (seeded) this.#state.handledRequestIds = [...handled];
-    if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || tvSynced) await this.#save();
+    if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || prunedOrigin || tvSynced) await this.#save();
     if (migrated.seedCounts) {
       const { on, total, unmatched } = migrated.seedCounts;
       console.info(JSON.stringify({ level: 'info', message: `seeded TV on for ${on} of ${total} households, ${unmatched} entries unmatched` }));
@@ -370,6 +375,50 @@ export class GrantStore {
     this.#setKids(groupId, { ...current, devices, updatedAt: new Date().toISOString(), updatedBy: actor });
     await this.#save();
     return clone(removed as KidsDeviceBinding);
+  }
+
+  /**
+   * A household's allowed countries of origin for its Discover browse rows (see GrantState.householdOriginFilters):
+   * empty when its filter is off, which is the default. Frozen and the same array until the map changes, so the app reads
+   * it on every discover call without copying it.
+   */
+  public getHouseholdOriginCountries(groupIdInput: string): readonly string[] {
+    this.#originSnapshot ??= deepFreeze(Object.fromEntries(Object.entries(this.#state.householdOriginFilters ?? {}).map(([id, filter]) => [id, [...filter.countries]])));
+    return Object.hasOwn(this.#originSnapshot, normalizeId(groupIdInput)) ? this.#originSnapshot[normalizeId(groupIdInput)] as readonly string[] : NO_COUNTRIES;
+  }
+
+  /**
+   * Sets a household's allowed countries of origin (see normalizeOriginCountries, which refuses anything but ISO 3166-1
+   * alpha-2 codes), or turns its filter off with an empty list. Returns the list as stored. An unknown group is refused.
+   */
+  public async setHouseholdOriginCountries(groupIdInput: string, countriesInput: unknown): Promise<string[]> {
+    this.#assertOpen();
+    const groupId = normalizeId(groupIdInput);
+    if (!this.#state.groups[groupId]) throw new Error('group not found');
+    const countries = normalizeOriginCountries(countriesInput);
+    this.#setOriginFilter(groupId, countries);
+    await this.#save();
+    return [...countries];
+  }
+
+  /** Replaces one household's country filter in memory; an empty list (or undefined) removes it. */
+  #setOriginFilter(groupId: string, countries: string[] | undefined): void {
+    const { [groupId]: _, ...others } = this.#state.householdOriginFilters ?? {};
+    const next = countries?.length ? { ...others, [groupId]: { countries } } : others;
+    if (Object.keys(next).length > 0) this.#state.householdOriginFilters = next;
+    else delete this.#state.householdOriginFilters;
+    this.#originSnapshot = undefined;
+  }
+
+  /** Drops the country filters of households that no longer exist (a state file an earlier build changed groups in). */
+  #pruneOriginFilters(): boolean {
+    let pruned = false;
+    for (const groupId of Object.keys(this.#state.householdOriginFilters ?? {})) {
+      if (this.#state.groups[groupId]) continue;
+      this.#setOriginFilter(groupId, undefined);
+      pruned = true;
+    }
+    return pruned;
   }
 
   /** Replaces (or, with undefined, removes) one household's Kids mode in memory. */
@@ -788,6 +837,8 @@ export class GrantStore {
     }
     // Its Kids mode goes with it: a group created later under the same ID starts without one.
     if (this.#state.householdKids?.[groupId]) this.#setKids(groupId, undefined);
+    // So does its country filter: a group created later under the same ID starts unfiltered.
+    if (this.#state.householdOriginFilters?.[groupId]) this.#setOriginFilter(groupId, undefined);
     // A group created later under the same ID is a different household, with a new epoch.
     const { [groupId]: _, ...epochs } = this.#state.householdEpochs ?? {};
     if (Object.keys(epochs).length > 0) this.#state.householdEpochs = epochs;
@@ -1675,6 +1726,9 @@ function validHouseholdKids(value: unknown): boolean {
       && typeof binding.deviceId === 'string' && binding.deviceId !== '' && binding.scope === 'kids'));
 }
 
+/** A household's countries when its filter is off. */
+const NO_COUNTRIES: readonly string[] = Object.freeze([]);
+
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object') {
     for (const nested of Object.values(value)) deepFreeze(nested);
@@ -1840,6 +1894,8 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   if (extra.kidsLibraryNotices !== undefined && (!safeMap(extra.kidsLibraryNotices) || !Object.values(extra.kidsLibraryNotices).every(validLibraryNotices))) throw new Error('invalid kidsLibraryNotices');
   const kids = (value as { householdKids?: unknown }).householdKids;
   if (kids !== undefined && !validHouseholdKids(kids)) throw new Error('state file has an invalid householdKids');
+  const origin = (value as { householdOriginFilters?: unknown }).householdOriginFilters;
+  if (origin !== undefined && (!safeMap(origin) || !validOriginFilters(origin))) throw new Error('state file has an invalid householdOriginFilters');
   if (candidate.version !== 9) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();

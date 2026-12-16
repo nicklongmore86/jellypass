@@ -235,6 +235,21 @@ export interface GrantState {
    * leaves its kids profiles. Additive in 9: a 4.6.0 build keeps the field as it is without reading it.
    */
   householdKids?: Record<string, HouseholdKids>;
+  /**
+   * Each household's country filter for Discover browse rows (see HouseholdOriginFilter), by household (group) ID; a
+   * household without an entry is unfiltered (the default). Its own top-level map, like `householdKids`, and removed
+   * with the household. Additive in 9: an earlier build keeps the field as it is without reading it.
+   */
+  householdOriginFilters?: Record<string, HouseholdOriginFilter>;
+}
+
+/**
+ * A household's country filter (docs/app-design.md, "Country filter"): the countries of origin its Discover browse rows
+ * are drawn from, ISO 3166-1 alpha-2 codes, upper case, never empty (no entry is the filter off). Search, title pages,
+ * collections and "Get this" are never filtered.
+ */
+export interface HouseholdOriginFilter {
+  countries: string[];
 }
 
 /** Who changed Kids mode. Only root (the admin listener) for now; a union so household managers can be added later. */

@@ -161,7 +161,7 @@ So `TmdbClient` (`src/tmdb.ts`) reads TMDB's v3 API directly, with JellyPass's o
   counted in bytes, and errors never carry TMDB's body. A title TMDB does not know (`404`) is `not_found`; any other
   failure is `unavailable`.
 - **Cache.** Each answer is kept for 10 minutes, keyed only by the request's own parameters (endpoint, query, page,
-  TMDB ID, season). Each household has its own partition of at most 500 answers (least recently used forgotten first),
+  TMDB ID, season) and, for a household with a country filter on, its allowed countries (see "Country filter"). Each household has its own partition of at most 500 answers (least recently used forgotten first),
   so whether household A's answer comes from the cache never depends on what household B looked at, and B's volume
   never evicts A's entries (see "One cache per household"). Concurrent calls for the same key in one household share
   one TMDB call; a failed call is not kept.
@@ -453,6 +453,35 @@ together) in each 10-second window (fixed windows, `AttemptCounter`). The addres
 credential is checked; the household budget only for the household's own members, so no one else can use it up. All
 answer the same `429`, which is also the answer when the household already has 20 TMDB calls waiting (see "Shared
 upstreams"). Metrics: `jfa_app_requests_total{endpoint, outcome}`, with no title label.
+
+### Country filter (Discover rows)
+
+An administrator can hide titles from other countries in one household's Discover browse rows (owner's decisions,
+2026-12-16). It is **off by default**: until an administrator turns it on for a household, nothing changes for it.
+
+- **One setting per household**, never per member or profile: the allowed countries of origin, ISO 3166-1 alpha-2
+  codes (at most 100). It is stored in the state file's own top-level map `householdOriginFilters` (by household ID,
+  `{ "countries": ["US", "GB"] }`; no entry is off), like `householdKids`: additive in schema 9, validated at load
+  (an invalid map stops the load), dropped with its household, never a field of the group. Kids mode and
+  `kidsRestrictions` are untouched, and the Kids gate on Discover still comes first.
+- **Admin page.** Each household card has a **Country filter** switch. Turning it on opens a picker that starts with
+  the default list, `DEFAULT_ALLOWED_ORIGIN_COUNTRIES` (`src/origin-filter.ts`): **US, GB, CA, AU, IE, NZ**, the
+  English-speaking countries the owner chose. The administrator can add or remove countries before saving; nothing is
+  saved until they confirm. **Countries…** edits a saved list; turning the switch off saves an empty list. The API is
+  `PUT /v1/groups/{id}/origin-filter` (admin authentication and the same-origin check of every admin write), and
+  `GET /v1/groups` lists each household's `originCountries`.
+- **Hide only, in browse rows only.** With the filter on, these rows ask TMDB only for titles from an allowed country,
+  with `with_origin_country` (the countries sorted and `|`-joined, TMDB's OR), so the rows stay full pages:
+  `popular-movies`, `popular-tv`, `upcoming`, `upcoming-tv`, `new-movies` (`TMDB_ORIGIN_FILTERED_LISTS`), and every
+  network row, network films row (and the mix of both) and studio row. A title made in several countries is foreign only
+  when none of them is allowed. **Search, title pages, deep links, collections and "Get this" are never filtered**: a
+  member can still find a foreign title by searching and ask for it.
+- **Not yet filtered (step 2):** `trending*` and `top-*` are TMDB's own lists, which take no country parameter; they
+  would need each title's countries looked up. The TMDB client refuses a country filter on them.
+- **Cache.** A filtered call's cache key ends with the sorted countries, so a household's filtered and unfiltered pages
+  (before and after a change) never share an entry, and the change applies to the next call. An unfiltered household's
+  calls and keys are exactly as before. Caches are per household anyway (see "One cache per household").
+- **No app API change.** Pages just come back with fewer foreign titles; `apiVersion` stays 7 and no client changes.
 
 ### One cache per household
 

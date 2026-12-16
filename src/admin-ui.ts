@@ -1,3 +1,5 @@
+import { DEFAULT_ALLOWED_ORIGIN_COUNTRIES, ISO_COUNTRY_CODES } from './origin-filter.js';
+
 export const ADMIN_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -94,6 +96,7 @@ export const ADMIN_HTML = `<!doctype html>
   <dialog id="plan-dialog"><div class="dialog-head"><div><div class="eyebrow">Dry-run</div><h2 id="plan-title">Change plan</h2></div><button class="dialog-close icon button" aria-label="Close">×</button></div><div id="plan-content" class="plan-content"></div><form id="plan-form" class="plan-actions" hidden><p id="plan-question"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button id="plan-apply" class="button primary" type="submit">Apply</button></div></form></dialog>
   <dialog id="group-dialog"><form id="group-form"><div class="dialog-head"><div><div class="eyebrow">Shared access</div><h2 id="group-title">New group</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><label>Group ID<input id="group-id" required pattern="[a-zA-Z0-9_-]{1,128}" placeholder="household"></label><label>Display name<input id="group-name" required placeholder="Household"></label><fieldset><legend>Jellyfin users</legend><div id="user-options" class="check-list"></div></fieldset><fieldset><legend>One-tap sign-in</legend><p class="hint">Mark users whose Jellyfin account has no password, so their profile signs in with one tap. The mark only changes the profile picker. With or without it, anyone who can reach this household's address can sign in as any member with no password by typing their name. Hiding a profile does not protect it; give the account a password. If a marked user has a password, tapping their profile fails. The household and mobile apps then ask for it; on Jellyfin's own login page they must use Manual Login.</p><div id="passwordless-options" class="check-list"></div></fieldset><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Save group</button></div></form></dialog>
   <dialog id="address-dialog" aria-labelledby="address-title"><form id="address-form" class="address-form"><div class="dialog-head"><div><div class="eyebrow">Household address</div><h2 id="address-title">Addresses</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="address-gateway-off" class="hint" hidden>Household addresses are off: they are saved, and served once household addresses are turned on.</p><label>Address<input id="address-origin" type="url" placeholder="https://media.example.com" autocomplete="off" spellcheck="false" aria-describedby="address-warning"></label><label>Other addresses for the same household · one per line<textarea id="address-aliases" aria-describedby="address-warning" placeholder="https://films.example.net:8443" spellcheck="false"></textarea></label><p id="address-legacy" class="legacy" hidden></p><p class="hint">Any HTTPS hostname works, with an optional port: no path, query or user name. Each address belongs to one household only. Your reverse proxy must send these addresses to JellyPass's member listener with their original Host.</p><p id="address-warning" class="address-warning" role="status"></p><p id="address-error" class="form-error" role="alert"></p><div class="dialog-actions"><button id="address-remove" type="button" class="button danger">Remove addresses</button><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Save addresses</button></div></form></dialog>
+  <dialog id="origin-dialog" aria-labelledby="origin-title"><form id="origin-form" class="origin-form"><div class="dialog-head"><div><div class="eyebrow">Country filter</div><h2 id="origin-title">Country filter</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p class="hint">Popular, new and upcoming rows and the network and studio rows of Discover list only titles made in one of these countries (a title made in several counts if any of them is here). Search, title pages, collections and Get this are never filtered. Trending and top rated rows are not filtered yet.</p><fieldset><legend>Allowed countries</legend><div id="origin-countries" class="pill-row origin-countries" aria-live="polite"></div></fieldset><div class="origin-add"><label>Add a country<input id="origin-add-input" list="origin-country-list" placeholder="Country name or code, e.g. FR" autocomplete="off" spellcheck="false"></label><button id="origin-add" type="button" class="button quiet">Add</button><button id="origin-default" type="button" class="button quiet">Use the default list</button></div><datalist id="origin-country-list"></datalist><p id="origin-error" class="form-error" role="alert"></p><div class="dialog-actions"><button id="origin-off" type="button" class="button danger">Turn filter off</button><button type="button" class="dialog-close button quiet">Cancel</button><button id="origin-save" class="button primary" type="submit">Save</button></div></form></dialog>
   <dialog id="kids-dialog" aria-labelledby="kids-title"><div class="dialog-head"><div><div class="eyebrow">Kids mode</div><h2 id="kids-title">Kids</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><div class="kids-tabs" role="tablist" aria-label="Kids mode"><button type="button" role="tab" id="kids-tab-profiles" data-kids-tab="profiles" aria-controls="kids-profiles-form" aria-selected="true" class="active">Profiles</button><button type="button" role="tab" id="kids-tab-status" data-kids-tab="status" aria-controls="kids-status-panel" aria-selected="false">Status</button><button type="button" role="tab" id="kids-tab-devices" data-kids-tab="devices" aria-controls="kids-devices-panel" aria-selected="false">Devices</button></div><p id="kids-state" class="hint"></p><form id="kids-profiles-form" role="tabpanel" aria-labelledby="kids-tab-profiles"><p class="hint">On a device bound to Kids mode, while it is on, only these profiles are listed and can sign in. A kids profile is a member of this household, is never a Jellyfin administrator, and is a kids profile of one household only. Kids profiles get no Get this, search or Discover in the app.</p><fieldset><legend>Kids profiles</legend><div id="kids-profile-options" class="check-list"></div></fieldset><p id="kids-error" class="form-error" role="alert"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Close</button><button class="button primary" type="submit">Save profiles</button></div></form><section id="kids-devices-panel" role="tabpanel" aria-labelledby="kids-tab-devices" hidden><h3 class="kids-heading">Bound devices</h3><div id="kids-bound-list" class="kids-list"></div><h3 class="kids-heading">Recently used devices</h3><p class="hint">Devices a member of this household used recently. Binding one signs out a grown-up's session on it.</p><div id="kids-recent-list" class="kids-list"></div><p id="kids-device-error" class="form-error" role="alert"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Close</button><button id="kids-recent-refresh" type="button" class="button quiet">Refresh devices</button></div></section><section id="kids-status-panel" role="tabpanel" aria-labelledby="kids-tab-status" hidden></section></dialog>
   <dialog id="user-dialog"><form id="user-form"><div class="dialog-head"><div><div class="eyebrow">Household member</div><h2>Create Jellyfin user</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><label>Username<input id="new-username" name="new-username" maxlength="128" autocomplete="off" required></label><label>Password · optional<input id="new-password" name="new-password" type="password" maxlength="256" autocomplete="new-password"></label><label>Confirm password<input id="confirm-password" name="confirm-password" type="password" maxlength="256" autocomplete="new-password"></label><p class="hint">Leave both password fields blank to create a passwordless Jellyfin account. Anyone who can reach Jellyfin and knows the username can sign in to it. It is also automatically marked, so anyone who can reach this group's household address can pick its profile, with no username.</p><label>Household or access group<select id="new-user-group" required></select></label><label class="check"><input id="import-to-seerr" type="checkbox"><span><strong>Import into Seerr</strong><small id="seerr-import-help">Link this Jellyfin identity so the user can own requests.</small></span></label><p class="hint">This creates a real non-administrator Jellyfin account and adds it to the selected group. <span id="seerr-defaults-hint">Seerr gives imported users its defaults for new users.</span> <button id="seerr-defaults-link" type="button" class="link-button">Change Seerr defaults</button></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Create user</button></div></form></dialog>
   <dialog id="access-dialog"><form id="access-form"><div class="dialog-head"><div><div class="eyebrow">Grant access</div><h2>Shared groups</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="access-item" class="dialog-item"></p><fieldset><legend>Groups with access</legend><div id="group-options" class="check-list"></div></fieldset><input id="access-item-id" type="hidden"><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Preview changes</button></div></form></dialog>
@@ -151,7 +154,7 @@ body{background:radial-gradient(circle at 14% 4%,rgba(170,92,195,.2) 0,transpare
 .version-alert{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0 0 18px;padding:13px 16px;border:1px solid rgba(255,109,118,.5);border-radius:11px;background:rgba(255,109,118,.09);color:#ffc7cb;font-size:13px}.version-alert strong{display:block;color:#ffdfe1;margin-bottom:3px}.version-alert p{margin:0}.version-alert.confirmed{border-color:rgba(246,185,77,.45);background:rgba(246,185,77,.09);color:#ffe0a7}.version-alert.confirmed strong{color:#ffe9c2}
 .notice{margin:0 0 18px;padding:11px 15px;border:1px solid rgba(246,185,77,.45);border-radius:10px;background:rgba(246,185,77,.09);color:#ffe0a7;font-size:13px}
 .setup-shell{max-width:820px}.setup-card{padding:30px;margin:24px 0}.setup-card h1{font-size:40px;line-height:1.05;margin:0 0 12px}.setup-card h2{margin:0 0 8px;font-size:22px}.setup-card p{color:var(--muted)}.setup-card code{font:12px ui-monospace,SFMono-Regular,monospace;color:#c6d1dd;overflow-wrap:anywhere}.setup-form{display:grid;gap:14px;max-width:560px}.setup-form label{display:grid;gap:8px;color:#c6d1dd;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.08em}.setup-form label.check{display:flex;text-transform:none;letter-spacing:0}.setup-state{font-size:13px}.setup-state.done{color:var(--green)!important}.setup-summary{margin:28px 0 0;color:var(--muted)}
-.address-warning{color:var(--amber);font-size:13px}.household-route .address-warning{color:var(--amber);font-size:11px;text-transform:none}.address-form textarea{width:100%;min-height:96px;color:var(--text);background:#080e17;border:1px solid var(--line);border-radius:10px;padding:12px 14px;font:13px ui-monospace,SFMono-Regular,monospace;resize:vertical}.address-form .legacy{color:var(--muted);font-size:12px}
+.address-warning{color:var(--amber);font-size:13px}.household-route .address-warning{color:var(--amber);font-size:11px;text-transform:none}.address-form textarea{width:100%;min-height:96px;color:var(--text);background:#080e17;border:1px solid var(--line);border-radius:10px;padding:12px 14px;font:13px ui-monospace,SFMono-Regular,monospace;resize:vertical}.address-form .legacy{color:var(--muted);font-size:12px}.origin-countries{min-height:28px}.origin-countries .pill{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:4px 4px 4px 9px}.origin-countries .pill button{border:0;background:transparent;color:inherit;cursor:pointer;padding:0 5px;font-size:14px;line-height:1}.origin-add{display:flex;gap:9px;align-items:flex-end;flex-wrap:wrap}.origin-add label{flex:1 1 220px;display:grid;gap:8px;color:#c6d1dd;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.08em}
 @media(max-width:620px){.setup-card{padding:22px 18px}.setup-card h1{font-size:32px}}
 .login-wrap{grid-template-columns:minmax(0,600px)}.login-card h1{font-size:clamp(34px,5vw,48px)}
 .self-check{padding:24px;margin-top:36px}.self-check h2{margin:0 0 8px;font-size:22px}.self-check>p{color:var(--muted);font-size:13px;margin:0 0 16px}.self-check-results p{margin:12px 0 0;font-size:13px}.self-check-results .self-check-error{color:#ffc7cb}.self-check-detail,.toast-detail{display:block;margin-top:4px;color:var(--muted);font:11px ui-monospace,SFMono-Regular,monospace;overflow-wrap:anywhere}.toast-text{display:block}
@@ -171,8 +174,11 @@ body{background:radial-gradient(circle at 14% 4%,rgba(170,92,195,.2) 0,transpare
 export const ADMIN_APP_JS = `
 (() => {
   'use strict';
-  const state = { lastRemovedFormAt: null, jellyfinVersion: null, grants: [], groups: [], users: [], seerrImportAvailable: false, catalog: [], catalogSyncedAt: null, recentRequests: [], recentRequestsUnavailable: false, selectedItems: new Set(), catalogPage: 1, catalogPageSize: 25, activeTab: 'dashboard', appRequests: [], heldTitles: [], requestsLoaded: false, requestsUnavailable: '', requestsOff: false, pendingAction: null, pendingRelease: null, addressGroup: null, kidsGroup: null, kids: null, seerrPermissions: null, seerrPermissionsError: '', seerrPermissionsOff: false };
+  const state = { lastRemovedFormAt: null, jellyfinVersion: null, grants: [], groups: [], users: [], seerrImportAvailable: false, catalog: [], catalogSyncedAt: null, recentRequests: [], recentRequestsUnavailable: false, selectedItems: new Set(), catalogPage: 1, catalogPageSize: 25, activeTab: 'dashboard', appRequests: [], heldTitles: [], requestsLoaded: false, requestsUnavailable: '', requestsOff: false, pendingAction: null, pendingRelease: null, addressGroup: null, originGroup: null, originCountries: [], kidsGroup: null, kids: null, seerrPermissions: null, seerrPermissionsError: '', seerrPermissionsOff: false };
   const byId = (id) => document.getElementById(id);
+  // The country filter's picker starts with these when it is turned on (src/origin-filter.ts), and offers these codes.
+  const DEFAULT_ORIGIN_COUNTRIES = ${JSON.stringify([...DEFAULT_ALLOWED_ORIGIN_COUNTRIES])};
+  const ORIGIN_COUNTRY_CODES = ${JSON.stringify([...ISO_COUNTRY_CODES])};
   const loginView = byId('login-view');
   const appView = byId('app-view');
   const toastNode = byId('toast');
@@ -684,7 +690,128 @@ export const ADMIN_APP_JS = `
         switches.append(node('label', lockedBy ? { class: 'check', title: lockedText } : { class: 'check' }, [input, node('span', {}, [node('strong', { text: label })].concat(lockedBy ? [node('small', { class: 'meta', text: lockedText })] : []))]));
       });
       if (group.kids) switches.append(kidsSwitch(group));
+      if (Array.isArray(group.originCountries)) switches.append(originSwitch(group));
       list.append(node('article', { class: 'group-card' }, [node('div', { class: 'mono', text: group.id }), node('h3', { text: group.name }), node('p', { text: group.userIds.map(userName).join(', ') || 'No users in this group' }), route, switches, node('footer', {}, [node('span', { text: group.userIds.length + ' member' + (group.userIds.length === 1 ? '' : 's') }), node('div', { class: 'card-actions' }, [addUser, editAddresses, kidsRestrictions].concat(kidsButton ? [kidsButton] : [], [edit, remove]))])]));
+    });
+  }
+
+  // The country filter for Discover rows: PUT /v1/groups/<id>/origin-filter with the allowed countries, or none for off.
+  function countryName(code) {
+    try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(code) || code; } catch { return code; }
+  }
+
+  function originSummary(countries) {
+    return countries.length ? countries.join(', ') : 'Off · Discover rows show titles from every country';
+  }
+
+  function originSwitch(group) {
+    const input = node('input', { type: 'checkbox' });
+    input.setAttribute('role', 'switch');
+    input.setAttribute('aria-label', 'Country filter');
+    input.checked = group.originCountries.length > 0;
+    const edit = node('button', { type: 'button', class: 'button quiet compact', text: 'Countries…' });
+    edit.dataset.origin = 'edit';
+    edit.hidden = !input.checked;
+    edit.addEventListener('click', (event) => { event.preventDefault(); openOrigin(group); });
+    input.addEventListener('change', async () => {
+      if (input.checked) {
+        // Turned on in the dialog, once countries are saved; until then the switch shows what is saved.
+        input.checked = group.originCountries.length > 0;
+        openOrigin(group);
+        return;
+      }
+      input.disabled = true;
+      try {
+        await saveOriginCountries(group, []);
+        toast('Country filter off');
+      } catch (error) { input.checked = group.originCountries.length > 0; if (!error.stale) toast(error.message, true, error.detail); }
+      finally { input.disabled = false; }
+    });
+    return node('label', { class: 'check' }, [input, node('span', {}, [node('strong', { text: 'Country filter' }), node('small', { class: 'meta', text: originSummary(group.originCountries) })]), edit]);
+  }
+
+  async function saveOriginCountries(group, countries) {
+    const result = await api('/v1/groups/' + encodeURIComponent(group.id) + '/origin-filter', { method: 'PUT', body: JSON.stringify({ countries }) });
+    group.originCountries = result.originCountries;
+    renderGroups();
+    return result;
+  }
+
+  function openOrigin(group) {
+    state.originGroup = group.id;
+    // Off: the picker starts with the default list, which the administrator can change before saving.
+    state.originCountries = group.originCountries.length ? group.originCountries.slice() : DEFAULT_ORIGIN_COUNTRIES.slice();
+    byId('origin-title').textContent = group.name + ' · Country filter';
+    byId('origin-off').hidden = group.originCountries.length === 0;
+    byId('origin-save').textContent = group.originCountries.length ? 'Save countries' : 'Turn filter on';
+    byId('origin-add-input').value = '';
+    byId('origin-error').textContent = '';
+    const list = byId('origin-country-list');
+    if (!list.children.length) list.replaceChildren(...ORIGIN_COUNTRY_CODES.map((code) => node('option', { value: countryName(code) + ' (' + code + ')' })));
+    renderOriginCountries();
+    byId('origin-dialog').showModal();
+  }
+
+  function renderOriginCountries() {
+    const container = byId('origin-countries');
+    container.replaceChildren();
+    if (!state.originCountries.length) { container.append(node('span', { class: 'meta', text: 'No countries yet: add at least one.' })); return; }
+    state.originCountries.forEach((code) => {
+      const remove = node('button', { type: 'button', text: '×', 'aria-label': 'Remove ' + countryName(code) });
+      remove.addEventListener('click', () => { state.originCountries = state.originCountries.filter((entry) => entry !== code); renderOriginCountries(); });
+      const pill = node('span', { class: 'pill', title: countryName(code) }, [node('span', { text: code + ' · ' + countryName(code) }), remove]);
+      pill.dataset.country = code;
+      container.append(pill);
+    });
+  }
+
+  // A code ("fr"), a picked entry ("France (FR)") or a country's English name ("france").
+  function parseCountry(text) {
+    const value = text.trim();
+    const picked = /\\(([A-Za-z]{2})\\)$/.exec(value);
+    const code = (picked ? picked[1] : value).toUpperCase();
+    if (ORIGIN_COUNTRY_CODES.includes(code)) return code;
+    return ORIGIN_COUNTRY_CODES.find((entry) => countryName(entry).toLowerCase() === value.toLowerCase()) || null;
+  }
+
+  function addOriginCountry() {
+    const input = byId('origin-add-input');
+    if (!input.value.trim()) return;
+    const code = parseCountry(input.value);
+    if (!code) { byId('origin-error').textContent = 'Not a country JellyPass knows: pick one from the list, or type its two-letter code.'; return; }
+    byId('origin-error').textContent = '';
+    if (!state.originCountries.includes(code)) state.originCountries.push(code);
+    input.value = '';
+    renderOriginCountries();
+  }
+
+  async function saveOrigin(event) {
+    event.preventDefault();
+    const group = state.groups.find((entry) => entry.id === state.originGroup);
+    if (!group) return;
+    if (!state.originCountries.length) { byId('origin-error').textContent = 'Add at least one country, or turn the filter off.'; return; }
+    await busy(async (live) => {
+      try {
+        await saveOriginCountries(group, state.originCountries);
+      } catch (error) {
+        if (error.stale) throw error;
+        byId('origin-error').textContent = error.message;
+        return;
+      }
+      live();
+      byId('origin-dialog').close();
+      toast('Country filter on: ' + group.originCountries.join(', '));
+    });
+  }
+
+  async function turnOriginOff() {
+    const group = state.groups.find((entry) => entry.id === state.originGroup);
+    if (!group) return;
+    await busy(async (live) => {
+      await saveOriginCountries(group, []);
+      live();
+      byId('origin-dialog').close();
+      toast('Country filter off');
     });
   }
 
@@ -1867,6 +1994,11 @@ export const ADMIN_APP_JS = `
   byId('address-aliases').addEventListener('input', updateAddressWarning);
   byId('address-form').addEventListener('submit', saveAddresses);
   byId('address-remove').addEventListener('click', removeAddresses);
+  byId('origin-form').addEventListener('submit', saveOrigin);
+  byId('origin-add').addEventListener('click', addOriginCountry);
+  byId('origin-add-input').addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); addOriginCountry(); } });
+  byId('origin-default').addEventListener('click', () => { state.originCountries = DEFAULT_ORIGIN_COUNTRIES.slice(); byId('origin-error').textContent = ''; renderOriginCountries(); });
+  byId('origin-off').addEventListener('click', turnOriginOff);
   byId('kids-profiles-form').addEventListener('submit', saveKidsProfiles);
   byId('kids-recent-refresh').addEventListener('click', loadRecentDevices);
   document.querySelectorAll('[data-kids-tab]').forEach((button) => button.addEventListener('click', () => showKidsTab(button.dataset.kidsTab)));

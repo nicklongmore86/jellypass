@@ -21,6 +21,22 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Household country filter for Discover rows (step 1).** An administrator can
+  turn on, per household, a list of allowed countries of origin: the popular,
+  upcoming, new and network/studio rows then list only titles made in one of
+  those countries (TMDB `with_origin_country`; a co-production counts if any of
+  its countries is allowed). **Off by default: nothing changes until an admin
+  turns it on.** Turning it on in the admin page pre-fills the picker with the
+  default list `DEFAULT_ALLOWED_ORIGIN_COUNTRIES` (US, GB, CA, AU, IE, NZ),
+  which the admin can change. Search, title pages, deep links, collections and
+  "Get this" are never filtered; trending and top-rated rows are not filtered
+  yet. New admin endpoint `PUT /v1/groups/{id}/origin-filter`; `GET /v1/groups`
+  lists `originCountries`. State stays schema 9 (new optional
+  `householdOriginFilters` map, which earlier builds keep without reading); the
+  household app API is unchanged (`apiVersion` 7).
+
 ## [4.7.0] - 2026-12-15
 
 This is a minor release adding opt-in **Kids mode** to the gateway and
