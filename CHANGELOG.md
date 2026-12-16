@@ -47,7 +47,8 @@ listed at the top of the release notes.
   left with fewer than 10 titles is filled from at most 2 more TMDB pages while
   it stays at 20 titles or fewer; `nextPage` then skips to the first TMDB page
   not shown, so no title repeats. Households without a filter make exactly the
-  same TMDB calls as before. No app API or client change.
+  same TMDB calls as before. The admin page's Country filter dialog now says
+  every Discover row is filtered. No app API or client change.
 
 ## [4.7.0] - 2026-12-15
 
