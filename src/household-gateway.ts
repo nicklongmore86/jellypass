@@ -1739,7 +1739,10 @@ function userScopedIds(route: string, query: URLSearchParams): string[] {
   const ids: string[] = [];
   if (root === 'users' && second !== undefined && !USER_FIXED_ROUTES.has(route)) ids.push(second);
   if (root === 'sessions' && third === 'user' && fourth !== undefined) ids.push(fourth);
-  // /JellyfinEnhanced/item-stats/{userId}/{itemId}, which the plugin answers an administrator for any user.
+  // /JellyfinEnhanced/item-stats/{userId}/{itemId}, which the plugin answers an administrator for any user. The order is
+  // the plugin's in every release with the route, from 12.10.0.0 (89a3d972) to 12.19.0.0 (d069c382), where it is
+  // Controllers/JellyfinEnhancedController.cs:11290; were it ever the other way round, the item's ID would not be the
+  // caller's, so the request would be refused.
   if (root === 'jellyfinenhanced' && second === 'item-stats' && third !== undefined) ids.push(third);
   for (const [name, value] of jellyfinQueryPairs(query)) if (value && USER_ID_PARAMETERS.has(name.toLowerCase())) ids.push(value);
   return [...new Set(ids)];
