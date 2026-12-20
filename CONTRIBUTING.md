@@ -51,6 +51,79 @@ and checks that the acting-user Seerr client never runs a call as Seerr's
 owner. CI runs it too; run it before opening a pull request that touches
 `src/seerr.ts` or `src/seerr-users.ts`.
 
+## Local CI
+
+`pnpm ci:local` runs the checks GitHub Actions runs on a pull request, on your
+own machine, in a throwaway checkout of one commit:
+
+```sh
+pnpm ci:local 123            # the head of pull request 123
+pnpm ci:local <full-sha>     # any commit this clone has
+pnpm ci:local 123 --post     # also post local/<job> commit statuses to GitHub
+```
+
+**Only run commits you trust.** Jobs run that commit's code with your own
+privileges, Docker access included. The fresh `HOME` and short environment keep
+your settings out of the way; they are not a sandbox. Pull requests from forks
+are refused.
+
+| Job | Runs |
+| --- | --- |
+| `test` | `pnpm install --frozen-lockfile`, `pnpm check`, `pnpm test`, `pnpm build`, `docker build .` |
+| `jellyfin-integration` | `pnpm test:real`, on every image in `scripts/jellyfin-versions.json` |
+| `seerr-integration` | `pnpm test:seerr` |
+| `mobile-check` | In `mobile/`: install from its own lockfile, `pnpm typecheck`, `pnpm lint`, `pnpm test` |
+
+The jobs run one after the other, each with a 15-minute limit. A failure does
+not stop the later jobs, and the command exits non-zero if any job failed. Logs
+are kept in `.local-ci/`, which Git ignores.
+
+You need Linux, Git, Node.js and the pnpm version in `package.json`, Docker with
+BuildKit on its default socket, `bash`, `curl`, internet access, and 5 GiB free
+on the temporary, log and pnpm store filesystems, plus room for the Jellyfin and
+Seerr images. A pull request number or `--post` also needs a signed-in `gh`. CI
+uses Node.js 22; local CI uses the version you start it with.
+
+The integration jobs start their own containers, on free ports. Those
+containers and the built image are removed after each step; the pulled Jellyfin
+and Seerr images and Docker's build cache stay for the next run. If you interrupt
+a run during a Docker step, Docker may still finish creating a container or image
+after the cleanup. List any leftovers, and remove them once no run is active:
+
+```sh
+docker ps --all --filter label=jellypass-local-ci
+docker image ls jellypass-local-ci
+```
+
+Not run: the mobile release and store screenshot workflows, and publishing the
+container image and GitHub release. They need secrets, a macOS runner or a
+release tag. `mobile-check` runs for every commit, though GitHub runs it only
+when certain paths change. The private identifier guard skips, as it does in CI
+without a deny-list.
+
+### Recover an abandoned lock
+
+One run at a time is allowed per clone and its worktrees. If a run is killed
+outright, its lock stays, and the next run prints the lock's path and owner:
+
+1. If the owner's `pid` is still running with the same `startTime` (field 22 of
+   `/proc/<pid>/stat`) and `bootId` (`/proc/sys/kernel/random/boot_id`), wait.
+2. If `jobGroup` is set and still belongs to that run (`jobGroupStartTime`), stop
+   that process group.
+3. If `temp` is null, nothing was created: delete the lock directory and start the
+   run again. Otherwise remove the run's containers and image. `<run>` is the last
+   part of `temp`:
+
+   ```sh
+   docker ps --all --filter label=jellypass-local-ci=<run>
+   docker rm --force --volumes <the containers listed>
+   docker image rm jellypass-local-ci:<run>
+   ```
+
+4. Delete `<temp>/checkout`, run `git worktree remove <temp>/checkout`, then
+   delete `temp` and the lock directory.
+5. Run the recorded `sha` again, with `--post` if `post` was true.
+
 ## Pull requests
 
 1. Fork the repository and create a focused branch from `main`.
