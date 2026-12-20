@@ -105,8 +105,13 @@ which would show members other households' requests and let them request in
 Seerr past the household app's checks, and its reviews
 (`/JellyfinEnhanced/reviews` and below) and lookup by provider ID
 (`/JellyfinEnhanced/items/by-providers`), which would show members other
-users' reviews and titles they may not see; the plugin's other features keep
-working. All of these are answered by JellyPass alike for anyone, never reach
+users' reviews and titles they may not see, and its activity feed
+(`/JellyfinEnhanced/activity`) and active streams
+(`/JellyfinEnhanced/active-streams/sessions`, also left out of the plugin's
+startup answer), which show what other households' users watch when the plugin's
+own settings allow it; the plugin's other features keep working. The plugin shows
+the activity feed and active streams as failed to load there, so turn them off in
+it if you do not use them on the main Jellyfin site. All of these are answered by JellyPass alike for anyone, never reach
 Jellyfin (WebSocket upgrades included), are never cached (`Cache-Control:
 no-store`), and are matched as Jellyfin routes them: in any case,
 percent-encoded or not, with trailing slashes, and under Jellyfin's legacy

@@ -9,7 +9,7 @@ import { afterEach, describe, it } from 'node:test';
 import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { makeServers } from '../dist/server.js';
 import { GrantStore } from '../dist/store.js';
-import { ALICE, ANN, BOB, HOST_A, ITEMS, get, startApp, world } from './support/household-app.mjs';
+import { ALICE, ANN, BOB, HOST_A, ITEMS, JELLYFIN_ADMIN, get, startApp, world } from './support/household-app.mjs';
 import { makeTempDir } from './support/temp-dir.mjs';
 
 /** What would have ended a JellyPass process: nothing here may ever be in it. */
@@ -298,5 +298,68 @@ describe('the user objects a household host answers with', { timeout: 60_000 }, 
         assert.match(answer.text, /^\{"error":"[a-z_]+"\}$/, name);
       }
     }
+  });
+});
+
+// What these answer of other users is up to the plugin's own settings, which JellyPass cannot check.
+describe('the Jellyfin Enhanced routes that can tell of other users, on a household host', { timeout: 60_000 }, () => {
+  const ITEM = '55550000555500005555000055550000';
+  const REFUSED = ['/JellyfinEnhanced/active-streams/sessions', '/jellyfinenhanced/ACTIVE-STREAMS/sessions/', '/emby/JellyfinEnhanced/%61ctivity', '/JellyfinEnhanced/activity?limit=50'];
+  const plugin = (body, status = 200) => ({
+    relayedAnswer(request, response, route) {
+      if (!route.startsWith('/jellyfinenhanced/')) return false;
+      response.writeHead(status, { 'Content-Type': 'application/json' }).end(typeof body === 'string' ? body : JSON.stringify(body));
+      return true;
+    },
+  });
+  const relayed = (app) => app.jellyfin.requests.filter((request) => request.headers['x-forwarded-host'] && /jellyfinenhanced/i.test(request.pathname));
+  const sessions = [{ UserId: BOB, UserName: 'Bob', DeviceName: 'Bob\'s TV', NowPlayingItem: { Id: ITEM, Name: 'Private title' } }];
+
+  it('are refused as the plugin\'s other refused routes are, without asking Jellyfin', async (t) => {
+    const app = await startApp(t, Object.assign(world(), plugin({ items: sessions })));
+    for (const path of REFUSED) {
+      for (const user of [null, ALICE]) {
+        const answer = await app.get(path, { user });
+        assert.deepEqual([answer.status, answer.text, answer.headers['cache-control']], [404, '{"error":"not_found"}', 'no-store'], path);
+      }
+    }
+    assert.deepEqual(relayed(app), []);
+  });
+
+  it('are relayed once the administrator adds them', async (t) => {
+    const app = await startApp(t, Object.assign(world(), plugin({ items: [] })), { pluginRoutes: ['/jellyfinenhanced/activity'] });
+    assert.equal((await app.get('/JellyfinEnhanced/activity?limit=50')).status, 200);
+    assert.equal((await app.get('/JellyfinEnhanced/active-streams/sessions')).status, 404);
+  });
+
+  it('give the statistics of an item for the caller alone', async (t) => {
+    const app = await startApp(t, Object.assign(world(), plugin({ success: true, progress: 40 })));
+    const dashed = ALICE.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+    for (const id of [ALICE, ALICE.toUpperCase(), dashed]) {
+      const answer = await app.get(`/JellyfinEnhanced/item-stats/${id}/${ITEM}?mediaSourceId=${ITEM}`);
+      assert.deepEqual([answer.status, answer.json().progress], [200, 40], id);
+    }
+    const before = relayed(app).length;
+    for (const path of [`${ANN}/${ITEM}`, `${BOB}/${ITEM}`, `${JELLYFIN_ADMIN}/${ITEM}`, `${ITEM}/${ALICE}`, `${ALICE}/${ITEM}?userId=${BOB}`]) {
+      const answer = await app.get(`/JellyfinEnhanced/item-stats/${path}`);
+      assert.deepEqual([answer.status, answer.text], [404, '{"error":"item_not_found"}'], path);
+    }
+    assert.equal(relayed(app).length, before);
+  });
+
+  it('do not reach a member in the plugin\'s startup answer either, the rest of which is kept', async (t) => {
+    for (const [prefetched, name] of [['Prefetched', 'ActiveStreamSessions'], ['prefetched', 'activeStreamSessions']]) {
+      const payload = { Version: '12.19.0.0', UserId: ALICE, PublicConfig: { ActiveStreamsEnabled: true }, PrivateConfig: null, [prefetched]: { SpoilerBlurSeries: { a: [1] }, [name]: sessions, TagStripRevision: 'none' } };
+      const app = await startApp(t, Object.assign(world(), plugin(payload)));
+      for (const path of ['/JellyfinEnhanced/bootstrap?_=1', '/emby/jellyfinenhanced/BOOTSTRAP/']) {
+        const answer = await app.get(path);
+        assert.deepEqual([answer.status, answer.json()], [200, { ...payload, [prefetched]: { ...payload[prefetched], [name]: null } }], path);
+      }
+    }
+    // A version before that part of it was added.
+    const older = { Version: '12.0.0.0', UserId: ALICE, PublicConfig: {} };
+    assert.deepEqual((await (await startApp(t, Object.assign(world(), plugin(older)))).get('/JellyfinEnhanced/bootstrap')).json(), older);
+    const unreadable = await (await startApp(t, Object.assign(world(), plugin(JSON.stringify({ Prefetched: { ActiveStreamSessions: sessions } }).slice(0, -1))))).get('/JellyfinEnhanced/bootstrap');
+    assert.deepEqual([unreadable.status, unreadable.text.includes('Bob')], [502, false]);
   });
 });

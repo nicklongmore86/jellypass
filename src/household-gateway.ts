@@ -30,6 +30,8 @@ const AUTHENTICATE_BY_ID_ROUTE = /^\/users\/([^/]+)\/authenticate$/;
 const LOGOUT_PATH = '/sessions/logout';
 const FORGOT_PASSWORD_PATHS = new Set(['/users/forgotpassword', '/users/forgotpassword/pin']);
 const MAX_TRANSFORMED_JSON_BYTES = 2 * 1024 * 1024;
+/** What the Jellyfin Enhanced plugin's script loads first (a {@link jellyfinRoute}). */
+const ENHANCED_BOOTSTRAP_ROUTE = '/jellyfinenhanced/bootstrap';
 /**
  * What the profile picker is told of a user, who need not be signed in to ask: enough to show the profile, its picture
  * and whether to ask for a password (the three HasPassword fields are required of 10.11's user object).
@@ -359,6 +361,10 @@ export class HouseholdGateway {
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('a user must be an object');
         return withoutManagedTags(value);
       }, { failClosed: true });
+      return;
+    }
+    if (request.method === 'GET' && route === ENHANCED_BOOTSTRAP_ROUTE) {
+      await this.#proxyJson(request, response, 'invalid_jellyfin_response', withoutActiveStreams, { failClosed: true });
       return;
     }
     await this.#proxy(request, response);
@@ -1698,6 +1704,8 @@ function userScopedIds(route: string, query: URLSearchParams): string[] {
   const ids: string[] = [];
   if (root === 'users' && second !== undefined && !USER_FIXED_ROUTES.has(route)) ids.push(second);
   if (root === 'sessions' && third === 'user' && fourth !== undefined) ids.push(fourth);
+  // /JellyfinEnhanced/item-stats/{userId}/{itemId}, which the plugin answers an administrator for any user.
+  if (root === 'jellyfinenhanced' && second === 'item-stats' && third !== undefined) ids.push(third);
   for (const [name, value] of jellyfinQueryPairs(query)) if (value && USER_ID_PARAMETERS.has(name.toLowerCase())) ids.push(value);
   return [...new Set(ids)];
 }
@@ -2101,6 +2109,18 @@ function withoutManagedTags(value: unknown): unknown {
   if (Array.isArray(value)) return value.filter((entry) => !(typeof entry === 'string' && entry.trim().toLowerCase().startsWith(TAG_PREFIX))).map(withoutManagedTags);
   if (!value || typeof value !== 'object') return value;
   return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, withoutManagedTags(entry)]));
+}
+
+/**
+ * Jellyfin Enhanced's startup answer without its copy of the plugin's active streams, which lists what every user is
+ * playing when a setting of the plugin's lets everyone see it. The plugin itself sends null there when the caller may
+ * not, and its script then asks the active streams route, which household hosts do not relay.
+ */
+function withoutActiveStreams(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('the startup answer must be an object');
+  return Object.fromEntries(Object.entries(value).map(([name, part]) => [name, name.toLowerCase() === 'prefetched' && part && typeof part === 'object'
+    ? Object.fromEntries(Object.entries(part).map(([key, entry]) => [key, key.toLowerCase() === 'activestreamsessions' ? null : entry]))
+    : part]));
 }
 
 function sanitizedHeaders(headers: IncomingHttpHeaders, contentLength: number): IncomingHttpHeaders {

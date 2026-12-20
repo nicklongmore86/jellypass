@@ -884,6 +884,8 @@ HOUSEHOLD_PLUGIN_ROUTES=/exampleplugin/status,/exampleplugin/config
 
 Only exact lowercase paths are accepted, without wildcards, query strings, encodings, dot segments or legacy prefixes. Restart after changing configuration. Existing explicit gateway refusals and household scope checks still apply. Elevated/admin namespaces and historically refused plugin endpoints cannot be re-enabled by this option. Added paths are logged as a warning at startup. **Warning:** plugin endpoints can disclose other households' names, requests, media or API keys. Audit each response and its authorization before exposing it; allowing a plugin route accepts responsibility for its privacy behavior. Prefer adding a reviewed, tested entry to the table for wider support. Jellyfin Enhanced's existing `public-config` remains byte-identical.
 
+Jellyfin Enhanced's `/jellyfinenhanced/activity` and `/jellyfinenhanced/active-streams/sessions` are refused unless you add them here. Either one shows every household's members what users of other households watch, unless the plugin's own settings keep that to administrators (`ActiveStreamsAllUsers` off) or to each user's own activity (`ActivityFeedOwnOnlyForNonAdmins` on). JellyPass cannot check those settings.
+
 ### Backup and restore
 
 The state file is the only JellyPass application data that must persist. It

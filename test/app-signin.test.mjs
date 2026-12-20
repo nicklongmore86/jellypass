@@ -1152,7 +1152,7 @@ describe('Jellyfin Enhanced Seerr, reviews and provider lookup routes on a house
     '/JellyfinEnhancedX/reviews/movie/603',
     '/JellyfinEnhanced/items',
     '/JellyfinEnhanced/items/by-providersx',
-    '/JellyfinEnhanced/item-stats/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef',
+    `/JellyfinEnhanced/item-stats/${ALICE}/0123456789abcdef0123456789abcdef`,
     '/JellyfinEnhanced/activity',
     '/JellyfinEnhanced/active-streams/sessions',
     '/JellyfinEnhanced/translate',
@@ -1236,9 +1236,8 @@ describe('Jellyfin Enhanced Seerr, reviews and provider lookup routes on a house
       '/JellyfinEnhanced/locales/en.json', '/JellyfinEnhanced/tag-styles', '/JellyfinEnhanced/tmdb/movie/603',
       '/JellyfinEnhanced/tmdb/search/movie', '/JellyfinEnhanced/tmdb/genre/movie/list', '/JellyfinEnhanced/tmdb/validate',
       '/JellyfinEnhanced/watch-providers', '/JellyfinEnhanced/anilist/reviews', '/JellyfinEnhanced/items',
-      '/JellyfinEnhanced/item-stats/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef',
-      '/JellyfinEnhanced/activity', '/JellyfinEnhanced/active-streams/sessions', '/JellyfinEnhanced/translate',
-      '/JellyfinEnhanced/translate/languages',
+      `/JellyfinEnhanced/item-stats/${ALICE}/0123456789abcdef0123456789abcdef`,
+      '/JellyfinEnhanced/translate', '/JellyfinEnhanced/translate/languages',
     ]);
     for (const path of NOT_SEERR) {
       for (const spelling of [path, path.toLowerCase(), `/emby${path}/`]) {
