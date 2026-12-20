@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile, mkdir, writeFile } from 'node:fs/promises';
+import { readFile, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -223,4 +223,16 @@ test('an interrupted container job leaves no container behind', { timeout: 15_00
   assert.match(run.output(), /^jellyfin-integration: failure \(Interrupted\)/m);
   assert.ok((await readFile(join(run.dir, 'docker'), 'utf8')).includes('rm --force --volumes c1'));
   assert.ok(!(await readdir(run.dir)).includes('container'));
+});
+
+test('the CLI rejects an invalid target when invoked through a symlink', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'local-ci-symlink-test-'));
+  t.after(() => rm(dir, { recursive: true }));
+  const entry = join(dir, 'local-ci.mjs');
+  await symlink(new URL('../scripts/local-ci.mjs', import.meta.url), entry);
+  const child = spawn(process.execPath, [entry, 'not-a-target'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let error = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk) => { error += chunk; });
+  assert.deepEqual(await once(child, 'close'), [1, null]);
+  assert.match(error, /Usage:/);
 });
