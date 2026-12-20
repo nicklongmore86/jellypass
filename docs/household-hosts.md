@@ -148,6 +148,13 @@ routes are relayed unchanged. Jellyfin 10.11.3 itself fails a first share by
 path (`500`) and keeps a share removed by path (`204`); sharing through the
 playlist body works.
 
+The user objects Jellyfin answers with on a household hostname (sign-in,
+`/Users/Me`, `/Users/{id}`, `/Users` and `/Sessions`) leave out the tags JellyPass
+manages in `Policy.BlockedTags`, as each names a title the user may not see.
+Everything else in them is kept, your own blocked tags included. The profile
+picker's `/Users/Public`, which needs no sign-in, has only each profile's ID, name,
+picture and whether it has a password, and no policy.
+
 A path Jellyfin might read otherwise than JellyPass (an encoded slash or
 backslash, a `.` or `..` segment, a backslash, invalid percent-encoding, a
 control or non-ASCII character, one legacy prefix after another, or

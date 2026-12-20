@@ -708,6 +708,9 @@ export async function createFakeJellyfinForApp(state) {
     requests.push({ method: request.method, path: `${url.pathname}${url.search}`, pathname: url.pathname, headers: request.headers });
     if (down) return send(response, 503, { message: 'down' });
     const route = routePath(url.pathname);
+    // `state.relayedAnswer`, when set, answers a request a household host relayed (JellyPass's own reads are not) if it
+    // returns true.
+    if (request.headers['x-forwarded-host'] && state.relayedAnswer?.(request, response, route)) return undefined;
     // Jellyfin web's files, only in a world that serves them (`state.webPage`, even `{}`); otherwise they are answered like any other path.
     if (state.webPage && (route === '/web' || route === '/web/index.html') && (request.method === 'GET' || request.method === 'HEAD')) return webPage(request, response);
     const webFile = state.webPage ? WEB_FILES[route] : undefined;
@@ -717,6 +720,8 @@ export async function createFakeJellyfinForApp(state) {
       return send(response, 200, Object.entries(state.jellyfinUsers).filter(([, user]) => !user.Policy.IsHidden && !user.Policy.IsDisabled).map(([Id, user]) => ({
         // Jellyfin says so even for an empty password: JellyPass's passwordless marking is what turns it off.
         Id, Name: user.Name, HasPassword: true, HasConfiguredPassword: true,
+        // The whole user object, policy included, as it gives a signed-in caller.
+        ServerId: 'server', LastLoginDate: '2026-01-02T03:04:05Z', Configuration: { PlayDefaultAudioTrack: true }, Policy: user.Policy,
       })));
     }
     if (route === '/branding/configuration' && request.method === 'GET') return send(response, 200, { LoginDisclaimer: '', CustomCss: '', SplashscreenEnabled: false });
@@ -736,7 +741,7 @@ export async function createFakeJellyfinForApp(state) {
         if (!entry || entry[1].Policy.IsDisabled || (state.passwords?.[entry[0]] ?? '') !== body.Pw) return send(response, 401, { message: 'upstream detail that must never be shown' });
         const minted = `signin-token-${entry[0].slice(0, 4)}-${minted_.length + 1}`;
         minted_.push({ token: minted, userId: entry[0], header });
-        return send(response, 200, { User: { Id: entry[0], Name: entry[1].Name }, AccessToken: minted, ServerId: 'server' });
+        return send(response, 200, { User: { Id: entry[0], Name: entry[1].Name, Policy: entry[1].Policy }, AccessToken: minted, ServerId: 'server' });
       });
     }
     // Jellyfin 10.11 still signs anyone in by ID and password here (obsolete, but routed), never asking about households.
@@ -778,7 +783,7 @@ export async function createFakeJellyfinForApp(state) {
       ?? (state.revokedTokens?.includes(token) ? undefined : Object.entries(state.tokens ?? TOKENS).find(([, value]) => value === token)?.[0]);
     const user = userId && state.jellyfinUsers[userId];
     if (!user) return send(response, 401, {});
-    if (url.pathname === '/Users/Me') {
+    if (route === '/users/me') {
       const me = { Id: userId, Name: user.Name, Policy: user.Policy, ServerId: 'server' };
       // `state.holdMe`, when set, holds the answer (decided now) until the promise it returns settles.
       return state.holdMe ? state.holdMe().then(() => send(response, 200, me)) : send(response, 200, me);
@@ -798,6 +803,8 @@ export async function createFakeJellyfinForApp(state) {
     if (request.method === 'GET' && route === '/users') {
       return send(response, 200, Object.entries(state.jellyfinUsers).map(([Id, entry]) => ({ Name: entry.Name, ServerId: 'server', Id, Policy: entry.Policy })));
     }
+    const one = /^\/users\/([0-9a-f]{32})$/.exec(route);
+    if (request.method === 'GET' && one && state.jellyfinUsers[one[1]]) return send(response, 200, { Name: state.jellyfinUsers[one[1]].Name, ServerId: 'server', Id: one[1], Policy: state.jellyfinUsers[one[1]].Policy });
     if (request.method === 'GET' && route === '/sessions') return send(response, 200, state.sessions);
     if (request.method === 'GET' && route === '/syncplay/list') return send(response, 200, state.syncPlayGroups);
     // Like Jellyfin 10.11, anyone may join any group that exists, by its ID in any form Jellyfin parses.

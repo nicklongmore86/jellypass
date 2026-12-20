@@ -1,10 +1,12 @@
 // What a household host does with input meant to make it act otherwise than it checked, or not at all: household names
-// that are also properties every object has, errors while a WebSocket upgrade is handled, queries read two ways.
+// that are also properties every object has, errors while a WebSocket upgrade is handled, queries read two ways, and
+// user objects that name titles the member may not know of.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { makeServers } from '../dist/server.js';
 import { GrantStore } from '../dist/store.js';
 import { ALICE, ANN, BOB, HOST_A, ITEMS, get, startApp, world } from './support/household-app.mjs';
@@ -206,5 +208,95 @@ describe('a query Jellyfin might read otherwise than the checks', { timeout: 60_
     ];
     for (const target of targets) await http(t, app, target);
     assert.deepEqual(relayed(app), targets);
+  });
+});
+
+// A private title's tag names it, and Jellyfin keeps the tags a member is blocked from in their user object.
+describe('the user objects a household host answers with', { timeout: 60_000 }, () => {
+  const TITLE = '55550000555500005555000055550000';
+  const AUTHORIZATION = 'MediaBrowser Client="Test", Device="Test", DeviceId="hardening", Version="1.0"';
+  const blocked = ['violence', `jfa:private:${TITLE}`, 'JFA:Private:66660000666600006666000066660000', 'jfa:privateer', ''];
+  const policy = () => ({ IsAdministrator: false, BlockedTags: [...blocked], AllowedTags: ['family'], EnabledFolders: ['shared'], MaxParentalRating: 12, AccessSchedules: [] });
+  const kept = { ...policy(), BlockedTags: ['violence', 'jfa:privateer', ''] };
+  const start = (t, state = {}) => startApp(t, Object.assign(world({
+    passwords: { [ALICE]: 'alice-pass' },
+    jellyfinUsers: { [ALICE]: { Name: 'Alice', Policy: policy() }, [ANN]: { Name: 'Ann', Policy: policy() } },
+    sessions: [{ Id: 's1', UserId: ALICE, UserName: 'Alice', AdditionalUsers: [{ UserId: ANN, UserName: 'Ann', Policy: policy() }], User: { Id: ALICE, policy: { blockedTags: [...blocked] } } }],
+  }), state));
+  const signIn = (app, headers = {}) => app.post('/Users/AuthenticateByName', { Username: 'Alice', Pw: 'alice-pass' }, { user: null, headers: { Authorization: AUTHORIZATION, ...headers } });
+  const paths = ['/Users/Me', '/emby/users/ME/', `/Users/Me?userId=${ALICE}`, `/Users/${ALICE}`, `/users/${ALICE.toUpperCase()}/`, '/Users', '/Sessions', '/Users/Public'];
+  const named = (answer) => /jfa:private:/i.test(answer.text) || answer.text.includes(TITLE);
+
+  it('leave out JellyPass\'s own tags, and nothing else', async (t) => {
+    const app = await start(t);
+    const signedIn = await signIn(app);
+    assert.equal(signedIn.status, 200);
+    assert.deepEqual(signedIn.json(), { User: { Id: ALICE, Name: 'Alice', Policy: kept }, AccessToken: app.jellyfin.signIns[0].token, ServerId: 'server' });
+    for (const path of paths.slice(0, 5)) assert.deepEqual((await app.get(path)).json().Policy, kept, path);
+    assert.deepEqual((await app.get('/Users')).json().map((user) => user.Policy), [kept, kept]);
+    assert.deepEqual((await app.get('/Sessions')).json(), [{ Id: 's1', UserId: ALICE, UserName: 'Alice', AdditionalUsers: [{ UserId: ANN, UserName: 'Ann', Policy: kept }], User: { Id: ALICE, policy: { blockedTags: kept.BlockedTags } } }]);
+    for (const answer of [signedIn, ...await Promise.all(paths.map((path) => app.get(path)))]) {
+      assert.equal(named(answer), false, answer.text);
+      assert.equal(answer.headers['content-length'], String(answer.body.length));
+    }
+  });
+
+  it('name a profile to someone not signed in, and say no more of it', async (t) => {
+    const app = await start(t);
+    await app.service.setUserPasswordless(ANN, true);
+    for (const user of [null, ALICE]) {
+      assert.deepEqual((await app.get('/Users/Public', { user })).json(), [
+        { Id: ALICE, Name: 'Alice', HasPassword: true, HasConfiguredPassword: true, ServerId: 'server' },
+        { Id: ANN, Name: 'Ann', HasPassword: false, HasConfiguredPassword: false, ServerId: 'server' },
+      ]);
+    }
+  });
+
+  it('are sent whole and unencoded however Jellyfin encodes them, without what described Jellyfin\'s own bytes', async (t) => {
+    for (const [coding, encode] of Object.entries({ gzip: gzipSync, br: brotliCompressSync, deflate: deflateSync, identity: (body) => body })) {
+      const app = await start(t, {
+        relayedAnswer(request, response, route) {
+          if (!route.startsWith('/users')) return false;
+          const user = { Id: ALICE, Name: 'Alice', Policy: policy() };
+          const body = encode(Buffer.from(JSON.stringify(route === '/users/authenticatebyname' ? { User: user, AccessToken: 'minted' } : ['/users', '/users/public'].includes(route) ? [user] : user)));
+          response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': coding, 'Content-Length': body.length, ETag: '"theirs"', 'Content-MD5': 'x', Digest: 'x', 'Accept-Ranges': 'bytes' }).end(body);
+          return true;
+        },
+      });
+      for (const answer of [await signIn(app), ...await Promise.all(paths.filter((path) => path !== '/Sessions').map((path) => app.get(path, { headers: { 'Accept-Encoding': 'gzip, br', 'If-None-Match': '"theirs"', Range: 'bytes=0-9' } })))]) {
+        assert.deepEqual([answer.status, named(answer), answer.text.includes('Alice')], [200, false, true], `${coding} ${answer.text}`);
+        assert.equal(answer.headers['content-length'], String(answer.body.length));
+        for (const name of ['content-encoding', 'etag', 'content-md5', 'digest', 'accept-ranges']) assert.equal(answer.headers[name], undefined, `${coding} ${name}`);
+      }
+      const asked = app.jellyfin.requests.filter((request) => request.pathname === '/Users/Me' && request.headers['x-forwarded-host']);
+      assert.deepEqual(asked.map(({ headers }) => [headers['accept-encoding'], headers['if-none-match'], headers.range]), asked.map(() => ['identity', undefined, undefined]));
+    }
+  });
+
+  it('are never relayed when they cannot be read', async (t) => {
+    const text = JSON.stringify({ Id: ALICE, Policy: policy() });
+    for (const [name, status, headers, body] of [
+      ['cut short', 200, {}, text.slice(0, -1)],
+      ['not JSON', 200, { 'Content-Type': 'text/xml' }, `<User>jfa:private:${TITLE}</User>`],
+      ['an unknown coding', 200, { 'Content-Encoding': 'zstd' }, text],
+      ['a coding it is not in', 200, { 'Content-Encoding': 'gzip' }, text],
+      ['not an object', 200, {}, JSON.stringify(`jfa:private:${TITLE}`)],
+      ['part of one', 206, { 'Content-Range': `bytes 0-9/${text.length}` }, text],
+      ['another success', 201, {}, text],
+      ['an error that holds one', 400, {}, text],
+    ]) {
+      const app = await start(t, {
+        relayedAnswer(request, response, route) {
+          if (!route.startsWith('/users')) return false;
+          response.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...headers }).end(body);
+          return true;
+        },
+      });
+      for (const answer of [await signIn(app), ...await Promise.all(paths.filter((path) => path !== '/Sessions').map((path) => app.get(path)))]) {
+        assert.equal(named(answer), false, `${name}: ${answer.text}`);
+        assert.ok(answer.status >= 400, `${name}: ${answer.status}`);
+        assert.match(answer.text, /^\{"error":"[a-z_]+"\}$/, name);
+      }
+    }
   });
 });

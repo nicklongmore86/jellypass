@@ -4,6 +4,8 @@ import http, { type IncomingHttpHeaders, type IncomingMessage, type RequestOptio
 import https from 'node:https';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
+import { TAG_PREFIX } from './access-service.js';
 import { householdRouteAllowed, parseAdditionalPluginRoutes, historicallyRefusedPluginRoute } from './gateway-route-policy.js';
 import type { HouseholdAppHandler, JellyfinCaller } from './app-api.js';
 import { NEVER_STORE, type AppAssets } from './app-assets.js';
@@ -28,6 +30,14 @@ const AUTHENTICATE_BY_ID_ROUTE = /^\/users\/([^/]+)\/authenticate$/;
 const LOGOUT_PATH = '/sessions/logout';
 const FORGOT_PASSWORD_PATHS = new Set(['/users/forgotpassword', '/users/forgotpassword/pin']);
 const MAX_TRANSFORMED_JSON_BYTES = 2 * 1024 * 1024;
+/**
+ * What the profile picker is told of a user, who need not be signed in to ask: enough to show the profile, its picture
+ * and whether to ask for a password (the three HasPassword fields are required of 10.11's user object).
+ */
+const PUBLIC_USER_FIELDS = new Set([
+  'Id', 'Name', 'ServerId', 'ServerName', 'PrimaryImageTag', 'PrimaryImageAspectRatio',
+  'HasPassword', 'HasConfiguredPassword', 'HasConfiguredEasyPassword',
+]);
 const MAX_LOGIN_BODY_BYTES = 8 * 1024;
 const LOGIN_ATTEMPT_WINDOW_MS = 5 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 20;
@@ -58,10 +68,11 @@ const WEB_PAGE_ROUTES = new Set(['/web', '/web/index.html']);
 /** Largest Jellyfin web page the TV add-on is added to, in bytes; a larger one is relayed as it is. */
 const MAX_WEB_PAGE_BYTES = 1024 * 1024;
 /**
- * Request headers not sent to Jellyfin for its web page when the TV add-on is added to it: the page must come back
- * whole (no range), unencoded (so the tag can be added) and fresh (a 304 would leave the browser on a copy without it).
+ * Request headers not sent to Jellyfin for an answer that is changed before it is relayed (its web page when the TV
+ * add-on is added to it, or JSON): it must come back whole (no range), unencoded and fresh (a 304 would leave the client
+ * on a copy that was never changed).
  */
-const WEB_PAGE_DROPPED_REQUEST_HEADERS = ['accept-encoding', 'range', 'if-range', 'if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since'];
+const CHANGED_ANSWER_DROPPED_REQUEST_HEADERS = ['accept-encoding', 'range', 'if-range', 'if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since'];
 /** Jellyfin's answer headers that no longer describe the page once the tag is added to it. */
 const WEB_PAGE_DROPPED_RESPONSE_HEADERS = ['content-length', 'transfer-encoding', 'etag', 'last-modified', 'content-md5', 'digest', 'accept-ranges', 'cache-control', 'expires', 'pragma', 'age'];
 /** Largest Jellyfin answer read for the household app with the caller's own credentials, in bytes. */
@@ -342,6 +353,13 @@ export class HouseholdGateway {
         break;
       case 'proxy':
         break;
+    }
+    if (request.method === 'GET' && isUserRoute(route as string)) {
+      await this.#proxyJson(request, response, 'invalid_jellyfin_user', (value) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('a user must be an object');
+        return withoutManagedTags(value);
+      }, { failClosed: true });
+      return;
     }
     await this.#proxy(request, response);
   }
@@ -725,9 +743,17 @@ export class HouseholdGateway {
     }
     const answer = await this.#authenticate(request, Buffer.from(JSON.stringify({ Username: member.Name, Pw: credentials.Pw })));
     if (answer?.status === 200) {
-      const signedIn = signedInUser(answer.body);
+      let body: unknown;
+      try {
+        body = JSON.parse(decodedBody(answer.headers, answer.body, MAX_LOGIN_RESPONSE_BYTES).toString('utf8'));
+      } catch {
+        body = undefined;
+      }
+      const signedIn = signedInUser(body);
       if (signedIn?.userId.toLowerCase() === member.Id.toLowerCase()) {
-        writeWhole(request, response, answer.status, answer.headers, answer.body);
+        const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
+        response.writeHead(200, sanitizedHeaders(answer.headers, encoded.length));
+        response.end(encoded);
         return;
       }
       if (signedIn) await this.#revoke(signedIn.token);
@@ -965,7 +991,7 @@ export class HouseholdGateway {
    */
   async #proxyWebPage(request: IncomingMessage, response: ServerResponse, tv: TvAssets): Promise<void> {
     const headers: IncomingHttpHeaders = { ...request.headers };
-    for (const name of WEB_PAGE_DROPPED_REQUEST_HEADERS) delete headers[name];
+    for (const name of CHANGED_ANSWER_DROPPED_REQUEST_HEADERS) delete headers[name];
     headers['accept-encoding'] = 'identity';
     const head = request.method === 'HEAD';
     await new Promise<void>((resolve) => {
@@ -1032,7 +1058,8 @@ export class HouseholdGateway {
 
   /**
    * The household's profile picker: Jellyfin's own public list, narrowed to the household's members. Jellyfin leaves
-   * hidden (and disabled) users off it, and so does the picker; a hidden member signs in by name instead.
+   * hidden (and disabled) users off it, and so does the picker; a hidden member signs in by name instead. Jellyfin gives
+   * each user's whole object, policy included; only {@link PUBLIC_USER_FIELDS} are relayed.
    */
   async #proxyPublicUsers(request: IncomingMessage, response: ServerResponse, memberIds: string[]): Promise<void> {
     const allowed = new Set(memberIds.map((id) => id.toLowerCase()));
@@ -1042,7 +1069,7 @@ export class HouseholdGateway {
         Boolean(user) && typeof user === 'object' && !Array.isArray(user) &&
         typeof (user as Record<string, unknown>).Id === 'string' &&
         allowed.has(((user as Record<string, unknown>).Id as string).toLowerCase())
-      ).map((user) =>
+      ).map((user) => Object.fromEntries(Object.entries(user).filter(([name]) => PUBLIC_USER_FIELDS.has(name)))).map((user) =>
         // Jellyfin reports HasPassword=true even for empty passwords, which makes its web client
         // prompt for a password. Members marked passwordless in JellyPass sign in with one tap.
         this.#isPasswordless(user.Id as string) ? { ...user, HasPassword: false, HasConfiguredPassword: false } : user
@@ -1061,14 +1088,14 @@ export class HouseholdGateway {
   async #proxyUserList(request: IncomingMessage, response: ServerResponse, list: UserList, memberIds: string[]): Promise<void> {
     const member = (id: unknown) => typeof id === 'string' && isMemberId(memberIds, id);
     if (list === 'users') {
-      await this.#proxyJson(request, response, 'invalid_jellyfin_users', (value) => jsonObjects(value).filter((user) => member(user.Id)), { failClosed: true });
+      await this.#proxyJson(request, response, 'invalid_jellyfin_users', (value) => withoutManagedTags(jsonObjects(value).filter((user) => member(user.Id))), { failClosed: true });
       return;
     }
     if (list === 'sessions') {
-      await this.#proxyJson(request, response, 'invalid_jellyfin_sessions', (value) => jsonObjects(value).filter((session) =>
+      await this.#proxyJson(request, response, 'invalid_jellyfin_sessions', (value) => withoutManagedTags(jsonObjects(value).filter((session) =>
         member(session.UserId) && (session.AdditionalUsers === undefined || session.AdditionalUsers === null
           || (Array.isArray(session.AdditionalUsers) && session.AdditionalUsers.every((user) =>
-            Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId))))), { failClosed: true });
+            Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId)))))), { failClosed: true });
       return;
     }
     let ours: (group: unknown) => boolean;
@@ -1357,7 +1384,10 @@ export class HouseholdGateway {
     options: { failClosed?: boolean } = {},
   ): Promise<void> {
     await new Promise<void>((resolve) => {
-      const headers: IncomingHttpHeaders = { ...request.headers, 'accept-encoding': 'identity' };
+      const headers: IncomingHttpHeaders = { ...request.headers };
+      // Asked without the client's body, if it sent one, so without its length either.
+      for (const name of [...CHANGED_ANSWER_DROPPED_REQUEST_HEADERS, 'content-length', 'transfer-encoding', 'expect']) delete headers[name];
+      headers['accept-encoding'] = 'identity';
       const exchange = this.#exchange();
       const upstream = this.#transport().request(this.#requestOptions(request, headers), (upstreamResponse) => {
         const chunks: Buffer[] = [];
@@ -1379,7 +1409,6 @@ export class HouseholdGateway {
         });
         upstreamResponse.once('end', () => {
           if (response.headersSent) return resolve();
-          const body = Buffer.concat(chunks);
           if (upstreamResponse.statusCode !== 200 && options.failClosed) {
             const status = upstreamResponse.statusCode ?? 502;
             if (status === 401) writeJson(response, 401, NOT_A_MEMBER);
@@ -1387,6 +1416,13 @@ export class HouseholdGateway {
             else if (status >= 400 && status < 500) writeJson(response, status, { error: 'jellyfin_refused' });
             else if (status >= 500) writeJson(response, 502, { error: 'jellyfin_unavailable' });
             else writeJson(response, 502, { error: invalidResponseCode });
+            return resolve();
+          }
+          let body: Buffer;
+          try {
+            body = decodedBody(upstreamResponse.headers, Buffer.concat(chunks), MAX_TRANSFORMED_JSON_BYTES);
+          } catch {
+            writeJson(response, 502, { error: invalidResponseCode });
             return resolve();
           }
           if (upstreamResponse.statusCode !== 200) {
@@ -1664,6 +1700,15 @@ function userScopedIds(route: string, query: URLSearchParams): string[] {
   if (root === 'sessions' && third === 'user' && fourth !== undefined) ids.push(fourth);
   for (const [name, value] of jellyfinQueryPairs(query)) if (value && USER_ID_PARAMETERS.has(name.toLowerCase())) ids.push(value);
   return [...new Set(ids)];
+}
+
+/**
+ * Whether a `GET` {@link jellyfinRoute} is answered with one user object: `/Users/Me` or `/Users/{userId}`. With the
+ * listings (see {@link userListOf}), the profile picker and sign-in, these are all the routes a household host relays
+ * that Jellyfin's API (10.11 and 12.4) answers with a user object or policy.
+ */
+function isUserRoute(route: string): boolean {
+  return route === '/users/me' || (/^\/users\/[^/]+$/.test(route) && !USER_FIXED_ROUTES.has(route));
 }
 
 /** Whether a {@link jellyfinRoute} is one of a user's pictures: `/Users/{userId}/Images/...` or `/UserImage`. */
@@ -1977,7 +2022,6 @@ function authorizationToken(header: string): string | undefined {
   return token || undefined;
 }
 
-/** The user and token in a successful AuthenticateByName answer, or undefined if it has none. */
 /** A sign-in body Jellyfin takes: a name and a password, both strings. Anything else in it is dropped. */
 function loginCredentials(value: unknown): { Username: string; Pw: string } | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -2011,13 +2055,8 @@ function neverStoreHeaders(): string {
   return Object.entries(NEVER_STORE).map(([name, value]) => `${name}: ${value}\r\n`).join('');
 }
 
-function signedInUser(body: Buffer): { userId: string; token: string } | undefined {
-  let answer: unknown;
-  try {
-    answer = JSON.parse(body.toString('utf8')) as unknown;
-  } catch {
-    return undefined;
-  }
+/** The user and token in a successful AuthenticateByName answer, or undefined if it has none. */
+function signedInUser(answer: unknown): { userId: string; token: string } | undefined {
   if (!answer || typeof answer !== 'object') return undefined;
   const { User: user, AccessToken: token } = answer as Record<string, unknown>;
   const userId = user && typeof user === 'object' ? (user as Record<string, unknown>).Id : undefined;
@@ -2037,10 +2076,36 @@ function targetPath(target: URL, requestUrl: string): string {
   return `${base}${requestUrl.startsWith('/') ? requestUrl : `/${requestUrl}`}`;
 }
 
+/** Jellyfin's answer headers that describe the bytes it sent, not the JSON sent in their place. */
+const REWRITTEN_JSON_DROPPED_HEADERS = ['content-encoding', 'transfer-encoding', 'trailer', 'etag', 'last-modified', 'accept-ranges', 'content-range', 'content-md5', 'digest'];
+
+/**
+ * A body as it was before Jellyfin, or a proxy in front of it, encoded it (asked not to, it may still). Throws when it is
+ * not in the coding its headers name, when that is one JellyPass does not know, or past `limit` bytes.
+ */
+function decodedBody(headers: IncomingHttpHeaders, body: Buffer, limit: number): Buffer {
+  const coding = (headers['content-encoding'] ?? '').trim().toLowerCase();
+  if (body.length === 0 || coding === '' || coding === 'identity') return body;
+  if (coding === 'gzip' || coding === 'x-gzip') return gunzipSync(body, { maxOutputLength: limit });
+  if (coding === 'br') return brotliDecompressSync(body, { maxOutputLength: limit });
+  if (coding === 'deflate') return inflateSync(body, { maxOutputLength: limit });
+  throw new Error('unknown content coding');
+}
+
+/**
+ * JSON without the tags JellyPass manages (TAG_PREFIX, in any case) in any list in it. Each names a private title, and a
+ * user's `Policy.BlockedTags` has one for every title they may not see. Every other value, an administrator's own tags
+ * included, is kept, whatever case Jellyfin was asked to write the property names in.
+ */
+function withoutManagedTags(value: unknown): unknown {
+  if (Array.isArray(value)) return value.filter((entry) => !(typeof entry === 'string' && entry.trim().toLowerCase().startsWith(TAG_PREFIX))).map(withoutManagedTags);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, withoutManagedTags(entry)]));
+}
+
 function sanitizedHeaders(headers: IncomingHttpHeaders, contentLength: number): IncomingHttpHeaders {
   const result = { ...headers };
-  delete result['content-encoding'];
-  delete result['transfer-encoding'];
+  for (const name of REWRITTEN_JSON_DROPPED_HEADERS) delete result[name];
   result['content-type'] = 'application/json; charset=utf-8';
   result['content-length'] = String(contentLength);
   result['cache-control'] = 'no-store';
