@@ -303,6 +303,63 @@ describe('the user objects a household host answers with', { timeout: 60_000 }, 
 });
 
 // What these answer of other users is up to the plugin's own settings, which JellyPass cannot check.
+// The titles here are restricted by JellyPass itself, so these are the tags it really writes.
+describe('a title kept restricted, or with an owner Jellyfin no longer has, on a household host', { timeout: 60_000 }, () => {
+  const GONE = '90000000900000009000000090000000';
+  const ADMIN_ONLY = /jfa:private:|missingOwners|keptRestricted|confirmation/i;
+
+  it('is named to no member, and only the admin site says what became of it', async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const item = (Id, Name) => ({ Id, Name, Type: 'Movie', ProviderIds: {}, Tags: [], library: 'shared' });
+    const state = world({
+      items: [item(ITEMS.tMovie, 'Kept'), item(ITEMS.tSeries, 'Missing')],
+      sessions: [{ Id: 's1', UserId: ALICE, UserName: 'Alice' }],
+      passwords: { [ALICE]: 'alice-pass' },
+      grants: [
+        { manual: { itemId: ITEMS.tMovie, mediaType: 'movie', userIds: [], groupIds: ['brook'] } },
+        { manual: { itemId: ITEMS.tSeries, mediaType: 'movie', userIds: [], groupIds: ['mill'] } },
+      ],
+    });
+    const app = await startApp(t, state, { reconcile: true, households: [
+      { id: 'grove', name: 'Grove', userIds: [ALICE, ANN] },
+      { id: 'mill', name: 'Mill', userIds: [BOB, GONE] },
+      { id: 'brook', name: 'Brook', userIds: [BOB] },
+    ] });
+    const admin = (pathname, method = 'GET') => get(app.adminPort, pathname, { Host: 'jellypass.example.test', Authorization: 'Bearer admin-secret' }, { method });
+    const refused = await admin('/v1/groups/brook', 'DELETE');
+    assert.deepEqual([refused.status, refused.json().titles.map((title) => title.itemId)], [409, [ITEMS.tMovie]]);
+    assert.equal((await admin(`/v1/groups/brook?titles=keep&confirmation=${refused.json().confirmation}`, 'DELETE')).status, 200);
+
+    const tags = [ITEMS.tMovie, ITEMS.tSeries].map((id) => `jfa:private:${id}`);
+    const blocked = (id) => state.jellyfinUsers[id].Policy.BlockedTags;
+    assert.deepEqual(blocked(ALICE), ['jellypass-held-elsewhere', ...tags]);
+    assert.deepEqual(blocked(BOB), tags.slice(0, 1), 'Bob still has the title his household restricts');
+    // As Jellyfin's session listing has it: the caller's whole user object.
+    state.sessions[0].User = { Id: ALICE, Policy: state.jellyfinUsers[ALICE].Policy };
+
+    const answers = new Map([['sign-in', await app.post('/Users/AuthenticateByName', { Username: 'Alice', Pw: 'alice-pass' }, { user: null, headers: { Authorization: 'MediaBrowser Client="Test", Device="Test", DeviceId="hardening", Version="1.0"' } })]]);
+    for (const path of ['/Users/Me', `/Users/${ALICE}`, '/Users', '/Sessions', '/Users/Public', '/jellypass/app/v1/me', '/jellypass/app/v1/requests', '/jellypass/app/v1/discover/trending']) answers.set(path, await app.get(path));
+    for (const [path, answer] of answers) {
+      assert.equal(answer.status, 200, `${path}: ${answer.text}`);
+      assert.doesNotMatch(answer.text, ADMIN_ONLY, path);
+      for (const secret of [ITEMS.tMovie, ITEMS.tSeries, GONE]) assert.equal(answer.text.includes(secret), false, `${path}: ${secret}`);
+    }
+    assert.deepEqual(answers.get('/Users/Me').json().Policy.BlockedTags, ['jellypass-held-elsewhere']);
+
+    // The admin API is not on a household host, whoever asks.
+    for (const path of ['/v1/grants', '/v1/groups/mill?dryRun=true']) {
+      for (const headers of [{}, { Authorization: 'Bearer admin-secret' }]) {
+        const answer = await app.get(path, { headers });
+        assert.notEqual(answer.status, 200, path);
+        assert.doesNotMatch(answer.text, ADMIN_ONLY, path);
+      }
+    }
+    const grants = new Map((await admin('/v1/grants')).json().grants.map((grant) => [grant.itemId, grant]));
+    assert.equal(grants.get(ITEMS.tMovie).keptRestricted.groupName, 'Brook');
+    assert.deepEqual(grants.get(ITEMS.tSeries).missingOwners, [GONE]);
+  });
+});
+
 describe('the Jellyfin Enhanced routes that can tell of other users, on a household host', { timeout: 60_000 }, () => {
   const ITEM = '55550000555500005555000055550000';
   const REFUSED = ['/JellyfinEnhanced/active-streams/sessions', '/jellyfinenhanced/ACTIVE-STREAMS/sessions/', '/emby/JellyfinEnhanced/%61ctivity', '/JellyfinEnhanced/activity?limit=50'];

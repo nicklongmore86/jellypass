@@ -1252,6 +1252,57 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     assert.equal((await atJellyfin('/Users/Me', alice)).status, 401);
   });
 
+  it('tells a member\'s WebSocket of their changed policy without JellyPass\'s own tags', async (t) => {
+    // Jellyfin 10.11 sends UserUpdated for other changes to a user, but not for their policy.
+    if (fixture.major < 12) return t.skip('this Jellyfin sends nothing when a policy changes');
+    const originalAlice = user(await client.getUsers(), fixture.aliceId);
+    t.after(() => client.updatePolicy(fixture.aliceId, originalAlice.Policy));
+    const originalItem = await client.getItem(fixture.itemId);
+    t.after(() => client.updateItem({ ...originalItem }));
+
+    // Before the household host's own hook, which waits for them.
+    const sockets = [];
+    t.after(() => sockets.forEach((socket) => socket.destroy()));
+    const householdStore = new GrantStore(path.join(await makeTempDir(t, 'jfa-real-socket-'), 'grants.json'));
+    await householdStore.load();
+    await householdStore.upsertGroup({ id: 'sockethouse', name: 'Socket House', userIds: [fixture.aliceId] });
+    const service = new AccessService(client, householdStore);
+    const gateway = await startGateway(t, service, {
+      householdGateway: { jellyfinUrl: baseUrl, domain: 'example.test', hostPrefix: 'media-', loginFailureDelayMs: 0 },
+    });
+    const port = gateway.address().port;
+    const host = 'media-sockethouse.example.test';
+    const signIn = async (deviceId) => {
+      const answer = await postWithHeaders(port, '/Users/AuthenticateByName', { Host: host, Authorization: `MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="${deviceId}", Version="10.11.3"` }, { Username: 'Alice', Pw: '' });
+      assert.equal(answer.status, 200, answer.text);
+      return `/socket?ApiKey=${answer.json().AccessToken}&deviceId=${deviceId}`;
+    };
+    // What Alice's client is sent, straight from Jellyfin and through the household host: its messages are unmasked text.
+    const listen = async (toPort, toHost, pathname) => {
+      const socket = connect(toPort, '127.0.0.1');
+      sockets.push(socket);
+      let received = '';
+      socket.on('error', () => {});
+      socket.on('data', (chunk) => { received += chunk.toString('utf8'); });
+      socket.write(`GET ${pathname} HTTP/1.1\r\nHost: ${toHost}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+      await waitFor(() => received.includes('\r\n\r\n'), 10);
+      assert.match(received, /^HTTP\/1\.1 101 /);
+      return { text: () => received, open: () => !socket.destroyed };
+    };
+    const direct = await listen(Number(new URL(baseUrl).port), new URL(baseUrl).host, await signIn('jellypass-real-socket-direct'));
+    const member = await listen(port, host, await signIn('jellypass-real-socket-member'));
+
+    await service.setManualAccess({ itemId: fixture.itemId, userIds: [fixture.bobId], groupIds: [] });
+    const tag = accessTag(fixture.itemId);
+    assert.ok(user(await client.getUsers(), fixture.aliceId).Policy.BlockedTags.includes(tag));
+    const updated = /"MessageType":"UserUpdated"/;
+    await waitFor(() => updated.test(direct.text()) && updated.test(member.text()), 15);
+    assert.ok(direct.text().includes(tag), 'Jellyfin no longer sends the policy in UserUpdated: revisit JellyfinMessages');
+    assert.match(member.text(), /"BlockedTags":/, 'the rest of the policy is kept');
+    assert.doesNotMatch(member.text(), /jfa:private:/i);
+    assert.ok(member.open(), 'the household host closed the connection');
+  });
+
   it('finds a title\'s items by TMDB ID with JellyPass\'s key, the "Request" decision input for "Jellyfin already has it"', async () => {
     const original = await client.getItem(fixture.itemId);
     await client.updateItem({ ...original, ProviderIds: { ...original.ProviderIds, Tmdb: '424242' } });
