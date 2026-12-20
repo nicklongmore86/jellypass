@@ -105,8 +105,13 @@ which would show members other households' requests and let them request in
 Seerr past the household app's checks, and its reviews
 (`/JellyfinEnhanced/reviews` and below) and lookup by provider ID
 (`/JellyfinEnhanced/items/by-providers`), which would show members other
-users' reviews and titles they may not see; the plugin's other features keep
-working. All of these are answered by JellyPass alike for anyone, never reach
+users' reviews and titles they may not see, and its activity feed
+(`/JellyfinEnhanced/activity`) and active streams
+(`/JellyfinEnhanced/active-streams/sessions`, also left out of the plugin's
+startup answer), which show what other households' users watch when the plugin's
+own settings allow it; the plugin's other features keep working. The plugin shows
+the activity feed and active streams as failed to load there, so turn them off in
+it if you do not use them on the main Jellyfin site. All of these are answered by JellyPass alike for anyone, never reach
 Jellyfin (WebSocket upgrades included), are never cached (`Cache-Control:
 no-store`), and are matched as Jellyfin routes them: in any case,
 percent-encoded or not, with trailing slashes, and under Jellyfin's legacy
@@ -148,6 +153,16 @@ routes are relayed unchanged. Jellyfin 10.11.3 itself fails a first share by
 path (`500`) and keeps a share removed by path (`204`); sharing through the
 playlist body works.
 
+The user objects Jellyfin answers with on a household hostname (sign-in,
+`/Users/Me`, `/Users/{id}`, `/Users` and `/Sessions`) leave out the tags JellyPass
+manages in `Policy.BlockedTags`, as each names a title the user may not see.
+Everything else in them is kept, your own blocked tags included. The profile
+picker's `/Users/Public`, which needs no sign-in, has only each profile's ID, name,
+picture and whether it has a password, and no policy. The same tags are left out
+of the tag lists Jellyfin's filter menus use (`/Items/Filters`) and of the
+messages Jellyfin sends over the WebSocket, which is not compressed. A message
+JellyPass cannot read closes that connection, and clients connect again.
+
 A path Jellyfin might read otherwise than JellyPass (an encoded slash or
 backslash, a `.` or `..` segment, a backslash, invalid percent-encoding, a
 control or non-ASCII character, one legacy prefix after another, or
@@ -155,6 +170,16 @@ percent-encoding that would change which check applies if decoded once more) is
 answered a fixed `400` (`invalid_request`, `Cache-Control: no-store`) and never
 reaches Jellyfin. A name that is itself percent-encoded, such as
 `/Artists/100%2520%20Real`, is sent on as usual.
+
+The same goes for a query: the one Jellyfin gets is the one JellyPass checked. A
+request or WebSocket upgrade with a raw `#` anywhere in its target, with two
+different values for an `itemId`, `deviceId`, `api_key`, `ApiKey` or
+`access_token` parameter (in any case or encoding), or with one of these or a
+user parameter encoded whole in a key (`itemId%3D...`) next to anything else,
+gets that fixed `400`. Two different users in one user parameter get the `404`
+above. None of these parameters takes a list in Jellyfin's API. Any other
+parameter, such as `fields` or `includeItemTypes`, may be repeated as before, and
+so may these with the same value.
 
 A `Host` that is no household's address fails closed with a fixed `421`
 (`unknown_host`); a legacy address whose group does not exist answers `404`
