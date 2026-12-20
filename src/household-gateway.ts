@@ -11,7 +11,7 @@ import { ClientIpResolver, normaliseIp } from './client-ip.js';
 import { DEFAULT_WS_IDLE_TIMEOUT_MS, DEFAULT_WS_UPSTREAM_IDLE_TIMEOUT_MS, type LogLevel } from './config.js';
 import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-response.js';
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
-import { authorizationFields, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
+import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
 import { AttemptCounter } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
@@ -350,9 +350,11 @@ export class HouseholdGateway {
    * What a household host does with a request, decided on its method, its {@link jellyfinRoute} and its query alone;
    * undefined when Jellyfin might route it otherwise. A route still percent-encoded once decoded (a name such as
    * `100%25 Real`) is decided as Jellyfin reads it, decoded once, unless decoding it further would change the decision:
-   * then it is undefined, as some other reader on the way (a proxy, a CDN) might decode it again.
+   * then it is undefined, as some other reader on the way (a proxy, a CDN) might decode it again. So it is for a query
+   * Jellyfin might read otherwise than the checks (see {@link ambiguousQuery}): the query relayed is the query checked.
    */
   #decide(method: string | undefined, route: string, query: URLSearchParams, tv: boolean): RouteDecision | undefined {
+    if (ambiguousQuery(query)) return undefined;
     const decision = this.#decideRoute(method, route, query, tv);
     if (!/%[0-9a-f]{2}/i.test(route)) return decision;
     // Unknown routes with another encoded interpretation are never forwarded or accepted as plugin overrides.
@@ -386,6 +388,8 @@ export class HouseholdGateway {
 
     if (isServerInternalStreamRoute(route)) return { kind: 'notFound' };
     if (!householdRouteAllowed(route, this.#additionalPluginRoutes, method ?? 'GET')) return { kind: 'unknownRoute' };
+    // Two users named in one parameter: one of them is not the caller.
+    if (conflictingValues(jellyfinQueryPairs(query), USER_ID_PARAMETERS, userIdKey)) return { kind: 'notFound' };
     const userIds = userScopedIds(route, query);
     if (userIds.length && (method === 'GET' || method === 'HEAD') && isUserImageRoute(route)) return { kind: 'userImage', userIds };
     const list = method === 'GET' ? userListOf(route) : undefined;
@@ -1208,7 +1212,7 @@ export class HouseholdGateway {
     }
     const query = new URLSearchParams();
     for (const [name, value] of jellyfinQueryPairs(requestUrl.searchParams)) {
-      if (['apikey', 'api_key', 'access_token'].includes(name.toLowerCase()) && value) {
+      if (TOKEN_PARAMETERS.has(name.toLowerCase()) && value) {
         query.append(name, value);
       }
     }
@@ -1629,6 +1633,10 @@ const USER_FIXED_ROUTES = new Set([
 ]);
 /** The query parameters Jellyfin 10.11 reads a user ID from (in any case). */
 const USER_ID_PARAMETERS = new Set(['userid', 'controllablebyuserid', 'controllinguserid']);
+/** The query parameters a token can come in (in any case). */
+const TOKEN_PARAMETERS = new Set(['apikey', 'api_key', 'access_token']);
+const ITEM_ID_PARAMETERS = new Set(['itemid']);
+const DEVICE_ID_PARAMETERS = new Set(['deviceid']);
 
 /**
  * Every user ID a request on a household host names, from its {@link jellyfinRoute} and query, each of which must be
@@ -1699,12 +1707,48 @@ function jsonObjects(value: unknown): Array<Record<string, unknown>> {
  */
 function jellyfinQueryPairs(query: URLSearchParams): Array<[string, string]> {
   const pairs = [...query];
-  const [only] = pairs;
-  if (pairs.length !== 1 || !only || only[1] || !only[0].includes('=')) return pairs;
-  return [...pairs, ...only[0].split('&').map((pair): [string, string] => {
+  return pairs.length === 1 ? [...pairs, ...encodedPairs(pairs)] : pairs;
+}
+
+/** The pairs encoded whole in keys that have no value (`itemId%3D...`), as Jellyfin splits one. */
+function encodedPairs(pairs: ReadonlyArray<[string, string]>): Array<[string, string]> {
+  return pairs.flatMap(([name, value]) => (value || !name.includes('=') ? [] : name.split('&').map((pair): [string, string] => {
     const equals = pair.indexOf('=');
     return equals < 0 ? [pair, ''] : [pair.slice(0, equals), pair.slice(equals + 1)];
-  })];
+  })));
+}
+
+/**
+ * Whether one of `names` is given values that differ once read as `normalise` reads them, its key compared decoded and
+ * in any case, as Jellyfin compares it.
+ */
+function conflictingValues(pairs: ReadonlyArray<[string, string]>, names: ReadonlySet<string>, normalise: (value: string) => string): boolean {
+  const values = new Map<string, string>();
+  for (const [key, value] of pairs) {
+    const name = key.toLowerCase();
+    if (!names.has(name)) continue;
+    const normalised = normalise(value);
+    if ((values.get(name) ?? normalised) !== normalised) return true;
+    values.set(name, normalised);
+  }
+  return false;
+}
+
+/**
+ * Whether Jellyfin might read a query otherwise than the checks here: an item, token or device parameter given two
+ * different values (a user parameter's are refused in HouseholdGateway.#decideRoute), or a parameter the checks read
+ * encoded whole in a key that is not the query's only pair, which Jellyfin decodes or not by how many distinct keys it
+ * counts. In Jellyfin's API (10.11 and 12.4) none of these takes a list, so no client repeats one to mean two
+ * values; every other key (`fields`, `includeItemTypes`, `ids`, ...) may be repeated, as Jellyfin web repeats them.
+ */
+function ambiguousQuery(query: URLSearchParams): boolean {
+  const pairs = [...query];
+  const checked = (name: string) => [USER_ID_PARAMETERS, TOKEN_PARAMETERS, ITEM_ID_PARAMETERS, DEVICE_ID_PARAMETERS].some((names) => names.has(name.toLowerCase()));
+  if (pairs.length > 1 && encodedPairs(pairs).some(([name]) => checked(name))) return true;
+  const read = jellyfinQueryPairs(query);
+  return conflictingValues(read, ITEM_ID_PARAMETERS, userIdKey)
+    || conflictingValues(read, TOKEN_PARAMETERS, (value) => value)
+    || conflictingValues(read, DEVICE_ID_PARAMETERS, deviceKey);
 }
 
 /**
@@ -1825,17 +1869,18 @@ function hasEmptyPathSegment(target: string): boolean {
  * may match a path Jellyfin itself does not route (`//Users//Public`, say), never the other way round.
  *
  * Undefined for a target Jellyfin might read otherwise than this, which is refused rather than proxied: one that is not
- * a path (`*`, an absolute URL); one with a backslash, a fragment or a character outside printable ASCII; invalid
- * percent-encoding; an encoded slash or backslash, which Jellyfin keeps inside its segment; a `.` or `..` segment,
+ * a path (`*`, an absolute URL); one with a `#` anywhere, its query included (it ends the query for a URL parser, but not
+ * for Jellyfin); one whose path has a backslash or a character outside printable ASCII; invalid percent-encoding; an
+ * encoded slash or backslash, which Jellyfin keeps inside its segment; a `.` or `..` segment,
  * encoded or not, which Jellyfin resolves; a control character; and a legacy prefix after another. What is still
  * percent-encoded once decoded (`%2541` is `%41`) is kept as Jellyfin keeps it: whether decoding it again would change
  * what the gateway does is HouseholdGateway.#decide's to ask (see {@link furtherDecodedRoute}).
  */
 function jellyfinRoute(target: string): string | undefined {
-  if (!target.startsWith('/')) return undefined;
+  if (!target.startsWith('/') || target.includes('#')) return undefined;
   const queryAt = target.indexOf('?');
   const path = queryAt < 0 ? target : target.slice(0, queryAt);
-  if (/[^\x21-\x7e]|[\\#]/.test(path)) return undefined;
+  if (/[^\x21-\x7e]|\\/.test(path)) return undefined;
   const segments: string[] = [];
   for (const raw of path.split('/')) {
     if (!raw) continue;

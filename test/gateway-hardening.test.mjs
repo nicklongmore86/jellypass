@@ -1,12 +1,13 @@
 // What a household host does with input meant to make it act otherwise than it checked, or not at all: household names
-// that are also properties every object has, errors while a WebSocket upgrade is handled.
+// that are also properties every object has, errors while a WebSocket upgrade is handled, queries read two ways.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { makeServers } from '../dist/server.js';
 import { GrantStore } from '../dist/store.js';
-import { ALICE, HOST_A, get, startApp } from './support/household-app.mjs';
+import { ALICE, ANN, BOB, HOST_A, ITEMS, get, startApp, world } from './support/household-app.mjs';
 import { makeTempDir } from './support/temp-dir.mjs';
 
 /** What would have ended a JellyPass process: nothing here may ever be in it. */
@@ -119,5 +120,91 @@ describe('an error while a request is handled', () => {
     const selfCheck = { handleProxyRequest(request, response) { response.writeHead(200, { 'Content-Length': 10 }); response.write('half'); throw new Error('boom'); } };
     const port = await listen(t, servers({}, { selfCheck }).member);
     assert.doesNotMatch(await raw(t, port, `GET / HTTP/1.1\r\nHost: ${HOST_A}\r\n\r\n`), /boom/);
+  });
+});
+
+// Jellyfin must read a query exactly as the household host's checks read it: whom it names, which title, whose token.
+describe('a query Jellyfin might read otherwise than the checks', { timeout: 60_000 }, () => {
+  const HIDDEN = '44440000444400004444000044440000';
+  const alice = `Authorization: MediaBrowser Client="Test", Device="Test", DeviceId="hardening", Version="1.0", Token="token-alice"\r\n`;
+  const subtitles = `/Videos/${ITEMS.ownMovie}/d00d0000d00d0000d00d0000d00d0000/Subtitles/2/Stream.vtt`;
+  const start = (t) => startApp(t, world({ items: [{ Id: HIDDEN, Name: 'Not For Alice', Type: 'Movie', Tags: [], library: 'private' }] }));
+  /** The status and body of `target` over HTTP, as written, and the status of the same target as an upgrade. */
+  const http = async (t, app, target, headers = alice) => {
+    const answer = await raw(t, app.port, `GET ${target} HTTP/1.1\r\nHost: ${HOST_A}\r\nConnection: close\r\n${headers}\r\n`);
+    return [Number(answer.split(' ', 2)[1]), answer.split('\r\n\r\n')[1]];
+  };
+  const upgradeStatus = async (t, app, target, headers = '') => Number((await raw(t, app.port, upgradeRequest(target, HOST_A, headers))).split(' ', 2)[1]);
+  const relayed = (app) => app.jellyfin.requests.filter((request) => request.pathname !== '/Users/Me' && !/^\/Users\/[0-9a-f]{32}\/Items\//.test(request.pathname)).map((request) => request.path);
+  const INVALID = [400, '{"error":"invalid_request"}'];
+
+  it('is refused when it has a raw #, over HTTP and for an upgrade', async (t) => {
+    const app = await start(t);
+    for (const target of [
+      `/UserItems/${ITEMS.ownMovie}/UserData?x=1#&userId=${BOB}`, `/Items?userId=${ALICE}#&userId=${BOB}`, `${subtitles}?x=1#&itemId=${HIDDEN}`,
+      '/System/Info?x=1#&api_key=token-bob', '/System/Info?#', '/System/Info#', '/Users/Public?#x', '/web/index.html?#', '/jellypass/app/v1/me?x#y',
+    ]) {
+      assert.deepEqual(await http(t, app, target), INVALID, target);
+      assert.deepEqual(await http(t, app, target, ''), INVALID, `${target} with no credentials`);
+    }
+    for (const target of ['/socket?x=1#&api_key=token-bob', `/socket?api_key=token-alice#&userId=${BOB}`, '/socket#']) assert.equal(await upgradeStatus(t, app, target), 400, target);
+    assert.deepEqual(relayed(app), []);
+    // An encoded one is part of a value like any other.
+    await http(t, app, `/Items?userId=${ALICE}&searchTerm=%23one`);
+    assert.deepEqual(relayed(app), [`/Items?userId=${ALICE}&searchTerm=%23one`]);
+  });
+
+  it('is refused when it gives a key the checks read two values, in any case or encoding', async (t) => {
+    const app = await start(t);
+    const twice = (name, one, other) => [
+      `${name}=${one}&${name}=${other}`, `${name}=${one}&${name.toUpperCase()}=${other}`, `${name}=${one}&%${name.charCodeAt(0).toString(16)}${name.slice(1)}=${other}`,
+      `${name}=&${name}=${other}`, `${name}=${one}&x=1&${name}=`, `${name}%3D${one}%26${name}%3D${other}`,
+    ];
+    for (const query of [...twice('itemId', ITEMS.ownMovie, HIDDEN), ...twice('itemId', ITEMS.ownMovie, 'cccc0000cccc0000cccc0000cccc0000')]) {
+      assert.deepEqual(await http(t, app, `${subtitles}?${query}`), INVALID, query);
+    }
+    for (const name of ['api_key', 'ApiKey', 'access_token']) {
+      for (const query of [...twice(name, 'token-alice', 'token-bob'), ...twice(name, 'token-alice', 'token-ann')]) {
+        assert.deepEqual(await http(t, app, `/System/Info?${query}`, ''), INVALID, query);
+        assert.equal(await upgradeStatus(t, app, `/socket?${query}`), 400, query);
+      }
+    }
+    for (const query of twice('deviceId', 'one', 'two')) {
+      assert.deepEqual(await http(t, app, `/System/Info?${query}`), INVALID, query);
+      assert.equal(await upgradeStatus(t, app, `/socket?api_key=token-alice&${query.replace('%26', '&')}`), 400, query);
+    }
+    // Naming two users names one who is not the caller: the same answer as for naming only that one, pictures included.
+    for (const query of [...twice('userId', ALICE, BOB), ...twice('userId', ALICE, ANN), ...twice('controllableByUserId', ALICE, BOB)]) {
+      for (const path of ['/Items', '/UserImage']) assert.deepEqual(await http(t, app, `${path}?${query}`), [404, '{"error":"item_not_found"}'], `${path}?${query}`);
+      assert.equal(await upgradeStatus(t, app, `/socket?${query}`), 404, query);
+    }
+    assert.deepEqual(relayed(app), []);
+  });
+
+  it('is refused when a key the checks read is encoded whole with its value, and repeated', async (t) => {
+    const app = await start(t);
+    // Jellyfin decodes a query that has one key and no value, and counts a repeated key once.
+    for (const pair of [`userId%3D${BOB}`, `itemId%3D${HIDDEN}`, 'api_key%3Dtoken-bob', 'deviceId%3Dx']) {
+      for (const query of [`${pair}&${pair}`, `${pair}&${pair}=`, `${pair}&${pair.toUpperCase().replace('%3D', '%3d')}`, `x%3D1%26${pair}&x%3D1%26${pair}`]) {
+        assert.deepEqual(await http(t, app, `${subtitles}?${query}`), INVALID, query);
+        assert.equal(await upgradeStatus(t, app, `/socket?${query}`), 400, query);
+      }
+    }
+    assert.deepEqual(relayed(app), []);
+  });
+
+  it('is relayed as sent when Jellyfin\'s lists repeat a key, or a key the checks read is repeated with the same value', async (t) => {
+    const app = await start(t);
+    const captured = JSON.parse(readFileSync(path.join(import.meta.dirname, 'fixtures', 'jellyfin-web-search-requests.json'), 'utf8')).xhrOpen;
+    const queries = Object.values(captured).map(([, address]) => new URL(address.replace('userId=u1', `userId=${ALICE}`)));
+    const targets = [
+      ...queries.map((url) => `${url.pathname}${url.search}`),
+      `/Items?userId=${ALICE}&ids=${ITEMS.ownMovie}&ids=${HIDDEN}&Fields=Overview&fields=Path&sortBy=Name&sortBy=DateCreated&years=2001&years=2002&genres=A%26B&genres=C%3D`,
+      `/Items?userId=${ALICE}&UserId=${ALICE.toUpperCase()}`,
+      `${subtitles}?itemId=${ITEMS.ownMovie}&ItemId=${ITEMS.ownMovie}&deviceId=tv&DeviceId=TV`,
+      '/web/main.jellyfin.bundle.js?2a5c7a9e8f0b7b8d1b6e', '/Items/Filters?x==&y%3D&z%3D1', '/System/Info?ApiKey=token-alice&api_key=token-alice',
+    ];
+    for (const target of targets) await http(t, app, target);
+    assert.deepEqual(relayed(app), targets);
   });
 });

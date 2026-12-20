@@ -156,6 +156,16 @@ answered a fixed `400` (`invalid_request`, `Cache-Control: no-store`) and never
 reaches Jellyfin. A name that is itself percent-encoded, such as
 `/Artists/100%2520%20Real`, is sent on as usual.
 
+The same goes for a query: the one Jellyfin gets is the one JellyPass checked. A
+request or WebSocket upgrade with a raw `#` anywhere in its target, with two
+different values for an `itemId`, `deviceId`, `api_key`, `ApiKey` or
+`access_token` parameter (in any case or encoding), or with one of these or a
+user parameter encoded whole in a key (`itemId%3D...`) next to anything else,
+gets that fixed `400`. Two different users in one user parameter get the `404`
+above. None of these parameters takes a list in Jellyfin's API. Any other
+parameter, such as `fields` or `includeItemTypes`, may be repeated as before, and
+so may these with the same value.
+
 A `Host` that is no household's address fails closed with a fixed `421`
 (`unknown_host`); a legacy address whose group does not exist answers `404`
 (`household_not_found`).
