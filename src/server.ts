@@ -611,7 +611,13 @@ export function makeServers(
       }
       if (request.method === 'DELETE' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'groups') {
         requireJsonIfBody(request);
-        return json(response, 200, { status: 'deleted', result: await service.deleteGroup(validId(segments[2], 'groupId')) });
+        const groupId = validId(segments[2], 'groupId');
+        if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewDeleteGroup(groupId) });
+        const titles = url.searchParams.get('titles');
+        if (titles !== null && titles !== 'keep' && titles !== 'release') throw new Error('titles must be keep or release');
+        const confirmation = url.searchParams.get('confirmation');
+        const result = await service.deleteGroup(groupId, { ...(titles ? { titles } : {}), ...(confirmation ? { confirmation } : {}) });
+        return json(response, 200, { status: 'deleted', result });
       }
       return json(response, 404, { error: 'not_found' });
     } catch (error) {
@@ -959,7 +965,7 @@ function answerError(response: ServerResponse, error: unknown): void {
   if (error instanceof AdminSeerrError) return json(response, 502, { error: error.message });
   if (error instanceof SeerrPermissionsError) return json(response, error.status, { error: error.code, message: error.message, ...(error.seerrStatus !== undefined ? { seerrStatus: error.seerrStatus } : {}) });
   if (error instanceof PermissionsReadOnlyError) return json(response, 409, { error: error.message, code: error.code });
-  if (error instanceof ConflictError) return json(response, 409, { error: error.message, code: error.code });
+  if (error instanceof ConflictError) return json(response, 409, { ...error.details, error: error.message, code: error.code });
   if (error instanceof VersionConfirmationError) return json(response, 409, { error: error.message });
   if (error instanceof HouseholdAddressError) return json(response, error.code === 'address_conflict' ? 409 : 400, { error: error.message, code: error.code });
   const message = error instanceof Error ? error.message : 'unknown error';

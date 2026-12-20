@@ -17,6 +17,7 @@ import type {
   GrantRecord,
   GrantState,
   HouseholdKids,
+  KeptRestricted,
   KidsActor,
   KidsDeviceBinding,
   LibraryCatalogItem,
@@ -158,6 +159,7 @@ export class GrantStore {
     const prunedHidden = this.#pruneHiddenTitles();
     const prunedKids = this.#pruneHouseholdKids();
     const prunedOrigin = this.#pruneOriginFilters();
+    const prunedKept = this.#pruneKeptRestricted();
     let tvSynced = false;
     for (const group of Object.values(this.#state.groups)) {
       const selected = this.#tvAddonSelected(group.id);
@@ -172,7 +174,7 @@ export class GrantStore {
     for (const grant of Object.values(this.#state.grants)) Object.keys(grant.requests).forEach((id) => handled.add(id));
     const seeded = this.#state.handledRequestIds === undefined || handled.size !== before;
     if (seeded) this.#state.handledRequestIds = [...handled];
-    if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || prunedOrigin || tvSynced) await this.#save();
+    if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || prunedOrigin || prunedKept || tvSynced) await this.#save();
     if (migrated.seedCounts) {
       const { on, total, unmatched } = migrated.seedCounts;
       console.info(JSON.stringify({ level: 'info', message: `seeded TV on for ${on} of ${total} households, ${unmatched} entries unmatched` }));
@@ -721,6 +723,7 @@ export class GrantStore {
     const groupIds = [...new Set(groupIdsInput.map(normalizeId))].sort();
     const missing = groupIds.filter((id) => !this.#state.groups[id]);
     if (missing.length > 0) throw new Error(`group not found: ${missing.join(', ')}`);
+    this.#setKeptRestricted(itemId, undefined);
     const result = this.#replaceGrant(previous, previous.requests, previous.manualUserIds, groupIds);
     this.#recordAdministratorChange(itemId, previous, previous.manualUserIds, groupIds);
     return result;
@@ -771,6 +774,7 @@ export class GrantStore {
       const groupIds = [...new Set(input.groupIds.map(normalizeId))].sort();
       const missing = groupIds.filter((id) => !this.#state.groups[id]);
       if (missing.length > 0) throw new Error(`group not found: ${missing.join(', ')}`);
+      this.#setKeptRestricted(itemId, undefined);
       const current = this.#makeGrant(itemId, previous?.requests ?? {}, manualUserIds, groupIds, previous, input.mediaType);
       this.#state.grants[itemId] = current;
       this.#recordAdministratorChange(itemId, previous, manualUserIds, groupIds);
@@ -812,10 +816,38 @@ export class GrantStore {
     return clone(group);
   }
 
-  public async deleteGroup(groupIdInput: string): Promise<RevokeResult[]> {
+  /**
+   * The items whose grant is active only through this group (no request, manual user, other group or KeptRestricted), by
+   * item ID: without it they are public, unless deleteGroup keeps them restricted.
+   */
+  public listItemsOnlyInGroup(groupIdInput: string): string[] {
+    const groupId = normalizeId(groupIdInput);
+    return Object.values(this.#state.grants)
+      .filter((grant) => grant.active && grant.groupIds.includes(groupId)
+        && !this.#isRestricted(grant.itemId, grant.requests, grant.manualUserIds, grant.groupIds.filter((id) => id !== groupId)))
+      .map((grant) => grant.itemId)
+      .sort();
+  }
+
+  /** What an administrator kept restricted on an item (see GrantState.keptRestricted), if anything. */
+  public getKeptRestricted(itemId: string): KeptRestricted | undefined {
+    const kept = this.#state.keptRestricted?.[normalizeId(itemId)];
+    return kept ? clone(kept) : undefined;
+  }
+
+  /**
+   * Deletes a group and takes it off every grant. The items only it restricted (see listItemsOnlyInGroup) are kept
+   * restricted for nobody (GrantState.keptRestricted) unless `unrestricted` is `release`, which makes them public.
+   */
+  public async deleteGroup(groupIdInput: string, unrestricted: 'keep' | 'release' = 'keep'): Promise<RevokeResult[]> {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
-    if (!this.#state.groups[groupId]) return [];
+    const group = this.#state.groups[groupId];
+    if (!group) return [];
+    if (unrestricted === 'keep') {
+      const kept: KeptRestricted = { groupId, groupName: group.name, at: new Date().toISOString() };
+      for (const itemId of this.listItemsOnlyInGroup(groupId)) this.#setKeptRestricted(itemId, kept);
+    }
     delete this.#state.groups[groupId];
     this.#pruneHouseholdKids();
     if (this.#state.kidsRestrictions) {
@@ -1362,8 +1394,11 @@ export class GrantStore {
       throw new Error('grant move targets are invalid');
     }
     const source = this.#state.grants[fromItemId] as GrantRecord;
+    const kept = this.#state.keptRestricted?.[fromItemId];
     const currents = moves.map((move) => {
       const before = this.#state.grants[normalizeId(move.itemId)];
+      // Like a removal mark it only restricts, so it goes along; a target with an active grant is restricted already.
+      if (kept && !before?.active) this.#setKeptRestricted(normalizeId(move.itemId), kept);
       const current = this.#mergedMove(source, move);
       this.#carryRemovals(fromItemId, current.itemId, before);
       return current;
@@ -1415,6 +1450,7 @@ export class GrantStore {
     if (!previous) return false;
     if (!remainder) {
       delete this.#state.grants[fromItemId];
+      this.#setKeptRestricted(fromItemId, undefined);
       await this.#save();
       return false;
     }
@@ -1537,6 +1573,26 @@ export class GrantStore {
     else delete this.#state.removedAccess;
   }
 
+  #setKeptRestricted(itemId: string, kept: KeptRestricted | undefined): void {
+    const { [itemId]: _, ...others } = this.#state.keptRestricted ?? {};
+    const next = kept ? { ...others, [itemId]: clone(kept) } : others;
+    if (Object.keys(next).length > 0) this.#state.keptRestricted = next;
+    else delete this.#state.keptRestricted;
+  }
+
+  /** Forgets items with no active grant (an earlier build, which does not know the map, released them since). */
+  #pruneKeptRestricted(): boolean {
+    const gone = Object.keys(this.#state.keptRestricted ?? {}).filter((itemId) => !this.#state.grants[itemId]?.active);
+    for (const itemId of gone) this.#setKeptRestricted(itemId, undefined);
+    return gone.length > 0;
+  }
+
+  /** Whether a grant of an item with this audience is active: something is on it, or it is kept restricted for nobody. */
+  #isRestricted(itemId: string, requests: Record<string, string>, manualUserIds: string[], groupIds: string[]): boolean {
+    return Object.keys(requests).length > 0 || manualUserIds.length > 0 || groupIds.length > 0
+      || Object.hasOwn(this.#state.keptRestricted ?? {}, itemId);
+  }
+
   #makeGrant(
     itemId: string,
     requests: Record<string, string>,
@@ -1550,7 +1606,7 @@ export class GrantStore {
     const joins = 'joins' in audit ? audit.joins : previous?.joins;
     const placeholder: GrantRecord = {
       itemId,
-      active: Object.keys(requests).length > 0 || manualUserIds.length > 0 || groupIds.length > 0,
+      active: this.#isRestricted(itemId, requests, manualUserIds, groupIds),
       owners: [],
       requests,
       manualUserIds: [...manualUserIds],
@@ -1726,6 +1782,14 @@ function validHouseholdKids(value: unknown): boolean {
       && typeof binding.deviceId === 'string' && binding.deviceId !== '' && binding.scope === 'kids'));
 }
 
+/** Whether a state file's keptRestricted is a map of KeptRestricted. */
+function validKeptRestricted(value: unknown): boolean {
+  const record = (entry: unknown): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
+  return record(value) && Object.values(value).every((kept) => record(kept)
+    && typeof kept.groupId === 'string' && typeof kept.groupName === 'string'
+    && typeof kept.at === 'string' && Number.isFinite(Date.parse(kept.at)));
+}
+
 /** A household's countries when its filter is off. */
 const NO_COUNTRIES: readonly string[] = Object.freeze([]);
 
@@ -1896,6 +1960,7 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   if (kids !== undefined && !validHouseholdKids(kids)) throw new Error('state file has an invalid householdKids');
   const origin = (value as { householdOriginFilters?: unknown }).householdOriginFilters;
   if (origin !== undefined && (!safeMap(origin) || !validOriginFilters(origin))) throw new Error('state file has an invalid householdOriginFilters');
+  if (extra.keptRestricted !== undefined && !validKeptRestricted(extra.keptRestricted)) throw new Error('state file has an invalid keptRestricted');
   if (candidate.version !== 9) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();

@@ -414,6 +414,46 @@ wizard, and no log line, carries a secret's value; they only say whether one is
 set. `GET /v1/setup` returns where each step stands, which settings the
 environment locks, and whether a restart is needed.
 
+### Deleting a group
+
+Deleting a group takes it off every title it gives access to. A title with
+another group, a request or a manual user stays restricted to those. A title
+that **only** this group restricts would become visible to every Jellyfin user,
+so JellyPass asks first: the admin site lists those titles and offers
+
+- **Keep them restricted** (the default): the title is blocked for every
+  non-administrator until an administrator changes its access. It stays so
+  across reconciles and restarts, and shows as **kept restricted** in
+  **Grants**. To undo it, open **Access** on the title: choose groups to give it
+  to them, or choose none to release it to everyone.
+- **Release them to everyone**: JellyPass stops restricting them.
+
+Through the API, `DELETE /v1/groups/{groupId}` without that decision answers
+`409` and changes nothing:
+
+```json
+{
+  "error": "...",
+  "code": "group_titles_unrestricted",
+  "titles": [{ "itemId": "8f...", "name": "Example Film" }],
+  "confirmation": "5d..."
+}
+```
+
+Repeat it as `DELETE /v1/groups/{groupId}?titles=keep&confirmation=5d...` (or
+`titles=release`). The confirmation stands for exactly the titles listed: if
+they have changed since, the answer is another `409`, `group_titles_changed`,
+with the new list. `?dryRun=true` answers `titles` and `confirmation` without
+deleting anything. A group with no such titles is deleted at once, as before;
+scripts that delete groups must handle the `409`. The answer lists the titles in
+`result.keptRestricted` or `result.released`.
+
+A kept title is `keptRestricted` in `GET /v1/grants` (the deleted group and when)
+and in the state file's `keptRestricted` map. `PUT /v1/grants/{itemId}/groups`
+or `/manual` ends it: with groups or users the title is theirs, and with
+`{"groupIds": []}` and no request or manual user on it, it is released. A later
+request for the title gives its household access as usual.
+
 ### Request backfill
 
 The `MEDIA_AVAILABLE` webhook is the fast path, but some Seerr releases fail to
@@ -1316,7 +1356,7 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `PUT` | `/v1/groups/{id}/origin-filter` | Set the household's country filter for Discover rows: `{"countries": ["US", "GB"]}` (ISO 3166-1 alpha-2 codes, at most 100, upper-cased and deduplicated) turns it on with those countries; `{"countries": []}` turns it off. Answers `{"status": "saved", "originCountries": [...]}`. Off by default. Applies to every Discover browse row, trending and top rated included; search, title pages, collections and "Get this" are never filtered. Admin authentication required. See [Country filter](app-design.md#country-filter-discover-rows). |
 | `PUT` | `/v1/jellyfin/version/confirmation` | Allow the untested version Jellyfin runs now: `{"version": "..."}`, exactly as `GET /v1/jellyfin/version` reports it (`409 jellyfin_version_changed` otherwise). |
 | `DELETE` | `/v1/jellyfin/version/confirmation` | Withdraw that confirmation. |
-| `GET` | `/v1/grants` | List grants and synchronization state, with `missingOwners` for owners Jellyfin no longer has. |
+| `GET` | `/v1/grants` | List grants and synchronization state, with `missingOwners` for owners Jellyfin no longer has and `keptRestricted` for a title kept restricted when its last group was deleted. |
 | `GET` | `/v1/grants/{itemId}/plan` | Preview changes for one grant. |
 | `DELETE` | `/v1/grants/{itemId}/requests/{requestId}` | Revoke one request owner; supports `?dryRun=true`. |
 | `PUT` | `/v1/grants/{itemId}/groups` | Replace assigned groups; supports `?dryRun=true`. |
@@ -1332,7 +1372,7 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `POST` | `/v1/groups/{groupId}/kids/devices` | Bind a recent device: `{"recentDevice": "<key>", "label": "Kids TV"}`. Unless a kids profile used it last, JellyPass then deletes the device at Jellyfin (`DELETE /Devices?id=`), which signs its session out; `signOut` says what happened (`revoked`, `not_needed`, `not_found`, `failed`). |
 | `DELETE` | `/v1/groups/{groupId}/kids/devices/{bindingId}?signOut=true` | Unbind a device; with `signOut=true`, also delete it at Jellyfin. |
 | `PUT` | `/v1/groups/{groupId}` | Create or replace a group. With the household app enabled, creating a 101st is refused with `400`. |
-| `DELETE` | `/v1/groups/{groupId}` | Delete a group and reconcile affected grants. |
+| `DELETE` | `/v1/groups/{groupId}` | Delete a group and reconcile affected grants. `409` with the `titles` and a `confirmation` while only this group restricts some titles; repeat with `?titles=keep` or `?titles=release` and `&confirmation=...`. `?dryRun=true` lists them without deleting. See [Deleting a group](#deleting-a-group). |
 | `GET` | `/v1/users` | List Jellyfin users. |
 | `POST` | `/v1/users` | Create a non-administrator Jellyfin user and assign a group. |
 | `PUT` | `/v1/users/{userId}/sign-in` | Mark a non-administrator user passwordless (`{"passwordless": true}`) for one-tap household sign-in. |

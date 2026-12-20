@@ -1,6 +1,7 @@
 import { snapshot, template, differences, looser, mergeManaged, normalizedIdKey, type ManagedPolicy, type KidsProfilePolicyState, validPolicyState, validateManaged } from './kids-policy.js';
 import { deviceHash } from './kids-scope.js';
 import { importPolicy, presets, survey, isUnratedLabel, validateRestrictions, type SurveySnapshot } from './kids-restrictions.js';
+import { createHash } from 'node:crypto';
 import type { LogLevel } from './config.js';
 import type { HouseholdAddressEntry } from './household-addresses.js';
 import { JellyfinError, type JellyfinClient } from './jellyfin.js';
@@ -19,6 +20,7 @@ import type {
   IgnoredWebhook,
   JellyfinItem,
   JellyfinUser,
+  KeptRestricted,
   LibraryCatalogItem,
   LibraryItemSummary,
   RecentSeerrRequest,
@@ -105,6 +107,15 @@ interface PlanContext {
   users: JellyfinUser[];
 }
 
+/** The titles that only a group restricts, which deleting it would make public (see AccessService.deleteGroup). */
+export interface GroupDeletion {
+  groupId: string;
+  /** `name` as the synchronized catalog has it, if it does. */
+  titles: Array<{ itemId: string; name?: string }>;
+  /** Names this group and exactly these titles: a deletion decided on them must send it back. */
+  confirmation: string;
+}
+
 export class UserProvisioningError extends Error {
   public constructor(
     public readonly user: { id: string; name: string },
@@ -129,7 +140,8 @@ export class OperationCancelledError extends Error {
 
 /** A request that conflicts with the current state and must not be applied as asked; served as 409 with `code`. */
 export class ConflictError extends Error {
-  public constructor(message: string, public readonly code: string) {
+  /** `details` are served beside `error` and `code`. */
+  public constructor(message: string, public readonly code: string, public readonly details: Record<string, unknown> = {}) {
     super(message);
     this.name = 'ConflictError';
   }
@@ -192,10 +204,12 @@ export class AccessService {
 
   /**
    * Each grant, with what an administrator removed from its item (`removed`, see GrantState.removedAccess) if anything,
-   * and its owners whose Jellyfin account was gone when it was last applied (`missingOwners`) if any.
+   * its owners whose Jellyfin account was gone when it was last applied (`missingOwners`) if any, and the deleted group
+   * it was kept restricted for (`keptRestricted`, see GrantState.keptRestricted) if it was.
    */
-  public listGrants(): Array<GrantRecord & { removed?: AccessRemovals; missingOwners?: string[] }> {
+  public listGrants(): Array<GrantRecord & { removed?: AccessRemovals; missingOwners?: string[]; keptRestricted?: KeptRestricted }> {
     return this.#store.list().map((grant) => {
+      const keptRestricted = this.#store.getKeptRestricted(grant.itemId);
       const removed = this.#store.getRemovals(grant.itemId);
       const owners = grant.active ? this.#store.resolveOwners(grant) : [];
       const missingOwners = (this.#missingOwners.get(grant.itemId) ?? []).filter((id) => owners.includes(id));
@@ -203,6 +217,7 @@ export class AccessService {
         ...grant,
         ...(removed.userIds || removed.groupIds ? { removed } : {}),
         ...(missingOwners.length > 0 ? { missingOwners } : {}),
+        ...(keptRestricted ? { keptRestricted } : {}),
       };
     });
   }
@@ -1722,11 +1737,51 @@ export class AccessService {
     });
   }
 
-  public deleteGroup(groupId: string): Promise<{ groupId: string; affectedItems: string[] }> {
+  /** What deleting a group would leave public (see GroupDeletion), without changing anything. */
+  public previewDeleteGroup(groupId: string): Promise<GroupDeletion> {
+    return this.#exclusive(async () => this.#groupDeletion(groupId));
+  }
+
+  #groupDeletion(groupId: string): GroupDeletion {
+    const id = normalizeId(groupId);
+    const names = new Map(this.#store.getCatalog().items.map((item) => [normalizeId(item.id), item.name]));
+    const titles = this.#store.listItemsOnlyInGroup(id).map((itemId) => {
+      const name = names.get(itemId);
+      return { itemId, ...(name !== undefined ? { name } : {}) };
+    });
+    // The group's creation time too, so an answer about a deleted group is none about another made under its ID.
+    const seen = JSON.stringify([id, this.#store.getGroup(id)?.createdAt, titles.map((title) => title.itemId)]);
+    return { groupId: id, titles, confirmation: createHash('sha256').update(seen).digest('hex') };
+  }
+
+  /**
+   * Deletes a group. Titles only it restricts would become public, so with any the caller must say what happens to them
+   * (`choice.titles`: `keep` them restricted for nobody, or `release` them) and show which ones that was decided for
+   * (`choice.confirmation`, from previewDeleteGroup or the refusal). Otherwise it is refused with ConflictError, listing
+   * them, and nothing changes. The check and the deletion are one step, so no title can join them in between.
+   */
+  public deleteGroup(groupId: string, choice: { titles?: 'keep' | 'release'; confirmation?: string } = {}): Promise<{ groupId: string; affectedItems: string[]; keptRestricted: string[]; released: string[] }> {
     return this.#exclusive(async () => {
-      const results = await this.#store.deleteGroup(groupId);
+      const { titles, confirmation } = this.#groupDeletion(groupId);
+      if (titles.length > 0 && (!choice.titles || choice.confirmation !== confirmation)) {
+        const changed = choice.titles !== undefined && choice.confirmation !== undefined;
+        throw new ConflictError(
+          changed
+            ? 'the titles only this group restricts have changed since they were listed; nothing was deleted, so review them again'
+            : `${titles.length} title(s) are restricted only by this group and would become visible to every user; nothing was deleted, so choose whether to keep them restricted or release them`,
+          changed ? 'group_titles_changed' : 'group_titles_unrestricted',
+          { titles, confirmation },
+        );
+      }
+      const results = await this.#store.deleteGroup(groupId, choice.titles ?? 'keep');
       for (const result of results) await this.#reconcileGrant(result.current);
-      return { groupId: normalizeId(groupId), affectedItems: results.map((result) => result.current.itemId) };
+      const itemIds = titles.map((title) => title.itemId);
+      return {
+        groupId: normalizeId(groupId),
+        affectedItems: results.map((result) => result.current.itemId),
+        keptRestricted: choice.titles === 'release' ? [] : itemIds,
+        released: choice.titles === 'release' ? itemIds : [],
+      };
     });
   }
 

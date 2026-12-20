@@ -241,6 +241,24 @@ export interface GrantState {
    * with the household. Additive in 9: an earlier build keeps the field as it is without reading it.
    */
   householdOriginFilters?: Record<string, HouseholdOriginFilter>;
+  /**
+   * Items an administrator kept restricted when deleting the last group on their grant, by item ID (see KeptRestricted).
+   * Its own top-level map, as a grant is rebuilt from a fixed field list. Additive in 9: an earlier build keeps the field
+   * without reading it, and keeps such a grant active (blocked for every non-administrator) until it rebuilds it.
+   */
+  keptRestricted?: Record<string, KeptRestricted>;
+}
+
+/**
+ * A grant kept active with nobody on it: its last group was deleted and an administrator chose to keep the title
+ * restricted, so it is blocked for every non-administrator. It lasts until an administrator sets the grant's groups or
+ * manual users (none releases the title); nothing automatic ends it, and it follows the grant to another item.
+ */
+export interface KeptRestricted {
+  /** The deleted group, for administrators to recognize. */
+  groupId: string;
+  groupName: string;
+  at: string;
 }
 
 /**
