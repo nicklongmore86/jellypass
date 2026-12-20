@@ -158,7 +158,10 @@ The user objects Jellyfin answers with on a household hostname (sign-in,
 manages in `Policy.BlockedTags`, as each names a title the user may not see.
 Everything else in them is kept, your own blocked tags included. The profile
 picker's `/Users/Public`, which needs no sign-in, has only each profile's ID, name,
-picture and whether it has a password, and no policy.
+picture and whether it has a password, and no policy. The same tags are left out
+of the tag lists Jellyfin's filter menus use (`/Items/Filters`) and of the
+messages Jellyfin sends over the WebSocket, which is not compressed. A message
+JellyPass cannot read closes that connection, and clients connect again.
 
 A path Jellyfin might read otherwise than JellyPass (an encoded slash or
 backslash, a `.` or `..` segment, a backslash, invalid percent-encoding, a

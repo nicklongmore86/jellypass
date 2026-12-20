@@ -3,6 +3,7 @@
 // user objects that name titles the member may not know of.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -361,5 +362,202 @@ describe('the Jellyfin Enhanced routes that can tell of other users, on a househ
     assert.deepEqual((await (await startApp(t, Object.assign(world(), plugin(older)))).get('/JellyfinEnhanced/bootstrap')).json(), older);
     const unreadable = await (await startApp(t, Object.assign(world(), plugin(JSON.stringify({ Prefetched: { ActiveStreamSessions: sessions } }).slice(0, -1))))).get('/JellyfinEnhanced/bootstrap');
     assert.deepEqual([unreadable.status, unreadable.text.includes('Bob')], [502, false]);
+  });
+});
+
+// Jellyfin 12.1 and later send a user their whole user object whenever their policy changes, which it does for every new
+// private title; 10.11 and 12.0 send it when the user is renamed. It sends every message as one whole, unencoded JSON text.
+describe('what Jellyfin sends over a household host\'s WebSocket', { timeout: 60_000 }, () => {
+  const TITLE = '55550000555500005555000055550000';
+  const frame = (payload, { fin = true, opcode = 1, reserved = 0, masked = false } = {}) => {
+    const body = Buffer.from(payload);
+    const size = body.length < 126 ? Buffer.from([body.length]) : body.length < 65_536 ? Buffer.from([126, body.length >> 8, body.length & 255]) : Buffer.concat([Buffer.from([127, 0, 0, 0, 0]), Buffer.from(Uint32Array.of(body.length).buffer).reverse()]);
+    if (masked) size[0] |= 0x80;
+    return Buffer.concat([Buffer.from([(fin ? 0x80 : 0) | (reserved << 4) | opcode]), size, ...(masked ? [Buffer.alloc(4)] : []), body]);
+  };
+  const message = (type, data) => JSON.stringify({ MessageId: 'm', Data: data, MessageType: type });
+  const policy = (...tags) => ({ IsAdministrator: false, BlockedTags: ['violence', ...tags, 'jfa:privateer'] });
+  const updated = (pad = '') => message('UserUpdated', { Id: ALICE, Name: `Zoë${pad}`, Policy: policy(`jfa:private:${TITLE}`, 'JFA:Private:66660000666600006666000066660000') });
+  const cleaned = (pad = '') => message('UserUpdated', { Id: ALICE, Name: `Zoë${pad}`, Policy: policy() });
+  // Each ordinary message as Jellyfin writes it, whose spacing, number spelling and escapes must survive.
+  const ordinary = ['{"MessageType":"ForceKeepAlive","Data":60}', '{ "Data" : 1.0, "MessageType":"LibraryChanged" }', message('Sessions', [{ UserName: 'Zo\u00eb', Tags: ['violence'] }]), '{"MessageType":"GeneralCommand","Data":{"Arguments":{"Text":"\\u003Cjfa:private: in a sentence\\u003E"}}}', JSON.stringify({ Data: 'x'.repeat(70_000) })];
+
+  /** A household host in front of a Jellyfin that accepts a WebSocket and then sends what the test has it send. */
+  async function open(t, { accept = '', headers = '', first = Buffer.alloc(0) } = {}) {
+    const upstream = createServer();
+    let request;
+    const connected = new Promise((resolve) => upstream.on('upgrade', (incoming, socket) => {
+      request = incoming;
+      socket.on('error', () => {});
+      socket.on('end', () => socket.end());
+      socket.write(Buffer.concat([Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${accept}\r\n`), first]));
+      resolve(socket);
+    }));
+    await listen(t, upstream);
+    const { member } = makeServers({ getHouseholdAddresses: () => ({}), getHouseholdMemberIds: (id) => (id === 'grove' ? [ALICE] : undefined), isPasswordless: () => false, canJoinLibrary: () => false }, { webhook: 'w', admin: 'a' }, undefined, {
+      householdGateway: { jellyfinUrl: `http://127.0.0.1:${upstream.address().port}`, domain: 'example.test', hostPrefix: 'jelly-' },
+    });
+    const client = connect(await listen(t, member), '127.0.0.1');
+    t.after(() => client.destroy());
+    client.on('error', () => {});
+    let seen = Buffer.alloc(0);
+    client.on('data', (chunk) => { seen = Buffer.concat([seen, chunk]); });
+    let closed = false;
+    client.once('close', () => { closed = true; });
+    client.write(upgradeRequest('/socket', HOST_A, headers));
+    const jellyfin = await connected;
+    const until = async (done, what) => {
+      for (let tries = 0; !done(); tries += 1) {
+        assert.ok(tries < 500, `${what}: ${seen.length} bytes, closed ${closed}`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    await until(() => seen.includes('\r\n\r\n') || closed, 'no answer to the upgrade');
+    const head = seen.subarray(0, seen.indexOf('\r\n\r\n')).toString();
+    const sent = () => seen.subarray(seen.indexOf('\r\n\r\n') + 4);
+    return {
+      client, jellyfin, request, head, sent,
+      closes: (what = 'the connection') => until(() => closed && jellyfin.destroyed, `${what} was left open`),
+      receives: async (bytes, what = 'the relayed bytes') => {
+        await until(() => sent().length >= bytes.length || closed, what);
+        assert.ok(sent().equals(bytes), `${what}: ${sent().subarray(0, 300)}`);
+      },
+    };
+  }
+  const named = (bytes) => bytes.toString('latin1').toLowerCase().includes('jfa:private:') || bytes.includes(TITLE);
+
+  it('leaves JellyPass\'s own tags out of the user, whole, in fragments, in pieces or with the answer to the upgrade', async (t) => {
+    const text = Buffer.from(updated());
+    // Between the two bytes of ë, and within the tag.
+    const cuts = [text.indexOf('ë') + 1, text.indexOf('private') + 3];
+    const ping = frame('p', { opcode: 9 });
+    const fragments = [frame(text.subarray(0, cuts[0]), { fin: false }), ping, frame('', { fin: false, opcode: 0 }), frame(text.subarray(cuts[0], cuts[1]), { fin: false, opcode: 0 }), frame(text.subarray(cuts[1]), { opcode: 0 })];
+    for (const [name, sends, expected] of [
+      ['whole', [frame(text)], [frame(cleaned())]],
+      ['in fragments with a ping between', fragments, [ping, frame(cleaned())]],
+      ['past 64 KiB', [frame(updated('x'.repeat(70_000)))], [frame(cleaned('x'.repeat(70_000)))]],
+      ['among others', [frame(ordinary[0]), frame(text), frame(ordinary[1])], [frame(ordinary[0]), frame(cleaned()), frame(ordinary[1])]],
+    ]) {
+      const whole = await open(t);
+      whole.jellyfin.write(Buffer.concat(sends));
+      await whole.receives(Buffer.concat(expected), name);
+      const early = await open(t, { first: Buffer.concat(sends) });
+      await early.receives(Buffer.concat(expected), `${name}, with the upgrade`);
+    }
+    const pieces = await open(t);
+    pieces.jellyfin.setNoDelay(true);
+    for (const byte of Buffer.concat(fragments)) {
+      pieces.jellyfin.write(Buffer.from([byte]));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await pieces.receives(Buffer.concat([ping, frame(cleaned())]), 'in pieces');
+  });
+
+  it('is otherwise relayed byte for byte, in order, both ways', async (t) => {
+    const socket = await open(t);
+    const bytes = Buffer.concat([...ordinary.map((text) => frame(text)), frame('', { opcode: 9 }), frame('"a', { fin: false }), frame('pong', { opcode: 10 }), frame('b"', { opcode: 0 }), frame(Buffer.from([3, 232]), { opcode: 8 })]);
+    const expected = Buffer.concat([...ordinary.map((text) => frame(text)), frame('', { opcode: 9 }), frame('pong', { opcode: 10 }), frame('"a', { fin: false }), frame('b"', { opcode: 0 }), frame(Buffer.from([3, 232]), { opcode: 8 })]);
+    socket.jellyfin.write(bytes);
+    await socket.receives(expected);
+    const said = frame('{"MessageType":"KeepAlive"}', { masked: true });
+    const heard = new Promise((resolve) => socket.jellyfin.once('data', resolve));
+    socket.client.write(said);
+    assert.ok((await heard).equals(said));
+    // A connection Jellyfin ends is ended for the client too, once it has what Jellyfin sent last.
+    const last = Array.from({ length: 40 }, (_, index) => frame(JSON.stringify({ Data: String(index).repeat(20_000) })));
+    socket.client.pause();
+    socket.jellyfin.end(Buffer.concat(last));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    socket.client.resume();
+    await socket.receives(Buffer.concat([expected, ...last]), 'what Jellyfin sent last');
+    await socket.closes();
+  });
+
+  it('is not compressed, which JellyPass could not read', async (t) => {
+    const offered = await open(t, { headers: 'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n' });
+    assert.match(offered.head, /^HTTP\/1\.1 101 /);
+    assert.equal(offered.request.headers['sec-websocket-extensions'], undefined);
+    const insisted = await open(t, { accept: 'Sec-WebSocket-Extensions: permessage-deflate\r\n' });
+    assert.match(insisted.head, /^HTTP\/1\.1 502 /);
+    await insisted.closes();
+  });
+
+  it('closes the connection, and relays none of it, when a message cannot be read', async (t) => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    const huge = Buffer.concat([Buffer.from([0x81, 127, 0, 0, 0, 0, 0x40, 0, 0, 0]), Buffer.from(updated())]);
+    for (const [name, bytes] of Object.entries({
+      'not JSON': frame(updated().slice(0, -1)),
+      'binary that is not JSON': frame(Buffer.from(updated()).subarray(1), { opcode: 2 }),
+      'compressed': frame(updated(), { reserved: 4 }),
+      'masked': frame(updated(), { masked: true }),
+      'an unknown kind of frame': frame(updated(), { opcode: 3 }),
+      'a fragment of nothing': frame(updated(), { opcode: 0 }),
+      'a message begun within another': Buffer.concat([frame('"a', { fin: false }), frame(updated())]),
+      'a control frame in fragments': frame('p', { opcode: 9, fin: false }),
+      'a control frame too long': frame(updated(), { opcode: 9 }),
+      'too large': huge,
+      'a length past any number': Buffer.concat([Buffer.from([0x81, 127, 255, 255, 255, 255, 255, 255, 255, 255]), Buffer.from(updated())]),
+    })) {
+      const before = warn.mock.callCount();
+      const socket = await open(t);
+      socket.jellyfin.write(frame(ordinary[0]));
+      await socket.receives(frame(ordinary[0]), name);
+      socket.jellyfin.write(bytes);
+      await socket.closes(name);
+      assert.ok(frame(ordinary[0]).equals(socket.sent()), `${name}: ${socket.sent()}`);
+      assert.equal(warn.mock.callCount(), before + 1, name);
+      assert.equal(named(Buffer.from(String(warn.mock.calls.at(-1).arguments[0]))), false);
+    }
+    // One Jellyfin ends part way through is not a fault, but is not relayed either.
+    const cut = await open(t);
+    cut.jellyfin.end(frame(updated()).subarray(0, -5));
+    await cut.closes();
+    assert.equal(cut.sent().length, 0);
+  });
+
+  it('holds back no more than the largest message it reads, in however many fragments', async (t) => {
+    const { JellyfinMessages, MAX_MESSAGE_BYTES } = await import('../dist/managed-tags.js');
+    const filter = new JellyfinMessages();
+    t.after(() => filter.destroy());
+    const failed = new Promise((resolve) => filter.once('error', resolve));
+    const part = frame('x'.repeat(65_000), { fin: false, opcode: 0 });
+    filter.write(frame('"', { fin: false }));
+    let written = 0;
+    for (; written <= MAX_MESSAGE_BYTES && !filter.destroyed; written += part.length) {
+      filter.write(part);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.match((await failed).message, /too large/);
+    assert.equal(filter.read(), null);
+  });
+});
+
+// Jellyfin 10.11 answers /Items/Filters with the tags of every title in the libraries a user may open, their blocked
+// tags notwithstanding.
+describe('the tag lists a household host answers with', { timeout: 60_000 }, () => {
+  const TITLE = '55550000555500005555000055550000';
+  it('leave out JellyPass\'s own tags, and nothing else', async (t) => {
+    const answer = { Genres: ['Drama'], Tags: ['family', `jfa:private:${TITLE}`, 'jfa:privateer'], OfficialRatings: ['PG'], Years: [1999] };
+    let body = JSON.stringify(answer);
+    const app = await startApp(t, Object.assign(world(), {
+      relayedAnswer(request, response, route) {
+        if (!route.startsWith('/items')) return false;
+        response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }).end(body);
+        return true;
+      },
+    }));
+    const paths = ['/Items/Filters', `/emby/items/FILTERS/?userId=${ALICE}&parentId=1`, '/Items/Filters2?recursive=true'];
+    for (const pathname of paths) {
+      const filtered = await app.get(pathname);
+      assert.deepEqual([filtered.status, filtered.json()], [200, { ...answer, Tags: ['family', 'jfa:privateer'] }], pathname);
+      assert.equal(filtered.headers['content-length'], String(filtered.body.length));
+    }
+    // The items themselves are only those the caller may see, and are relayed as they come.
+    assert.equal((await app.get('/Items?fields=Tags')).text, body);
+    body = body.slice(0, -1);
+    for (const pathname of paths) {
+      const unreadable = await app.get(pathname);
+      assert.deepEqual([unreadable.status, unreadable.text.includes(TITLE)], [502, false], pathname);
+    }
   });
 });

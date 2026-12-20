@@ -5,8 +5,8 @@ import https from 'node:https';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
-import { TAG_PREFIX } from './access-service.js';
 import { householdRouteAllowed, parseAdditionalPluginRoutes, historicallyRefusedPluginRoute } from './gateway-route-policy.js';
+import { JellyfinMessages, withoutManagedTags } from './managed-tags.js';
 import type { HouseholdAppHandler, JellyfinCaller } from './app-api.js';
 import { NEVER_STORE, type AppAssets } from './app-assets.js';
 import { ClientIpResolver, normaliseIp } from './client-ip.js';
@@ -30,6 +30,12 @@ const AUTHENTICATE_BY_ID_ROUTE = /^\/users\/([^/]+)\/authenticate$/;
 const LOGOUT_PATH = '/sessions/logout';
 const FORGOT_PASSWORD_PATHS = new Set(['/users/forgotpassword', '/users/forgotpassword/pin']);
 const MAX_TRANSFORMED_JSON_BYTES = 2 * 1024 * 1024;
+/**
+ * The {@link jellyfinRoute}s Jellyfin answers with the tags in use in a library. 10.11 lists those of titles the caller is
+ * blocked from too (`/Items/Filters`); 12 does not, but lists JellyPass's own tags for the titles they may see. Anywhere
+ * else a tag comes only with its own item, which the caller can already see.
+ */
+const TAG_LIST_ROUTES = new Set(['/items/filters', '/items/filters2']);
 /** What the Jellyfin Enhanced plugin's script loads first (a {@link jellyfinRoute}). */
 const ENHANCED_BOOTSTRAP_ROUTE = '/jellyfinenhanced/bootstrap';
 /**
@@ -363,6 +369,10 @@ export class HouseholdGateway {
       }, { failClosed: true });
       return;
     }
+    if (request.method === 'GET' && TAG_LIST_ROUTES.has(route as string)) {
+      await this.#proxyJson(request, response, 'invalid_jellyfin_response', withoutManagedTags, { failClosed: true });
+      return;
+    }
     if (request.method === 'GET' && route === ENHANCED_BOOTSTRAP_ROUTE) {
       await this.#proxyJson(request, response, 'invalid_jellyfin_response', withoutActiveStreams, { failClosed: true });
       return;
@@ -488,9 +498,15 @@ export class HouseholdGateway {
     });
   }
 
-  /** Relays a WebSocket upgrade the household host has checked to Jellyfin, and then its bytes both ways. */
+  /**
+   * Relays a WebSocket upgrade the household host has checked to Jellyfin, then the client's bytes as they are and
+   * Jellyfin's messages without the tags JellyPass manages (see {@link JellyfinMessages}).
+   */
   #relayUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, exchange: Exchange): void {
-    const upstream = this.#transport().request(this.#requestOptions(request));
+    // No extension is offered: Jellyfin uses none, and its messages could not be read if something before it compressed them.
+    const headers: IncomingHttpHeaders = { ...request.headers };
+    delete headers['sec-websocket-extensions'];
+    const upstream = this.#transport().request(this.#requestOptions(request, headers));
     let upgraded = false;
     this.#webSockets.set(socket, () => {
       exchange.clientGone();
@@ -519,13 +535,25 @@ export class HouseholdGateway {
         socket.destroy();
         return;
       }
+      if (upstreamResponse.headers['sec-websocket-extensions'] !== undefined) {
+        console.warn(JSON.stringify({ level: 'warn', message: 'household gateway websocket extension not offered' }));
+        upstreamSocket.destroy();
+        socket.end(`HTTP/1.1 502 Bad Gateway\r\n${neverStoreHeaders()}Connection: close\r\n\r\n`, () => socket.destroy());
+        return;
+      }
+      const messages = new JellyfinMessages();
+      messages.on('error', (error) => {
+        console.warn(JSON.stringify({ level: 'warn', message: 'household gateway websocket message cannot be read', error: error.message }));
+        socket.destroy();
+        upstreamSocket.destroy();
+      });
       const status = upstreamResponse.statusCode ?? 101;
       socket.write(`HTTP/1.1 ${status} ${upstreamResponse.statusMessage ?? 'Switching Protocols'}\r\n`);
       for (let index = 0; index < upstreamResponse.rawHeaders.length; index += 2) {
         socket.write(`${upstreamResponse.rawHeaders[index]}: ${upstreamResponse.rawHeaders[index + 1]}\r\n`);
       }
       socket.write('\r\n');
-      if (upstreamHead.length) socket.write(upstreamHead);
+      if (upstreamHead.length) messages.write(upstreamHead);
       if (head.length) upstreamSocket.write(head);
       // A peer that vanishes without FIN/RST (sleeping TV, dropped NAT mapping) never surfaces as an error on its own:
       // TCP keepalive lets the kernel notice a dead peer, and the idle timers close connections with no traffic at all
@@ -550,11 +578,12 @@ export class HouseholdGateway {
         clearTimeout(idleTimer);
         clearTimeout(upstreamIdleTimer);
       };
-      // The relay is a byte pipe that never parses frames, so it cannot inject a WebSocket close frame without risking
-      // one in the middle of a relayed frame. Shutdown instead sends FIN both ways and destroys whatever lingers.
+      // The client's frames are never parsed, so a WebSocket close frame sent to Jellyfin could land in the middle of one.
+      // Shutdown instead sends FIN both ways and destroys whatever lingers.
       this.#webSockets.set(socket, () => {
         clearTimers();
-        upstreamSocket.unpipe(socket);
+        upstreamSocket.unpipe(messages);
+        messages.unpipe(socket);
         socket.unpipe(upstreamSocket);
         socket.end();
         upstreamSocket.end();
@@ -565,13 +594,19 @@ export class HouseholdGateway {
       });
       socket.once('close', () => {
         clearTimers();
+        messages.destroy();
         upstreamSocket.destroy();
       });
       upstreamSocket.once('close', () => {
-        clearTimers();
-        socket.destroy();
+        const finish = () => {
+          clearTimers();
+          socket.destroy();
+        };
+        // Jellyfin's last messages may still be waiting for a slow client, which the idle timer keeps bounding.
+        if (upstreamSocket.readableEnded && !messages.readableEnded && !messages.destroyed) messages.once('end', finish);
+        else finish();
       });
-      upstreamSocket.pipe(socket).pipe(upstreamSocket);
+      upstreamSocket.pipe(messages).pipe(socket).pipe(upstreamSocket);
     });
     upstream.on('response', (upstreamResponse) => {
       upstreamResponse.resume();
@@ -2098,17 +2133,6 @@ function decodedBody(headers: IncomingHttpHeaders, body: Buffer, limit: number):
   if (coding === 'br') return brotliDecompressSync(body, { maxOutputLength: limit });
   if (coding === 'deflate') return inflateSync(body, { maxOutputLength: limit });
   throw new Error('unknown content coding');
-}
-
-/**
- * JSON without the tags JellyPass manages (TAG_PREFIX, in any case) in any list in it. Each names a private title, and a
- * user's `Policy.BlockedTags` has one for every title they may not see. Every other value, an administrator's own tags
- * included, is kept, whatever case Jellyfin was asked to write the property names in.
- */
-function withoutManagedTags(value: unknown): unknown {
-  if (Array.isArray(value)) return value.filter((entry) => !(typeof entry === 'string' && entry.trim().toLowerCase().startsWith(TAG_PREFIX))).map(withoutManagedTags);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, withoutManagedTags(entry)]));
 }
 
 /**
