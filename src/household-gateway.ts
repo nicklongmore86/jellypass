@@ -395,7 +395,8 @@ export class HouseholdGateway {
     return userIds.length || itemIds.length ? { kind: 'caller', userIds, itemIds } : { kind: 'proxy' };
   }
 
-  public handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, householdId: string): void {
+  /** Answers or relays a WebSocket upgrade. Throws, or rejects, only on an error of its own: the caller then closes `socket`. */
+  public handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, householdId: string): void | Promise<void> {
     const exchange = this.#exchange();
     // Node's HTTP server detaches its own socket error listener before emitting 'upgrade', so a client
     // reset (ECONNRESET/EPIPE) on an unguarded upgrade socket is an unhandled 'error' event that kills the process.
@@ -443,7 +444,7 @@ export class HouseholdGateway {
     // (on a bound device, the kids profiles' tokens alone). Shutdown closes an upgrade still being checked like any other.
     this.#webSockets.set(socket, () => socket.destroy());
     socket.once('close', () => this.#webSockets.delete(socket));
-    this.#scopeOf(request, requestUrl, householdId, householdMemberIds, false).then(async (scope) => ({
+    return this.#scopeOf(request, requestUrl, householdId, householdMemberIds, false).then(async (scope) => ({
       scope,
       member: await this.#tokenIsMember(credentials, [...scope.effectiveMemberIds]),
     })).then(({ scope, member }) => {

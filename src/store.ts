@@ -191,14 +191,14 @@ export class GrantStore {
   }
 
   public get(itemId: string): GrantRecord | undefined {
-    const grant = this.#state.grants[normalizeId(itemId)];
+    const grant = own(this.#state.grants, normalizeId(itemId));
     return grant ? clone(grant) : undefined;
   }
 
   public getKidsRestrictions(groupId: string): KidsRestrictions | null {
     const id = normalizeId(groupId);
-    if (!this.#state.groups[id]) throw new Error('group not found');
-    return structuredClone(this.#state.kidsRestrictions?.[id] ?? null);
+    if (!own(this.#state.groups, id)) throw new Error('group not found');
+    return structuredClone(own(this.#state.kidsRestrictions, id) ?? null);
   }
 
   public async saveKidsRestrictions(groupId: string, input: unknown): Promise<KidsRestrictions> {
@@ -269,7 +269,7 @@ export class GrantStore {
 
   public async setHouseholdFeatures(groupId: string, features: { appEnabled?: boolean; tvAddonEnabled?: boolean }): Promise<AccessGroup> {
     this.#assertOpen();
-    const group = this.#state.groups[normalizeId(groupId)];
+    const group = own(this.#state.groups, normalizeId(groupId));
     if (!group) throw new Error('group not found');
     if (features.tvAddonEnabled !== undefined && this.#tvAddonHouseholds !== undefined && features.tvAddonEnabled !== group.tvAddonEnabled) {
       throw new Error(TV_ADDON_LOCKED);
@@ -284,7 +284,7 @@ export class GrantStore {
   }
 
   public getGroup(groupId: string): AccessGroup | undefined {
-    const group = this.#state.groups[normalizeId(groupId)];
+    const group = own(this.#state.groups, normalizeId(groupId));
     return group ? clone(group) : undefined;
   }
 
@@ -304,7 +304,7 @@ export class GrantStore {
   public async setHouseholdAddresses(groupIdInput: string, entry: HouseholdAddressEntry | undefined): Promise<void> {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
-    if (!this.#state.groups[groupId]) throw new Error('group not found');
+    if (!own(this.#state.groups, groupId)) throw new Error('group not found');
     const { [groupId]: _, ...others } = this.#state.householdAddresses ?? {};
     const next = entry ? { ...others, [groupId]: clone(entry) } : others;
     if (Object.keys(next).length > 0) this.#state.householdAddresses = next;
@@ -319,7 +319,7 @@ export class GrantStore {
    */
   public getHouseholdKids(groupIdInput: string): Readonly<HouseholdKids> | undefined {
     this.#kidsSnapshot ??= deepFreeze(clone(this.#state.householdKids ?? {}));
-    return this.#kidsSnapshot[normalizeId(groupIdInput)];
+    return own(this.#kidsSnapshot, normalizeId(groupIdInput));
   }
 
   /**
@@ -330,8 +330,8 @@ export class GrantStore {
   public async setHouseholdKids(groupIdInput: string, change: { enabled?: boolean; profileIds?: string[] }, actor: KidsActor): Promise<HouseholdKids> {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
-    if (!this.#state.groups[groupId]) throw new Error('group not found');
-    const current = this.#state.householdKids?.[groupId] ?? emptyKids(actor);
+    if (!own(this.#state.groups, groupId)) throw new Error('group not found');
+    const current = own(this.#state.householdKids, groupId) ?? emptyKids(actor);
     let profileIds = current.profileIds;
     if (change.profileIds !== undefined) {
       profileIds = [...new Set(change.profileIds.map(normalizeId))].sort();
@@ -355,8 +355,8 @@ export class GrantStore {
   public async addKidsDevice(groupIdInput: string, binding: KidsDeviceBinding): Promise<HouseholdKids> {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
-    if (!this.#state.groups[groupId]) throw new Error('group not found');
-    const current = this.#state.householdKids?.[groupId] ?? emptyKids(binding.boundBy);
+    if (!own(this.#state.groups, groupId)) throw new Error('group not found');
+    const current = own(this.#state.householdKids, groupId) ?? emptyKids(binding.boundBy);
     if (Object.values(current.devices).some((existing) => existing.deviceId === binding.deviceId)) throw new Error('device is already in use as a kids device of this household');
     if (Object.hasOwn(current.devices, binding.id)) throw new Error('binding ID is already in use');
     const next: HouseholdKids = { ...current, devices: { ...current.devices, [binding.id]: clone(binding) }, updatedAt: binding.boundAt, updatedBy: binding.boundBy };
@@ -369,7 +369,7 @@ export class GrantStore {
   public async removeKidsDevice(groupIdInput: string, bindingId: string, actor: KidsActor): Promise<KidsDeviceBinding | undefined> {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
-    const current = this.#state.householdKids?.[groupId];
+    const current = own(this.#state.householdKids, groupId);
     if (!current || !Object.hasOwn(current.devices, bindingId)) return undefined;
     const { [bindingId]: removed, ...devices } = current.devices;
     this.#setKids(groupId, { ...current, devices, updatedAt: new Date().toISOString(), updatedBy: actor });
@@ -394,7 +394,7 @@ export class GrantStore {
   public async setHouseholdOriginCountries(groupIdInput: string, countriesInput: unknown): Promise<string[]> {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
-    if (!this.#state.groups[groupId]) throw new Error('group not found');
+    if (!own(this.#state.groups, groupId)) throw new Error('group not found');
     const countries = normalizeOriginCountries(countriesInput);
     this.#setOriginFilter(groupId, countries);
     await this.#save();
@@ -615,7 +615,7 @@ export class GrantStore {
 
   /** Whether an administrator revoked the request from that item (see GrantState.revokedRequests). */
   public isRequestRevoked(requestId: string, itemId: string): boolean {
-    return this.#state.revokedRequests?.[requestId]?.includes(normalizeId(itemId)) ?? false;
+    return own(this.#state.revokedRequests, requestId)?.includes(normalizeId(itemId)) ?? false;
   }
 
   /** Whether an administrator removed the user or group from that item (see GrantState.removedAccess). */
@@ -652,12 +652,12 @@ export class GrantStore {
     this.#assertOpen();
     const itemId = normalizeId(input.itemId);
     const userId = normalizeId(input.userId);
-    const previous = this.#state.grants[itemId];
+    const previous = own(this.#state.grants, itemId);
     const requests = this.isRequestRevoked(input.requestId, itemId)
       ? { ...(previous?.requests ?? {}) }
       : { ...(previous?.requests ?? {}), [input.requestId]: userId };
     const manualUserIds = previous?.manualUserIds ?? [];
-    const requesterGroupIds = (input.groupIds ?? []).map(normalizeId).filter((id) => this.#state.groups[id]);
+    const requesterGroupIds = (input.groupIds ?? []).map(normalizeId).filter((id) => own(this.#state.groups, id));
     const groupIds = [...new Set([...(previous?.groupIds ?? []), ...requesterGroupIds])].sort();
     const next = this.#makeGrant(itemId, requests, manualUserIds, groupIds, previous, input.mediaType);
     this.#state.grants[itemId] = next;
@@ -685,8 +685,8 @@ export class GrantStore {
 
   #revokeRequest(itemIdInput: string, requestId: string): RevokeResult | undefined {
     const itemId = normalizeId(itemIdInput);
-    const previous = this.#state.grants[itemId];
-    if (!previous || !(requestId in previous.requests)) return undefined;
+    const previous = own(this.#state.grants, itemId);
+    if (!previous || !Object.hasOwn(previous.requests, requestId)) return undefined;
     const requests = { ...previous.requests };
     const requester = requests[requestId] as string;
     delete requests[requestId];
@@ -716,10 +716,10 @@ export class GrantStore {
 
   #setGrantGroups(itemIdInput: string, groupIdsInput: string[]): RevokeResult {
     const itemId = normalizeId(itemIdInput);
-    const previous = this.#state.grants[itemId];
+    const previous = own(this.#state.grants, itemId);
     if (!previous) throw new Error(`grant not found: ${itemId}`);
     const groupIds = [...new Set(groupIdsInput.map(normalizeId))].sort();
-    const missing = groupIds.filter((id) => !this.#state.groups[id]);
+    const missing = groupIds.filter((id) => !own(this.#state.groups, id));
     if (missing.length > 0) throw new Error(`group not found: ${missing.join(', ')}`);
     const result = this.#replaceGrant(previous, previous.requests, previous.manualUserIds, groupIds);
     this.#recordAdministratorChange(itemId, previous, previous.manualUserIds, groupIds);
@@ -766,10 +766,10 @@ export class GrantStore {
     const results: Array<{ previous?: GrantRecord; current: GrantRecord }> = [];
     for (const input of inputs) {
       const itemId = normalizeId(input.itemId);
-      const previous = this.#state.grants[itemId];
+      const previous = own(this.#state.grants, itemId);
       const manualUserIds = [...new Set(input.userIds.map(normalizeId))].sort();
       const groupIds = [...new Set(input.groupIds.map(normalizeId))].sort();
-      const missing = groupIds.filter((id) => !this.#state.groups[id]);
+      const missing = groupIds.filter((id) => !own(this.#state.groups, id));
       if (missing.length > 0) throw new Error(`group not found: ${missing.join(', ')}`);
       const current = this.#makeGrant(itemId, previous?.requests ?? {}, manualUserIds, groupIds, previous, input.mediaType);
       this.#state.grants[itemId] = current;
@@ -783,7 +783,7 @@ export class GrantStore {
     this.#assertOpen();
     const id = normalizeId(input.id);
     const now = new Date().toISOString();
-    const previous = this.#state.groups[id];
+    const previous = own(this.#state.groups, id);
     if (this.#limitHouseholds && !previous && this.countGroups() >= MAX_HOUSEHOLDS) throw new Error(`groups must be at most ${MAX_HOUSEHOLDS}`);
     const group: AccessGroup = {
       id,
@@ -796,7 +796,7 @@ export class GrantStore {
     };
     this.#state.groups[id] = group;
     // A member who leaves takes their hidden titles with them: rejoining starts with none.
-    for (const member of Object.keys(this.#state.appHiddenTitles?.[id] ?? {})) {
+    for (const member of Object.keys(own(this.#state.appHiddenTitles, id) ?? {})) {
       if (!this.#isMember(id, member)) this.#setHiddenTitles(id, member, {});
     }
     // ...and stops being one of its kids profiles; its Kids mode and bound devices are kept.
@@ -897,11 +897,11 @@ export class GrantStore {
   #planJoin(input: { itemId: string; userId: string; groupIds: string[] }): { previous: GrantRecord; join: LibraryJoin } | undefined {
     const itemId = normalizeId(input.itemId);
     const userId = normalizeId(input.userId);
-    const previous = this.#state.grants[itemId];
+    const previous = own(this.#state.grants, itemId);
     if (!previous?.active || Object.keys(previous.requests).length === 0) return undefined;
     if (previous.sync.state === 'orphaned' || previous.remap) return undefined;
     if (this.isAccessRemoved(itemId, 'userIds', userId)) return undefined;
-    const households = [...new Set(input.groupIds.map(normalizeId))].filter((id) => this.#state.groups[id]);
+    const households = [...new Set(input.groupIds.map(normalizeId))].filter((id) => own(this.#state.groups, id));
     const addedGroupIds = households
       .filter((id) => !previous.groupIds.includes(id) && !this.isAccessRemoved(itemId, 'groupIds', id))
       .sort();
@@ -975,7 +975,7 @@ export class GrantStore {
 
   /** One household app "Get this" record, by ID, as it is now (see AppRequestRecord). */
   public getAppRequest(id: string): AppRequestRecord | undefined {
-    const record = this.#state.appRequests?.[id];
+    const record = own(this.#state.appRequests, id);
     return record ? clone(record) : undefined;
   }
 
@@ -1031,8 +1031,8 @@ export class GrantStore {
    */
   public householdEpoch(householdId: string): number | undefined {
     const id = normalizeId(householdId);
-    if (!this.#state.groups[id]) return undefined;
-    let epoch = this.#state.householdEpochs?.[id];
+    if (!own(this.#state.groups, id)) return undefined;
+    let epoch = own(this.#state.householdEpochs, id);
     if (epoch === undefined) {
       epoch = Math.max(this.#state.nextHouseholdEpoch ?? 1, ...Object.values(this.#state.householdEpochs ?? {}).map((value) => value + 1));
       this.#state.nextHouseholdEpoch = epoch + 1;
@@ -1062,7 +1062,7 @@ export class GrantStore {
 
   /** The withdrawal that names this Seerr request, if any (see AppWithdrawal). */
   public getAppWithdrawal(requestId: string): AppWithdrawal | undefined {
-    const withdrawal = this.#state.appWithdrawals?.[requestId];
+    const withdrawal = own(this.#state.appWithdrawals, requestId);
     return withdrawal ? clone(withdrawal) : undefined;
   }
 
@@ -1356,14 +1356,14 @@ export class GrantStore {
 
   #mergeGrants(fromItemIdInput: string, moves: GrantMove[]): GrantRecord[] {
     const fromItemId = normalizeId(fromItemIdInput);
-    if (!this.#state.grants[fromItemId]) throw new Error(`grant not found: ${fromItemId}`);
+    if (!own(this.#state.grants, fromItemId)) throw new Error(`grant not found: ${fromItemId}`);
     const targetIds = moves.map((move) => normalizeId(move.itemId));
     if (targetIds.length === 0 || targetIds.includes(fromItemId) || new Set(targetIds).size !== targetIds.length) {
       throw new Error('grant move targets are invalid');
     }
     const source = this.#state.grants[fromItemId] as GrantRecord;
     const currents = moves.map((move) => {
-      const before = this.#state.grants[normalizeId(move.itemId)];
+      const before = own(this.#state.grants, normalizeId(move.itemId));
       const current = this.#mergedMove(source, move);
       this.#carryRemovals(fromItemId, current.itemId, before);
       return current;
@@ -1418,7 +1418,7 @@ export class GrantStore {
       await this.#save();
       return false;
     }
-    const groupIds = [...new Set(remainder.groupIds.map(normalizeId))].filter((id) => this.#state.groups[id]).sort();
+    const groupIds = [...new Set(remainder.groupIds.map(normalizeId))].filter((id) => own(this.#state.groups, id)).sort();
     const manualUserIds = [...new Set(remainder.manualUserIds.map(normalizeId))].sort();
     const next = this.#makeGrant(fromItemId, { ...remainder.requests }, manualUserIds, groupIds, previous, previous.mediaType);
     const splitTo = [...new Set([...(previous.remap?.splitTo ?? []), ...remainder.movedTo.map(normalizeId)])].sort();
@@ -1456,7 +1456,7 @@ export class GrantStore {
   /** The target's grant once `move` off `source` is merged into it (see mergeGrants). */
   #mergedMove(source: GrantRecord, move: GrantMove): GrantRecord {
     const itemId = normalizeId(move.itemId);
-    const previous = this.#state.grants[itemId];
+    const previous = own(this.#state.grants, itemId);
     const moved = Object.entries(move.requests).filter(([requestId]) => !this.isRequestRevoked(requestId, itemId));
     const requests = { ...(previous?.requests ?? {}), ...Object.fromEntries(moved) };
     const movedUserIds = move.manualUserIds.map(normalizeId).filter((id) => !this.isAccessRemoved(itemId, 'userIds', id));
@@ -1817,6 +1817,14 @@ function pruneTombstones(tombstones: Record<string, AppSafetyTombstone>, handled
 function outstandingTombstone(tombstone: AppSafetyTombstone, handled: ReadonlySet<string>, now: number): boolean {
   return (tombstone.requestIds.some((id) => !handled.has(id)) && now - Date.parse(tombstone.createdAt) <= APP_REQUEST_RETENTION_MS)
     || (tombstone.jellyfinUserId !== undefined && now < Date.parse(tombstone.expiresAt));
+}
+
+/**
+ * `record`'s own entry for `key`, never a property it inherits: an ID can be one (`constructor`), and the household ID of
+ * a request is whatever label its Host names.
+ */
+function own<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return record !== undefined && Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
 function clone<T>(value: T): T {
