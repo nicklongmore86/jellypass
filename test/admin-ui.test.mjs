@@ -1414,6 +1414,24 @@ describe('admin UI grants and in-page confirmations', () => {
     assert.equal(page.toast(), 'Shared access updated');
   });
 
+  it('warns about members and owners whose Jellyfin account was deleted, and says that saving takes them off', async () => {
+    const { page, byId } = await grantsPage({
+      'GET /v1/groups': { status: 200, body: { groups: [{ id: 'grove', name: 'Grove', userIds: ['ANN-ID', 'gone-id'] }] } },
+      'GET /v1/users': { status: 200, body: { users: [{ id: 'ann-id', name: 'Ann' }], jellyseerrImportAvailable: false } },
+      'GET /v1/grants': { status: 200, body: { grants: [{ itemId: GRANT_ID, active: true, owners: ['ann-id', 'gone-id'], missingOwners: ['gone-id'], requests: {}, manualUserIds: [], groupIds: ['grove'], sync: { state: 'synced', attempts: 0 }, updatedAt: '2026-01-01T00:00:00.000Z' }] } },
+      ['GET /v1/grants/' + GRANT_ID + '/plan']: { status: 200, body: { plan: { ...PLAN(GRANT_ID), missingOwners: ['gone-id'] } } },
+    });
+    const note = (selector) => page.document.querySelector(selector + ' .missing-owners')?.textContent ?? '';
+    assert.match(note('#groups-list'), /No longer in Jellyfin: gone-id\. .*Edit and save the group/);
+    assert.match(note('#grants-list'), /No longer in Jellyfin: gone-id\. The title stays restricted/);
+    assert.match(page.view().connection, /Deleted Jellyfin accounts still in Grove/);
+    [...page.document.querySelectorAll('#groups-list button')].find((entry) => entry.textContent === 'Edit').dispatchEvent(new page.window.Event('click'));
+    assert.match(byId('user-options').textContent, /No longer in Jellyfin: gone-id\. Saving takes them off this group\./);
+    cardButton(page, 'Zebra Film', 'Plan').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.match(note('#plan-content'), /gone-id/);
+  });
+
   it('deletes a group only after confirming in the page', async () => {
     const { page, sent, byId } = await grantsPage();
     const remove = () => [...page.document.querySelectorAll('#groups-list button')].find((entry) => entry.textContent === 'Delete').dispatchEvent(new page.window.Event('click'));

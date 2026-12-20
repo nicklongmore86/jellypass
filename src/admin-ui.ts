@@ -621,7 +621,7 @@ export const ADMIN_APP_JS = `
       const sourceText = requestCount + ' request grant' + (requestCount === 1 ? '' : 's') + (manualCount ? ' · ' + manualCount + ' manual' : '');
       const main = node('div', { class: 'grant-main' }, [title].concat(item ? [node('div', { class: 'meta mono', text: grant.itemId })] : [], [node('div', { class: 'meta', text: sourceText })]));
       const ownerSection = node('div', { class: 'grant-section grant-owners' }, [node('strong', { text: 'Access owners' }), node('div', { class: 'pill-row' }, ownerPills.length ? ownerPills : [node('span', { class: 'meta', text: 'No direct owners' })])]);
-      const accessSection = node('div', { class: 'grant-section grant-access' }, [node('strong', { text: groupNames.length ? groupNames.join(', ') : 'Direct requests only' }), node('div', { class: 'pill-row' }, [node('span', { class: 'pill sync-' + grant.sync.state, text: grant.sync.state })].concat(grant.remap && grant.remap.sourceReappeared ? [node('span', { class: 'pill sync-orphaned', text: 'source reappeared', title: 'This item exists again in Jellyfin after its grant was moved to ' + grant.remap.sourceReappeared.movedTo.join(', ') + '. Its restrictions were kept; revoke the grant explicitly if it is no longer needed.' })] : [], [node('span', { class: 'meta', text: groupNames.length + ' shared group' + (groupNames.length === 1 ? '' : 's') })]))]);
+      const accessSection = node('div', { class: 'grant-section grant-access' }, [node('strong', { text: groupNames.length ? groupNames.join(', ') : 'Direct requests only' }), node('div', { class: 'pill-row' }, [node('span', { class: 'pill sync-' + grant.sync.state, text: grant.sync.state })].concat(grant.remap && grant.remap.sourceReappeared ? [node('span', { class: 'pill sync-orphaned', text: 'source reappeared', title: 'This item exists again in Jellyfin after its grant was moved to ' + grant.remap.sourceReappeared.movedTo.join(', ') + '. Its restrictions were kept; revoke the grant explicitly if it is no longer needed.' })] : [], [node('span', { class: 'meta', text: groupNames.length + ' shared group' + (groupNames.length === 1 ? '' : 's') })]))].concat(missingOwnersNote(grant.missingOwners)));
       const planButton = node('button', { class: 'button quiet', text: 'Plan' });
       planButton.addEventListener('click', () => showGrantPlan(grant));
       const accessButton = node('button', { class: 'button quiet', text: 'Access' });
@@ -638,6 +638,17 @@ export const ADMIN_APP_JS = `
       const actions = node('div', { class: 'card-actions' }, [planButton, requestsButton, accessButton, more]);
       list.append(node('article', { class: 'grant-card' }, [poster, main, ownerSection, accessSection, actions]));
     });
+  }
+
+  // The warning for owners whose Jellyfin account was deleted (missingOwners of a grant or plan): none for nobody.
+  function missingOwnersNote(ids) {
+    return (ids || []).length ? [node('p', { class: 'hint missing-owners', text: '⚠ No longer in Jellyfin: ' + ids.join(', ') + '. The title stays restricted to its remaining owners, or to nobody if none is left.' })] : [];
+  }
+
+  // A household's members Jellyfin no longer lists. An empty user list says nothing about them.
+  function missingMembers(group) {
+    const known = new Set(state.users.map((user) => user.id.toLowerCase()));
+    return known.size ? group.userIds.filter((id) => !known.has(id.toLowerCase())) : [];
   }
 
   function renderGroups() {
@@ -691,9 +702,10 @@ export const ADMIN_APP_JS = `
         });
         switches.append(node('label', lockedBy ? { class: 'check', title: lockedText } : { class: 'check' }, [input, node('span', {}, [node('strong', { text: label })].concat(lockedBy ? [node('small', { class: 'meta', text: lockedText })] : []))]));
       });
+      const missing = missingMembers(group);
       if (group.kids) switches.append(kidsSwitch(group));
       if (Array.isArray(group.originCountries)) switches.append(originSwitch(group));
-      list.append(node('article', { class: 'group-card' }, [node('div', { class: 'mono', text: group.id }), node('h3', { text: group.name }), node('p', { text: group.userIds.map(userName).join(', ') || 'No users in this group' }), route, switches, node('footer', {}, [node('span', { text: group.userIds.length + ' member' + (group.userIds.length === 1 ? '' : 's') }), node('div', { class: 'card-actions' }, [addUser, editAddresses, kidsRestrictions].concat(kidsButton ? [kidsButton] : [], [edit, remove]))])]));
+      list.append(node('article', { class: 'group-card' }, [node('div', { class: 'mono', text: group.id }), node('h3', { text: group.name }), node('p', { text: group.userIds.map(userName).join(', ') || 'No users in this group' })].concat(missing.length ? [node('p', { class: 'hint missing-owners', text: '⚠ No longer in Jellyfin: ' + missing.join(', ') + '. This group’s titles stay restricted to its other members. Edit and save the group to take the deleted account' + (missing.length === 1 ? '' : 's') + ' off it.' })] : [], [route, switches, node('footer', {}, [node('span', { text: group.userIds.length + ' member' + (group.userIds.length === 1 ? '' : 's') }), node('div', { class: 'card-actions' }, [addUser, editAddresses, kidsRestrictions].concat(kidsButton ? [kidsButton] : [], [edit, remove]))])])));
     });
   }
 
@@ -1260,7 +1272,7 @@ export const ADMIN_APP_JS = `
       const related = (plan.relatedItems || []).filter((entry) => entry.action !== 'none');
       if (plan.item.action === 'none' && !related.length && !affected.length && list.length > 1) return;
       const relatedText = related.length ? ' · Related: ' + related.map((entry) => entry.action + ' ' + entry.itemName).join(', ') : '';
-      content.append(node('div', { class: 'plan-item' }, [node('strong', { text: plan.itemName || plan.itemId })].concat(plan.itemName ? [node('span', { text: plan.itemId })] : [], [node('span', { class: 'change', text: 'Item: ' + plan.item.action + relatedText + ' · Policies: ' + (affected.map((entry) => entry.action + ' ' + entry.userName).join(', ') || 'none') })])));
+      content.append(node('div', { class: 'plan-item' }, [node('strong', { text: plan.itemName || plan.itemId })].concat(plan.itemName ? [node('span', { text: plan.itemId })] : [], [node('span', { class: 'change', text: 'Item: ' + plan.item.action + relatedText + ' · Policies: ' + (affected.map((entry) => entry.action + ' ' + entry.userName).join(', ') || 'none') })], missingOwnersNote(plan.missingOwners))));
     });
     byId('plan-form').hidden = !confirmation;
     if (!confirmation) {
@@ -1345,6 +1357,8 @@ export const ADMIN_APP_JS = `
     const options = byId('user-options');
     options.replaceChildren();
     state.users.filter((user) => !user.isAdministrator).forEach((user) => options.append(checkOption('group-user', user.id, user.name, user.id, selected.has(user.id.toLowerCase()))));
+    const missing = editing ? missingMembers(group) : [];
+    if (missing.length) options.append(node('p', { class: 'hint missing-owners', text: '⚠ No longer in Jellyfin: ' + missing.join(', ') + '. Saving takes them off this group.' }));
     const passwordless = byId('passwordless-options');
     passwordless.replaceChildren();
     state.users.filter((user) => !user.isAdministrator).forEach((user) => passwordless.append(checkOption('passwordless-user', user.id, user.name, 'No password', Boolean(user.passwordless))));
@@ -1907,6 +1921,8 @@ export const ADMIN_APP_JS = `
     if (version && version.householdHosts !== 'serving') warnings.push('Household hosts paused');
     else if (version && version.confirmation === 'unconfirmed') warnings.push('Jellyfin version not confirmed');
     if (state.lastRemovedFormAt && Date.now() - state.lastRemovedFormAt < 24 * 60 * 60 * 1000) warnings.push('Upgrade needed: Seerr webhook refused, update its header and template');
+    const missingIn = state.groups.filter((group) => missingMembers(group).length).map((group) => group.name);
+    if (missingIn.length) warnings.push('Deleted Jellyfin accounts still in ' + missingIn.join(', '));
     if (attention) warnings.push(attention + ' polic' + (attention === 1 ? 'y' : 'ies') + ' need attention');
     if (syncOverdue) warnings.push(syncedAt ? 'Library sync overdue' : 'Library sync required');
     if (warnings.length) setHealth('warning', warnings.join(' · '));

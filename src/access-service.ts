@@ -168,6 +168,8 @@ export class AccessService {
   readonly #seerr: SeerrClient | undefined;
   #queue: Promise<void> = Promise.resolve();
   readonly #backfillMissingItems = new Set<string>();
+  /** The owners of each grant (by item ID) Jellyfin did not have when it was last applied (see #noteMissingOwners). */
+  readonly #missingOwners = new Map<string, string[]>();
   /** Each title hold's last turn in #applyTitleHolds (see #holdTurn), so the least recently checked go first. */
   readonly #holdTurns = new Map<string, number>();
   #holdTurn = 0;
@@ -188,11 +190,20 @@ export class AccessService {
     this.#refreshGauges();
   }
 
-  /** Each grant, with what an administrator removed from its item (`removed`, see GrantState.removedAccess) if anything. */
-  public listGrants(): Array<GrantRecord & { removed?: AccessRemovals }> {
+  /**
+   * Each grant, with what an administrator removed from its item (`removed`, see GrantState.removedAccess) if anything,
+   * and its owners whose Jellyfin account was gone when it was last applied (`missingOwners`) if any.
+   */
+  public listGrants(): Array<GrantRecord & { removed?: AccessRemovals; missingOwners?: string[] }> {
     return this.#store.list().map((grant) => {
       const removed = this.#store.getRemovals(grant.itemId);
-      return removed.userIds || removed.groupIds ? { ...grant, removed } : grant;
+      const owners = grant.active ? this.#store.resolveOwners(grant) : [];
+      const missingOwners = (this.#missingOwners.get(grant.itemId) ?? []).filter((id) => owners.includes(id));
+      return {
+        ...grant,
+        ...(removed.userIds || removed.groupIds ? { removed } : {}),
+        ...(missingOwners.length > 0 ? { missingOwners } : {}),
+      };
     });
   }
 
@@ -1421,9 +1432,10 @@ export class AccessService {
             result.skipped += 1;
             continue;
           }
-          knownUserIds ??= new Set((await this.#jellyfin.getUsers()).map((user) => normalizeId(user.Id)));
+          knownUserIds ??= new Set((await this.#listedUsers()).map((user) => normalizeId(user.Id)));
           throwIfAborted(signal);
-          if (userId !== UNKNOWN_REQUESTER && !knownUserIds.has(normalizeId(userId))) {
+          // A deleted requester a household still lists: the title is that household's, so it is granted all the same.
+          if (userId !== UNKNOWN_REQUESTER && !knownUserIds.has(normalizeId(userId)) && this.#store.listGroupIdsForUser(userId).length === 0) {
             result.skipped += 1;
             continue;
           }
@@ -1681,6 +1693,7 @@ export class AccessService {
 
       const stored = await this.#store.setManualAccessBatch(inputs);
       try {
+        for (const [index, grant] of currents.entries()) this.#noteMissingOwners(grant, (plans[index] as ChangePlan).missingOwners);
         await this.#applyBatch(contexts, users);
         await this.#store.markSyncSuccessBatch(stored.map((result) => result.current.itemId));
         for (const _ of stored) {
@@ -1734,7 +1747,7 @@ export class AccessService {
     if (userIds.length === 0 && groupIds.length === 0) throw new Error('select at least one user or group');
     const missingGroups = groupIds.filter((id) => !this.#store.getGroup(id));
     if (missingGroups.length > 0) throw new Error(`group not found: ${missingGroups.join(', ')}`);
-    const users = await this.#jellyfin.getUsers();
+    const users = await this.#listedUsers();
     const byId = new Map(users.map((user) => [normalizeId(user.Id), user]));
     const missingUsers = userIds.filter((id) => !byId.has(id));
     if (missingUsers.length > 0) throw new Error(`Jellyfin user not found: ${missingUsers.join(', ')}`);
@@ -1867,7 +1880,7 @@ export class AccessService {
    * again: then its restrictions must stay.
    */
   async #retirementPlan(grant: GrantRecord, signal?: AbortSignal): Promise<PlanContext | undefined> {
-    const [exists, users] = await Promise.all([this.#itemExists(grant.itemId), this.#jellyfin.getUsers()]);
+    const [exists, users] = await Promise.all([this.#itemExists(grant.itemId), this.#listedUsers()]);
     throwIfAborted(signal);
     if (exists) return undefined;
     return this.#buildPlanContext({ ...grant, active: false }, { Id: grant.itemId, Name: grant.itemId, Tags: [] }, users, []);
@@ -1973,6 +1986,7 @@ export class AccessService {
     try {
       throwIfAborted(signal);
       const context = await this.#buildPlan(grant, signal);
+      this.#noteMissingOwners(grant, context.plan.missingOwners);
       await this.#applyPlan(context, signal);
       // Checked after every await from here on: shutdown can abort while a save is finishing, and nothing after it
       // (purging, counting) may then start. A grant left synced or pending is reconciled again after restart.
@@ -2010,7 +2024,7 @@ export class AccessService {
         missing = error;
         return undefined;
       }),
-      this.#jellyfin.getUsers(),
+      this.#listedUsers(),
     ]);
     throwIfAborted(signal);
     if (!item) {
@@ -2024,16 +2038,53 @@ export class AccessService {
     return this.#buildPlanContext(grant, item, users, relatedItems);
   }
 
+  /**
+   * Every Jellyfin user, for a plan. Owners missing from the list count as deleted (see #buildPlanContext), so a list
+   * that cannot be Jellyfin's (it always has an administrator) is a failed read: it throws, and nothing is written.
+   */
+  async #listedUsers(): Promise<JellyfinUser[]> {
+    const users = await this.#jellyfin.getUsers();
+    if (!Array.isArray(users) || users.length === 0 || users.some((user) => typeof user?.Id !== 'string' || !user.Id.trim())) {
+      throw new Error('Jellyfin returned an empty or unreadable user list');
+    }
+    return users;
+  }
+
+  /**
+   * Remembers which of a grant's owners Jellyfin no longer has, for listGrants, and logs it when that changes: once, not
+   * with every reconciliation. The households still list them until an administrator saves the group without them.
+   */
+  #noteMissingOwners(grant: GrantRecord, missingOwners: string[] = []): void {
+    const before = this.#missingOwners.get(grant.itemId) ?? [];
+    if (missingOwners.length === 0) this.#missingOwners.delete(grant.itemId);
+    else this.#missingOwners.set(grant.itemId, missingOwners);
+    if (missingOwners.length === 0 || sameStringSet(before, missingOwners)) return;
+    console.error(JSON.stringify({
+      level: 'warn',
+      message: 'grant has owners Jellyfin no longer has',
+      itemId: grant.itemId,
+      groupIds: grant.groupIds.filter((id) => this.#store.getGroup(id)?.userIds.some((userId) => missingOwners.includes(userId))),
+      missingOwners: missingOwners.length,
+      detail: 'the title stays restricted to its remaining owners; take the deleted accounts off the household or grant',
+    }));
+  }
+
+  /**
+   * Owners Jellyfin does not have (deleted accounts) are left out and named in the plan, never a reason not to protect
+   * the title: the others keep access, and with none left it is blocked for every non-administrator. `users` must come
+   * from #listedUsers.
+   */
   #buildPlanContext(
     grant: GrantRecord,
     item: JellyfinItem,
     users: JellyfinUser[],
     relatedItems: JellyfinItem[],
   ): PlanContext {
-    const owners = grant.active ? this.#store.resolveOwners(grant) : [];
+    const allOwners = grant.active ? this.#store.resolveOwners(grant) : [];
     const knownUserIds = new Set(users.map((user) => normalizeId(user.Id)));
-    const missingOwners = owners.filter((owner) => !knownUserIds.has(owner));
-    if (missingOwners.length > 0) throw new Error(`Jellyfin user not found: ${missingOwners.join(', ')}`);
+    const owners = allOwners.filter((owner) => knownUserIds.has(owner));
+    // UNKNOWN_REQUESTER is no account, so it is never a deleted one.
+    const missingOwners = allOwners.filter((owner) => owner !== UNKNOWN_REQUESTER && !knownUserIds.has(owner));
 
     const tag = accessTag(grant.itemId);
     const beforeTags = item.Tags ?? [];
@@ -2079,6 +2130,7 @@ export class AccessService {
         tag,
         active: grant.active,
         owners,
+        ...(missingOwners.length > 0 ? { missingOwners } : {}),
         item: { action: itemAction, before: beforeTags, after: afterTags },
         relatedItems: relatedItemChanges,
         users: userChanges,

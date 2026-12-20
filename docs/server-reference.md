@@ -52,6 +52,11 @@ For each protected title, JellyPass:
    [Household-scoped request grants](#household-scoped-request-grants)).
 4. Persists the desired grant in `grants.json` and periodically reconciles it.
 
+An owner whose Jellyfin account was deleted never stops this: the title is
+protected for the owners that remain, and with none left it is blocked for
+every non-administrator. See
+[A household member's Jellyfin account was deleted](#a-household-members-jellyfin-account-was-deleted).
+
 Administrator accounts are never blocked. Existing, unmanaged media remains
 public to users whose normal Jellyfin policy allows it.
 
@@ -422,6 +427,7 @@ at startup). It pages `GET /api/v1/request` and records each request that:
   are skipped, even when the media is available through another request),
 - has media that is available or partially available,
 - has a Jellyfin media ID and a requester linked to an existing Jellyfin user,
+  or to a deleted one a household still lists,
 - targets a Jellyfin item that still exists, and
 - has not already been recorded by a webhook or an earlier backfill run.
 
@@ -1267,6 +1273,26 @@ them. Check logs for a failed Jellyfin policy update. Adding a new Jellyfin user
 requires reconciliation so existing private tags are added to that user's
 blocked-tag policy.
 
+### A household member's Jellyfin account was deleted
+
+JellyPass keeps the deleted account in the group and goes on protecting the
+household's titles without it: the remaining members keep access, everyone else
+is blocked, and a title with no remaining owner is blocked for every
+non-administrator rather than released. The admin site names the accounts on
+the group's card, on each title's card in **Grants** and in change plans, and
+the status at the top says which groups are affected. JellyPass also logs
+`grant has owners Jellyfin no longer has` once per title, with its item ID, its
+groups and how many owners are gone, and `GET /v1/grants` and plans list them as
+`missingOwners` (in `GET /v1/grants`, as of the last time the grant was applied
+since JellyPass started).
+
+To clear the warning, **Edit** the group and save it, which leaves out the
+deleted accounts. Through the API, send `PUT /v1/groups/{groupId}` without them:
+an ID Jellyfin does not have is still refused there.
+
+A user list that fails to load, or comes back empty or unreadable, is never read
+as deleted accounts: nothing is written and the grant is retried.
+
 ## API reference
 
 Everything in this table is served by the admin listener only (`ADMIN_PORT`).
@@ -1290,7 +1316,7 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `PUT` | `/v1/groups/{id}/origin-filter` | Set the household's country filter for Discover rows: `{"countries": ["US", "GB"]}` (ISO 3166-1 alpha-2 codes, at most 100, upper-cased and deduplicated) turns it on with those countries; `{"countries": []}` turns it off. Answers `{"status": "saved", "originCountries": [...]}`. Off by default. Applies to every Discover browse row, trending and top rated included; search, title pages, collections and "Get this" are never filtered. Admin authentication required. See [Country filter](app-design.md#country-filter-discover-rows). |
 | `PUT` | `/v1/jellyfin/version/confirmation` | Allow the untested version Jellyfin runs now: `{"version": "..."}`, exactly as `GET /v1/jellyfin/version` reports it (`409 jellyfin_version_changed` otherwise). |
 | `DELETE` | `/v1/jellyfin/version/confirmation` | Withdraw that confirmation. |
-| `GET` | `/v1/grants` | List grants and synchronization state. |
+| `GET` | `/v1/grants` | List grants and synchronization state, with `missingOwners` for owners Jellyfin no longer has. |
 | `GET` | `/v1/grants/{itemId}/plan` | Preview changes for one grant. |
 | `DELETE` | `/v1/grants/{itemId}/requests/{requestId}` | Revoke one request owner; supports `?dryRun=true`. |
 | `PUT` | `/v1/grants/{itemId}/groups` | Replace assigned groups; supports `?dryRun=true`. |

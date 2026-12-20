@@ -532,7 +532,10 @@ export interface ChangePlan {
   itemName: string;
   tag: string;
   active: boolean;
+  /** The users given access: the grant's owners Jellyfin has now. With none, an active grant blocks every non-administrator. */
   owners: string[];
+  /** Owners Jellyfin no longer has (deleted accounts), if any: they are left out of the plan, never out of the state. */
+  missingOwners?: string[];
   item: ItemChange;
   relatedItems: RelatedItemChange[];
   users: UserPolicyChange[];
