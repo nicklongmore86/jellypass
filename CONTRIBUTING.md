@@ -86,7 +86,14 @@ uses Node.js 22; local CI uses the version you start it with.
 
 The integration jobs start their own containers, on free ports. Those
 containers and the built image are removed after each step; the pulled Jellyfin
-and Seerr images and Docker's build cache stay for the next run.
+and Seerr images and Docker's build cache stay for the next run. If you interrupt
+a run during a Docker step, Docker may still finish creating a container or image
+after the cleanup. List any leftovers, and remove them once no run is active:
+
+```sh
+docker ps --all --filter label=jellypass-local-ci
+docker image ls jellypass-local-ci
+```
 
 Not run: the mobile release and store screenshot workflows, and publishing the
 container image and GitHub release. They need secrets, a macOS runner or a
@@ -103,7 +110,9 @@ outright, its lock stays, and the next run prints the lock's path and owner:
    `/proc/<pid>/stat`) and `bootId` (`/proc/sys/kernel/random/boot_id`), wait.
 2. If `jobGroup` is set and still belongs to that run (`jobGroupStartTime`), stop
    that process group.
-3. Remove the run's containers and image. `<run>` is the last part of `temp`:
+3. If `temp` is null, nothing was created: delete the lock directory and start the
+   run again. Otherwise remove the run's containers and image. `<run>` is the last
+   part of `temp`:
 
    ```sh
    docker ps --all --filter label=jellypass-local-ci=<run>
