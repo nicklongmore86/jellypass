@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { AccessService } from '../dist/access-service.js';
@@ -156,6 +156,37 @@ describe('deleting a group that is all that restricts a title', () => {
     assert.equal(store.getGroup('grove'), undefined);
     assert.deepEqual(jellyfin.viewers('only'), ['cal-id', 'admin-id']);
     assert.deepEqual((await service.deleteGroup('grove')).affectedItems, [], 'a group that is gone already');
+  });
+});
+
+// An ID can be the name of a property every object has (see `own` in store.ts).
+describe('a group or title with the ID of a property every object has', () => {
+  it('is no group to delete until it is one', async (t) => {
+    const file = path.join(await makeTempDir(t, 'jfa-group-deletion-'), 'grants.json');
+    const store = new GrantStore(file);
+    await store.load();
+    await rm(file);
+    assert.deepEqual(await store.deleteGroup('constructor'), []);
+    await assert.rejects(readFile(file), { code: 'ENOENT' }, 'deleting no group writes nothing');
+    const { store: populated, jellyfin, service } = await world(t);
+    await service.upsertGroup({ id: 'constructor', name: 'Constructor', userIds: ['cal-id'] });
+    await service.setGrantGroups('only', ['constructor']);
+    const { confirmation } = await service.previewDeleteGroup('constructor');
+    await service.deleteGroup('constructor', { titles: 'keep', confirmation });
+    assert.equal(populated.getGroup('constructor'), undefined);
+    assert.equal(populated.getKeptRestricted('only').groupName, 'Constructor');
+    assert.deepEqual(jellyfin.viewers('only'), NOBODY);
+  });
+
+  it('is not kept restricted because another title is', async (t) => {
+    const { store } = await keepOnly(t);
+    assert.equal(store.getKeptRestricted('constructor'), undefined);
+    await store.setManualAccess({ itemId: 'constructor', userIds: [], groupIds: ['mill'] });
+    assert.equal(store.getKeptRestricted('constructor'), undefined);
+    const [current] = await store.mergeGrants('constructor', [{ itemId: 'moved', requests: {}, manualUserIds: [], groupIds: ['mill'] }]);
+    assert.equal(current.itemId, 'moved');
+    assert.equal(store.getKeptRestricted('moved'), undefined);
+    assert.equal(store.getKeptRestricted('only').groupName, 'Grove');
   });
 });
 

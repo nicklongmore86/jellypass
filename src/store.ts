@@ -831,7 +831,7 @@ export class GrantStore {
 
   /** What an administrator kept restricted on an item (see GrantState.keptRestricted), if anything. */
   public getKeptRestricted(itemId: string): KeptRestricted | undefined {
-    const kept = this.#state.keptRestricted?.[normalizeId(itemId)];
+    const kept = own(this.#state.keptRestricted, normalizeId(itemId));
     return kept ? clone(kept) : undefined;
   }
 
@@ -842,7 +842,7 @@ export class GrantStore {
   public async deleteGroup(groupIdInput: string, unrestricted: 'keep' | 'release' = 'keep'): Promise<RevokeResult[]> {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
-    const group = this.#state.groups[groupId];
+    const group = own(this.#state.groups, groupId);
     if (!group) return [];
     if (unrestricted === 'keep') {
       const kept: KeptRestricted = { groupId, groupName: group.name, at: new Date().toISOString() };
@@ -855,22 +855,22 @@ export class GrantStore {
       if (!Object.keys(this.#state.kidsRestrictions).length) delete this.#state.kidsRestrictions;
     }
     // A group created later under the same ID is a different household: it has no address until one is given.
-    if (this.#state.householdAddresses?.[groupId]) {
+    if (this.#state.householdAddresses && own(this.#state.householdAddresses, groupId)) {
       const { [groupId]: _address, ...addresses } = this.#state.householdAddresses;
       if (Object.keys(addresses).length > 0) this.#state.householdAddresses = addresses;
       else delete this.#state.householdAddresses;
       this.#addressesSnapshot = undefined;
     }
     // Its members' hidden titles go with it: a group created later under the same ID starts with none.
-    if (this.#state.appHiddenTitles?.[groupId]) {
+    if (this.#state.appHiddenTitles && own(this.#state.appHiddenTitles, groupId)) {
       const { [groupId]: _hidden, ...hidden } = this.#state.appHiddenTitles;
       if (Object.keys(hidden).length > 0) this.#state.appHiddenTitles = hidden;
       else delete this.#state.appHiddenTitles;
     }
     // Its Kids mode goes with it: a group created later under the same ID starts without one.
-    if (this.#state.householdKids?.[groupId]) this.#setKids(groupId, undefined);
+    if (own(this.#state.householdKids, groupId)) this.#setKids(groupId, undefined);
     // So does its country filter: a group created later under the same ID starts unfiltered.
-    if (this.#state.householdOriginFilters?.[groupId]) this.#setOriginFilter(groupId, undefined);
+    if (own(this.#state.householdOriginFilters, groupId)) this.#setOriginFilter(groupId, undefined);
     // A group created later under the same ID is a different household, with a new epoch.
     const { [groupId]: _, ...epochs } = this.#state.householdEpochs ?? {};
     if (Object.keys(epochs).length > 0) this.#state.householdEpochs = epochs;
@@ -1394,7 +1394,7 @@ export class GrantStore {
       throw new Error('grant move targets are invalid');
     }
     const source = this.#state.grants[fromItemId] as GrantRecord;
-    const kept = this.#state.keptRestricted?.[fromItemId];
+    const kept = own(this.#state.keptRestricted, fromItemId);
     const currents = moves.map((move) => {
       const before = own(this.#state.grants, normalizeId(move.itemId));
       // Like a removal mark it only restricts, so it goes along; a target with an active grant is restricted already.
@@ -1582,7 +1582,7 @@ export class GrantStore {
 
   /** Forgets items with no active grant (an earlier build, which does not know the map, released them since). */
   #pruneKeptRestricted(): boolean {
-    const gone = Object.keys(this.#state.keptRestricted ?? {}).filter((itemId) => !this.#state.grants[itemId]?.active);
+    const gone = Object.keys(this.#state.keptRestricted ?? {}).filter((itemId) => !own(this.#state.grants, itemId)?.active);
     for (const itemId of gone) this.#setKeptRestricted(itemId, undefined);
     return gone.length > 0;
   }
