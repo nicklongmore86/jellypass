@@ -150,7 +150,9 @@ export class WebAuth {
       decided = !undecided(error);
       failure = error;
     } finally {
-      // Given back in the same turn a failure is counted in, below.
+      // Given back in the same turn a failure is counted in, below, and only once Jellyfin has answered or timed out: a
+      // client that disconnects does not get its place back early, as Jellyfin may still be deciding its attempt. The
+      // wait is bounded: authenticateAdministrator makes at most three calls, each with a 15 second timeout.
       for (const [counts, key] of attempts) adjust(counts, key, -1);
     }
     if (!user) {

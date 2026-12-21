@@ -1,7 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { parseTrustedProxies } from './client-ip.js';
-import { loadConfig, parseBackfillSince } from './config.js';
-import { generateSecret, mergedEnvironment, missingRequired, setInEnvironment, type SettingsChange, type SettingsStore, type StoredSettings } from './settings.js';
+import { checkTokens, loadConfig, parseBackfillSince } from './config.js';
+import { generateSecret, mergedEnvironment, missingRequired, setInEnvironment, tokenFiles, type SettingsChange, type SettingsStore, type StoredSettings } from './settings.js';
 import { isTmdbCredential, TmdbClient, TmdbError } from './tmdb.js';
 import { JELLYPASS_VERSION } from './version.js';
 
@@ -46,6 +46,8 @@ export interface SetupWizardOptions {
   mode: 'setup' | 'running';
   /** Where the admin token comes from: ADMIN_TOKEN, or the setup token file. */
   adminTokenSource: 'environment' | 'file';
+  /** The admin token in use, from either; only ever compared (see finish). */
+  adminToken: string;
   /** Applies the settings: restarts JellyPass's services with them. Called after `finish` has answered. */
   apply: () => void;
   /** TMDB's API base URL (tests). */
@@ -61,6 +63,7 @@ export class SetupWizard {
   readonly #environment: Record<string, string | undefined>;
   readonly #mode: 'setup' | 'running';
   readonly #adminTokenSource: SetupWizardOptions['adminTokenSource'];
+  readonly #adminToken: string;
   readonly #apply: () => void;
   readonly #tmdbBaseUrl: string | undefined;
   readonly #now: () => number;
@@ -78,6 +81,7 @@ export class SetupWizard {
     this.#environment = options.environment;
     this.#mode = options.mode;
     this.#adminTokenSource = options.adminTokenSource;
+    this.#adminToken = options.adminToken;
     this.#apply = options.apply;
     this.#tmdbBaseUrl = options.tmdbBaseUrl;
     this.#now = options.now ?? Date.now;
@@ -430,10 +434,12 @@ export class SetupWizard {
       const missing = missingRequired(merged);
       if (missing.length) throw new SetupError(409, 'setup_incomplete', `Still needed: ${missing.map(describeRequired).join(', ')}.`, { missing: missing.map(describeRequired) });
       try {
-        // The setup token file stands in for ADMIN_TOKEN (index.ts reads it), so the check does not find it missing.
-        loadConfig(this.#adminTokenSource === 'file' && !merged.ADMIN_TOKEN?.trim() ? { ...merged, ADMIN_TOKEN: 'setup-token-file' } : merged);
+        // With the admin token in use, as index.ts starts with it, so it is checked against the webhook token too.
+        const next = mergedEnvironment(this.#environment, this.#settings.current, this.#adminToken);
+        checkTokens(next, tokenFiles(this.#environment));
+        loadConfig(next);
       } catch (error) {
-        // loadConfig's messages name settings, never their values.
+        // Their messages name settings and files, never their values.
         throw new SetupError(409, 'configuration_invalid', (error as Error).message);
       }
       // From here on every step is refused, queued ones included, so nothing changes the settings after this check.

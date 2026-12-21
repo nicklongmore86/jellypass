@@ -14,7 +14,7 @@ import { SeerrUserMap } from './seerr-users.js';
 import { HouseholdAddresses } from './household-addresses.js';
 import { HouseholdRequests } from './household-requests.js';
 import { BackgroundTasks, createShutdown } from './shutdown.js';
-import { keysAtStoredAddresses, mergedEnvironment, missingRequired, readAdminTokenFile, setInEnvironment, settingsPaths, SettingsStore, setupRequired } from './settings.js';
+import { keysAtStoredAddresses, mergedEnvironment, missingRequired, readAdminTokenFile, setInEnvironment, settingsPaths, SettingsStore, setupRequired, tokenFiles } from './settings.js';
 import { SetupWizard } from './setup.js';
 import { GrantStore } from './store.js';
 import { TmdbClient, TmdbError } from './tmdb.js';
@@ -47,8 +47,11 @@ async function main(): Promise<void> {
     const adminTokenSource = setInEnvironment(environment, 'ADMIN_TOKEN') ? 'environment' : 'file';
     const fileToken = adminTokenSource === 'environment' ? undefined : await readAdminTokenFile(paths.adminTokenFile, { create: true });
     const merged = mergedEnvironment(environment, settings.current, fileToken);
+    // The tokens this start uses, from whichever source, whether it is setup mode or not.
+    checkTokens(merged, tokenFiles(environment));
+    const adminToken = merged.ADMIN_TOKEN?.trim() as string;
     if (setupRequired(environment, settings.current, merged)) {
-      await runSetup(environment, settings, paths.adminTokenFile, missingRequired(merged));
+      await runSetup(environment, settings, adminToken, paths.adminTokenFile, missingRequired(merged));
     } else {
       if (adminTokenSource === 'file' && missingRequired(environment).length === 0) {
         console.warn(JSON.stringify({
@@ -60,7 +63,7 @@ async function main(): Promise<void> {
       for (const { key, url } of keysAtStoredAddresses(environment, merged)) {
         console.warn(JSON.stringify({ level: 'warn', message: `${key} from the environment is used with an address stored by the setup wizard; set ${url} in the environment too` }));
       }
-      await run(loadConfig(merged), (apply) => new SetupWizard({ settings, environment, mode: 'running', adminTokenSource, apply }));
+      await run(loadConfig(merged), (apply) => new SetupWizard({ settings, environment, mode: 'running', adminTokenSource, adminToken, apply }));
     }
     // Between phases a signal exits at once (see onSignal).
     stopCurrent = undefined;
@@ -69,9 +72,7 @@ async function main(): Promise<void> {
 }
 
 /** Setup mode: the admin listener serves the setup wizard only, until it finishes. */
-async function runSetup(environment: Record<string, string | undefined>, settings: SettingsStore, adminTokenFile: string, missing: string[]): Promise<void> {
-  checkTokens(environment);
-  const adminToken = environment.ADMIN_TOKEN?.trim() || await readAdminTokenFile(adminTokenFile, { create: true }) as string;
+async function runSetup(environment: Record<string, string | undefined>, settings: SettingsStore, adminToken: string, adminTokenFile: string, missing: string[]): Promise<void> {
   const adminHost = environment.ADMIN_HOST?.trim() || '127.0.0.1';
   const adminPort = Number.parseInt(environment.ADMIN_PORT ?? '8788', 10);
   if (!Number.isInteger(adminPort) || adminPort < 1 || adminPort > 65535) throw new Error('ADMIN_PORT must be an integer between 1 and 65535');
@@ -82,6 +83,7 @@ async function runSetup(environment: Record<string, string | undefined>, setting
     environment,
     mode: 'setup',
     adminTokenSource: setInEnvironment(environment, 'ADMIN_TOKEN') ? 'environment' : 'file',
+    adminToken,
     apply: () => void close().then(finished),
   });
   const server = makeSetupServer({ setup: wizard, adminToken });

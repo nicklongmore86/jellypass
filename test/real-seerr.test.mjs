@@ -505,7 +505,7 @@ describe('real Seerr', { timeout: 60_000, skip: !baseUrl || !apiKey }, () => {
 describe('real Seerr: the setup wizard', { timeout: 60_000, skip: !baseUrl || !apiKey || !process.env.SEERR_REAL_HOST }, () => {
   it('connects Seerr, points its webhook at JellyPass with the generated token, and Seerr\'s own test reaches the setup listener', async () => {
     const settings = await SettingsStore.load(path.join(await makeTempDir(null, 'jfa-real-seerr-setup-'), 'settings.json'));
-    const wizard = new SetupWizard({ settings, environment: {}, mode: 'setup', adminTokenSource: 'file', apply: () => {}, log: () => {} });
+    const wizard = new SetupWizard({ settings, environment: {}, mode: 'setup', adminTokenSource: 'file', adminToken: 'real-setup-admin-token-0123456789', apply: () => {}, log: () => {} });
     const server = makeSetupServer({ setup: wizard, adminToken: 'real-seerr-setup-admin-token' });
     // Seerr runs in a container: it reaches this listener through the Docker host.
     await new Promise((resolve) => server.listen(0, '0.0.0.0', resolve));

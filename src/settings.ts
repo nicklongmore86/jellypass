@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { TokenFiles } from './config.js';
 
 /**
  * The settings the first-run setup wizard (setup.ts) stores, in their own file next to the state file (settings.json,
@@ -116,6 +117,15 @@ export function settingsPaths(environment: Record<string, string | undefined>): 
   const stateFile = path.resolve(environment.STATE_FILE?.trim() || './data/grants.json');
   const settingsFile = path.resolve(environment.SETTINGS_FILE?.trim() || path.join(path.dirname(stateFile), 'settings.json'));
   return { settingsFile, adminTokenFile: path.join(path.dirname(settingsFile), 'admin-token') };
+}
+
+/** The files the admin and webhook tokens come from when the environment does not set them (see checkTokens). */
+export function tokenFiles(environment: Record<string, string | undefined>): TokenFiles {
+  const { settingsFile, adminTokenFile } = settingsPaths(environment);
+  return {
+    ...(setInEnvironment(environment, 'ADMIN_TOKEN') ? {} : { adminTokenFile }),
+    ...(setInEnvironment(environment, 'WEBHOOK_TOKEN') ? {} : { settingsFile }),
+  };
 }
 
 /** A new random secret: 32 bytes, base64url (43 characters). */

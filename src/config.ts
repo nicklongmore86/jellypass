@@ -250,21 +250,39 @@ const EXAMPLE_TOKENS: ReadonlySet<string> = new Set([
 /** The shortest token accepted; the documented command (openssl rand -hex 32) makes 64 characters, the wizard 43. */
 const MIN_TOKEN_LENGTH = 16;
 
+/** The files the tokens came from, for those the environment does not set (see tokenFiles in settings.ts). */
+export interface TokenFiles {
+  adminTokenFile?: string;
+  settingsFile?: string;
+}
+
 /**
- * Throws, naming the variable and never its value, if ADMIN_TOKEN or WEBHOOK_TOKEN is set to an example value or a very
- * short one, or both to the same. Seerr holds the webhook token, so one value for both would let whoever reads Seerr's
- * settings administer JellyPass.
+ * Throws if the admin or the webhook token JellyPass would use (ADMIN_TOKEN and WEBHOOK_TOKEN in `merged`, wherever they
+ * came from) is an example value or a very short one, or both are the same. Seerr holds the webhook token, so one value
+ * for both would let whoever reads Seerr's settings administer JellyPass. The message names the variable or the file to
+ * change, never the value.
+ *
+ * Every start runs it, in setup mode and configured alike, before anything listens (index.ts), and so does the setup
+ * wizard before it finishes.
  */
-export function checkTokens(environment: Record<string, string | undefined>): void {
-  for (const name of ['ADMIN_TOKEN', 'WEBHOOK_TOKEN']) {
-    const token = environment[name]?.trim();
+export function checkTokens(merged: Record<string, string | undefined>, files: TokenFiles = {}): void {
+  const admin = {
+    token: merged.ADMIN_TOKEN?.trim(),
+    name: files.adminTokenFile ? `the admin token in the file ${files.adminTokenFile}` : 'ADMIN_TOKEN',
+    fix: files.adminTokenFile ? 'delete that file and start JellyPass again to make a new one' : undefined,
+  };
+  const webhook = {
+    token: merged.WEBHOOK_TOKEN?.trim(),
+    name: files.settingsFile ? `the webhook token (webhookToken in ${files.settingsFile})` : 'WEBHOOK_TOKEN',
+    fix: files.settingsFile ? 'remove webhookToken from that file, start JellyPass again and finish the setup wizard to make a new one' : undefined,
+  };
+  for (const { token, name, fix } of [admin, webhook]) {
     if (!token) continue;
-    if (EXAMPLE_TOKENS.has(token.toLowerCase())) throw new Error(`${name} is still the example value from the documentation: set it to a random value of your own (openssl rand -hex 32)`);
-    if (token.length < MIN_TOKEN_LENGTH) throw new Error(`${name} is too short: set it to a random value of at least ${MIN_TOKEN_LENGTH} characters (openssl rand -hex 32)`);
+    if (EXAMPLE_TOKENS.has(token.toLowerCase())) throw new Error(`${name} is still the example value from the documentation: ${fix ?? 'set it to a random value of your own (openssl rand -hex 32)'}`);
+    if (token.length < MIN_TOKEN_LENGTH) throw new Error(`${name} is too short: ${fix ?? `set it to a random value of at least ${MIN_TOKEN_LENGTH} characters (openssl rand -hex 32)`}`);
   }
-  const adminToken = environment.ADMIN_TOKEN?.trim();
-  if (adminToken && adminToken === environment.WEBHOOK_TOKEN?.trim()) {
-    throw new Error('ADMIN_TOKEN and WEBHOOK_TOKEN must be different: set ADMIN_TOKEN to a new random value (openssl rand -hex 32)');
+  if (admin.token && admin.token === webhook.token) {
+    throw new Error(`${admin.name} and ${webhook.name} must be different: ${admin.fix ?? 'set ADMIN_TOKEN to a new random value (openssl rand -hex 32)'}`);
   }
 }
 
