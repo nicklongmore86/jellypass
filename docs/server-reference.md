@@ -285,7 +285,10 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 
 `SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` and
 `WEBHOOK_TOKEN` must be different: Seerr holds the webhook token, so JellyPass
-does not start with one value for both.
+does not start with one value for both. Neither does it start with a token that
+is an example value from this documentation or shorter than 16 characters; the
+error names the variable. Make each with `openssl rand -hex 32`. After changing
+`WEBHOOK_TOKEN`, update the authorization header of Seerr's webhook too.
 
 **Upgrading an install that never set `ADMIN_TOKEN`:** the webhook token used to
 be the admin token too; it no longer is. At its first start JellyPass writes a

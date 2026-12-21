@@ -237,11 +237,26 @@ function readConfig(): Config {
   };
 }
 
+/** The values .env.example and the documentation show for the tokens, which are public. */
+const EXAMPLE_TOKENS: ReadonlySet<string> = new Set([
+  'replace-with-a-long-random-secret', 'replace-with-a-different-long-random-secret',
+  'long-random-secret', 'different-long-random-secret', 'your_webhook_token', 'your_admin_token',
+]);
+/** The shortest token accepted; the documented command (openssl rand -hex 32) makes 64 characters, the wizard 43. */
+const MIN_TOKEN_LENGTH = 16;
+
 /**
- * Throws, naming the variable and never its value, unless ADMIN_TOKEN and WEBHOOK_TOKEN differ where both are set. Seerr
- * holds the webhook token, so one value for both would let whoever reads Seerr's settings administer JellyPass.
+ * Throws, naming the variable and never its value, if ADMIN_TOKEN or WEBHOOK_TOKEN is set to an example value or a very
+ * short one, or both to the same. Seerr holds the webhook token, so one value for both would let whoever reads Seerr's
+ * settings administer JellyPass.
  */
 export function checkTokens(environment: Record<string, string | undefined>): void {
+  for (const name of ['ADMIN_TOKEN', 'WEBHOOK_TOKEN']) {
+    const token = environment[name]?.trim();
+    if (!token) continue;
+    if (EXAMPLE_TOKENS.has(token.toLowerCase())) throw new Error(`${name} is still the example value from the documentation: set it to a random value of your own (openssl rand -hex 32)`);
+    if (token.length < MIN_TOKEN_LENGTH) throw new Error(`${name} is too short: set it to a random value of at least ${MIN_TOKEN_LENGTH} characters (openssl rand -hex 32)`);
+  }
   const adminToken = environment.ADMIN_TOKEN?.trim();
   if (adminToken && adminToken === environment.WEBHOOK_TOKEN?.trim()) {
     throw new Error('ADMIN_TOKEN and WEBHOOK_TOKEN must be different: set ADMIN_TOKEN to a new random value (openssl rand -hex 32)');

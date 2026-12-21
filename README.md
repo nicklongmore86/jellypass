@@ -165,7 +165,7 @@ minimal `.env` for households and the apps without the wizard (plus
 `JELLYPASS_IMAGE`). Replace every key and secret with your own, and set
 `TRUSTED_PROXIES` to your own reverse proxy's address. The example does not run
 as written: JellyPass validates `TMDB_API_KEY` and exits at startup with this
-placeholder.
+placeholder, and it refuses the example tokens too.
 
 ```dotenv
 JELLYFIN_URL=http://jellyfin:8096

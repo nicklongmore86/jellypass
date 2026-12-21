@@ -439,7 +439,7 @@ describe('admin listener', () => {
 describe('startup', () => {
   it('refuses to start the household gateway without TRUSTED_PROXIES, naming it', async (t) => {
     const directory = await makeTempDir(t, 'jfa-addresses-start-');
-    const base = { WEBHOOK_TOKEN: 'w', ADMIN_TOKEN: 'a', JELLYFIN_URL: 'http://127.0.0.1:9', JELLYFIN_API_KEY: 'k', STATE_FILE: path.join(directory, 'grants.json'), HOST: '127.0.0.1', ADMIN_HOST: '127.0.0.1', PORT: '18087', ADMIN_PORT: '18088' };
+    const base = { WEBHOOK_TOKEN: 'synthetic-webhook-token', ADMIN_TOKEN: 'synthetic-admin-token', JELLYFIN_URL: 'http://127.0.0.1:9', JELLYFIN_API_KEY: 'k', STATE_FILE: path.join(directory, 'grants.json'), HOST: '127.0.0.1', ADMIN_HOST: '127.0.0.1', PORT: '18087', ADMIN_PORT: '18088' };
     for (const env of [{ HOUSEHOLD_DOMAIN: 'example.test' }, { HOUSEHOLD_GATEWAY_ENABLED: 'true' }]) {
       const { code, output } = await run({ ...base, ...env });
       assert.equal(code, 1, output);

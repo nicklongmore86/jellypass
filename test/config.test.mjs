@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { afterEach, describe, it, mock } from 'node:test';
 import { loadConfig } from '../dist/config.js';
 
 const BASE = {
-  WEBHOOK_TOKEN: 'webhook-secret',
-  ADMIN_TOKEN: 'admin-secret',
+  WEBHOOK_TOKEN: 'synthetic-webhook-token',
+  ADMIN_TOKEN: 'synthetic-admin-token',
   JELLYFIN_URL: 'http://jellyfin.test',
   JELLYFIN_API_KEY: 'jellyfin-key',
   SEERR_URL: 'http://seerr.test',
@@ -39,6 +41,26 @@ describe('the admin and webhook tokens', () => {
     assert.throws(() => load({ ADMIN_TOKEN: ' ' }), /^Error: ADMIN_TOKEN is required$/);
     assert.throws(() => load({ ADMIN_TOKEN: BASE.WEBHOOK_TOKEN }), (error) => /ADMIN_TOKEN and WEBHOOK_TOKEN must be different/.test(error.message) && !error.message.includes(BASE.WEBHOOK_TOKEN));
     assert.deepEqual([load().adminToken, load().webhookToken], [BASE.ADMIN_TOKEN, BASE.WEBHOOK_TOKEN]);
+  });
+
+  it('are refused as the documented placeholders, or shorter than 16 characters, naming the variable and never the value', async () => {
+    const files = await Promise.all(['.env.example', 'README.md'].map((name) => readFile(new URL(`../${name}`, import.meta.url), 'utf8')));
+    const documented = files.flatMap((text) => [...text.matchAll(/^(?:WEBHOOK|ADMIN)_TOKEN=(.+)$/gm)].map((match) => match[1]));
+    assert.equal(documented.length, 4);
+    for (const name of ['WEBHOOK_TOKEN', 'ADMIN_TOKEN']) {
+      const refused = (value) => assert.throws(() => load({ [name]: value }), (error) => error.message.startsWith(`${name} `) && !error.message.includes(value.trim()), `${name} ${value}`);
+      for (const value of [...documented, 'YOUR_WEBHOOK_TOKEN', 'Replace-With-A-Long-Random-Secret', ' long-random-secret ']) {
+        refused(value);
+        assert.throws(() => load({ [name]: value }), /is still the example value/);
+      }
+      for (const value of ['zq7', 'zq7-zq7-zq7-zq7']) refused(value);
+      assert.throws(() => load({ [name]: 'zq7-zq7-zq7-zq7' }), /is too short.*at least 16 characters.*openssl rand -hex 32/);
+    }
+    // The documented generator, the wizard's own tokens, and shorter random ones that are still long enough.
+    for (const value of [randomBytes(32).toString('hex'), randomBytes(32).toString('base64url'), randomBytes(16).toString('hex'), randomBytes(12).toString('base64')]) {
+      assert.equal(load({ WEBHOOK_TOKEN: value }).webhookToken, value);
+      assert.equal(load({ ADMIN_TOKEN: value }).adminToken, value);
+    }
   });
 });
 

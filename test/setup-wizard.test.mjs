@@ -81,22 +81,22 @@ async function reviewedReplacement(call, base) {
 
 describe('setup settings: stored settings under the environment', () => {
   it('lets every variable the environment sets win, and never lets a stored choice override HOUSEHOLD_DOMAIN', () => {
-    const stored = { version: 1, createdAt: '2026-10-31T00:00:00.000Z', jellyfinUrl: 'http://stored:8096', jellyfinApiKey: 'stored-key', webhookToken: 'stored-token', householdGatewayEnabled: false, trustedProxies: '10.0.0.1' };
-    const merged = mergedEnvironment({ JELLYFIN_URL: 'http://env:8096', HOUSEHOLD_DOMAIN: 'example.com', TRUSTED_PROXIES: ' ' }, stored, 'file-token');
+    const stored = { version: 1, createdAt: '2026-10-31T00:00:00.000Z', jellyfinUrl: 'http://stored:8096', jellyfinApiKey: 'stored-key', webhookToken: 'stored-webhook-token', householdGatewayEnabled: false, trustedProxies: '10.0.0.1' };
+    const merged = mergedEnvironment({ JELLYFIN_URL: 'http://env:8096', HOUSEHOLD_DOMAIN: 'example.com', TRUSTED_PROXIES: ' ' }, stored, 'synthetic-file-token');
     assert.equal(merged.JELLYFIN_URL, 'http://env:8096');
     assert.equal(merged.JELLYFIN_API_KEY, 'stored-key');
-    assert.equal(merged.WEBHOOK_TOKEN, 'stored-token');
+    assert.equal(merged.WEBHOOK_TOKEN, 'stored-webhook-token');
     assert.equal(merged.HOUSEHOLD_GATEWAY_ENABLED, undefined);
     // A blank variable is not set, as loadConfig reads it.
     assert.equal(merged.TRUSTED_PROXIES, '10.0.0.1');
-    assert.equal(merged.ADMIN_TOKEN, 'file-token');
-    assert.equal(mergedEnvironment({ ADMIN_TOKEN: 'env-admin' }, stored, 'file-token').ADMIN_TOKEN, 'env-admin');
+    assert.equal(merged.ADMIN_TOKEN, 'synthetic-file-token');
+    assert.equal(mergedEnvironment({ ADMIN_TOKEN: 'env-admin' }, stored, 'synthetic-file-token').ADMIN_TOKEN, 'env-admin');
     assert.deepEqual(missingRequired(mergedEnvironment({}, undefined)), ['JELLYFIN_URL', 'JELLYFIN_API_KEY', 'WEBHOOK_TOKEN']);
     assert.deepEqual(missingRequired(merged), []);
     const config = loadConfig({ ...merged, HOUSEHOLD_DOMAIN: '' });
     assert.equal(config.jellyfinUrl, 'http://env:8096');
     assert.equal(config.jellyfinApiKey, 'stored-key');
-    assert.equal(config.adminToken, 'file-token');
+    assert.equal(config.adminToken, 'synthetic-file-token');
     assert.equal(config.householdGatewayEnabled, false);
   });
 
@@ -990,6 +990,17 @@ describe('setup mode and the configured start, as a process', () => {
       await child.stop();
       assert.doesNotMatch(child.output(), /server started|not configured yet/);
       assertNoSecret(child.output(), [same]);
+    }
+  });
+
+  it('refuses to start setup mode with an example or very short token in the environment', async (t) => {
+    const directory = await makeTempDir(t, 'jfa-setup-weak-token-');
+    const [adminPort] = await freePorts(1);
+    for (const [name, value] of [['ADMIN_TOKEN', 'replace-with-a-different-long-random-secret'], ['ADMIN_TOKEN', 'zq7'], ['WEBHOOK_TOKEN', 'replace-with-a-long-random-secret']]) {
+      const child = startProcess(t, { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), [name]: value });
+      await child.waitFor(new RegExp(`${name} is (still the example value|too short)`));
+      await child.stop();
+      assertNoSecret(child.output(), [value]);
     }
   });
 
