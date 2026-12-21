@@ -244,11 +244,11 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `JELLYFIN_URL` | Yes | — | Base URL reachable from JellyPass, without a trailing slash. |
+| `JELLYFIN_URL` | Yes | — | Base URL reachable from JellyPass, without a trailing slash. The address Jellyfin itself answers on: JellyPass does not follow a redirect (see [Redirects](#redirects)). |
 | `JELLYFIN_API_KEY` | Yes | — | Jellyfin administrator API key used for catalog, tag, and policy operations. |
 | `WEBHOOK_TOKEN` | Yes | — | Secret accepted by `/webhooks/seerr`. Use a long random value. |
 | `ADMIN_TOKEN` | Recommended | the setup token in `admin-token`, else `WEBHOOK_TOKEN` | Separate bearer token for administrative APIs, metrics and the setup wizard. Without it, setup mode writes a random setup token to `admin-token` and that token is the admin token from then on. |
-| `SEERR_URL` | Conditional | — | Seerr base URL reachable from JellyPass. Configure with `SEERR_API_KEY`. |
+| `SEERR_URL` | Conditional | — | Seerr base URL reachable from JellyPass. Configure with `SEERR_API_KEY`. Not one that redirects (see [Redirects](#redirects)). |
 | `SEERR_API_KEY` | Conditional | — | Seerr API key. Configure with `SEERR_URL`. |
 | `TMDB_API_KEY` | Conditional | — | TMDB API key (v3, 32 hexadecimal characters) or API read access token (v4) the [household app API](household-hosts.md#household-app-api) reads search, discover and title details with, straight from TMDB. Required when `HOUSEHOLD_APP_ENABLED` is true. Get one from your TMDB account's API settings. Startup stops if it is malformed or TMDB refuses it; it is never logged. See [docs/app-design.md](app-design.md#catalogue-source). |
 | `STATE_FILE` | No | `./data/grants.json` | Durable state-file path. The container uses `/app/data/grants.json`. |
@@ -286,6 +286,21 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 `SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` falls back
 to `WEBHOOK_TOKEN` for backward compatibility, but using different values limits
 the impact of a leaked webhook URL or notification configuration.
+
+### Redirects
+
+JellyPass sends its Jellyfin and Seerr keys, and members' tokens, only to the
+addresses in `JELLYFIN_URL` and `SEERR_URL`, so no call that carries one follows
+a redirect. An `http://` address that redirects to `https://`, or a missing base
+path (`/jellyfin`), therefore fails with "Jellyfin answered with a redirect to
+…, which JellyPass does not follow" (or "Seerr answered …") in the admin site
+and as the log line `upstream redirect refused`, which names where it points by
+scheme and host only. Household addresses answer `502` meanwhile. Set the
+variable, or the address in the setup wizard, to the one the service itself
+answers on: inside a Docker network usually `http://jellyfin:8096` and
+`http://seerr:5055`. Check it before upgrading:
+`curl -sI "$SEERR_URL/api/v1/status"` must not answer `301`, `302`, `307` or
+`308`.
 
 ### Setup wizard
 

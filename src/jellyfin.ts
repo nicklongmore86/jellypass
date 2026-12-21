@@ -1,5 +1,6 @@
 import type { ParentalRating, SurveySnapshot } from './kids-restrictions.js';
 import { randomUUID } from 'node:crypto';
+import { redirectRefusal } from './upstream-redirect.js';
 import { JELLYPASS_VERSION } from './version.js';
 import type { JellyfinItem, JellyfinItemQueryResult, JellyfinPolicy, JellyfinUser, LibraryCatalogItem, LibraryItemSummary } from './types.js';
 
@@ -160,7 +161,7 @@ export class JellyfinClient {
   public async authenticateAdministrator(username: string, password: string): Promise<JellyfinUser | null> {
     const deviceId = randomUUID();
     const authorization = authorizationHeader('Web', deviceId);
-    const response = await fetch(`${this.#baseUrl}/Users/AuthenticateByName`, {
+    const response = await this.#fetch('/Users/AuthenticateByName', {
       method: 'POST',
       signal: AbortSignal.timeout(15_000),
       headers: {
@@ -183,7 +184,7 @@ export class JellyfinClient {
     if (!authentication.User?.Id || !authentication.AccessToken) {
       throw new Error('Jellyfin authentication response is incomplete');
     }
-    const logout = await fetch(`${this.#baseUrl}/Sessions/Logout`, {
+    const logout = await this.#fetch('/Sessions/Logout', {
       method: 'POST',
       signal: AbortSignal.timeout(15_000),
       headers: {
@@ -341,7 +342,7 @@ export class JellyfinClient {
   }
 
   public async getItemPoster(itemId: string): Promise<{ body: Uint8Array; contentType: string }> {
-    const response = await fetch(`${this.#baseUrl}/Items/${encodeURIComponent(itemId)}/Images/Primary?maxHeight=360&quality=85`, {
+    const response = await this.#fetch(`/Items/${encodeURIComponent(itemId)}/Images/Primary?maxHeight=360&quality=85`, {
       signal: AbortSignal.timeout(15_000),
       headers: { Accept: 'image/avif,image/webp,image/png,image/jpeg', Authorization: this.#authorization },
     });
@@ -396,8 +397,17 @@ export class JellyfinClient {
     }
   }
 
+  /** Every call to Jellyfin: each carries the API key, a token or a password, so none follows a redirect (see redirectRefusal). */
+  async #fetch(pathname: string, init: RequestInit): Promise<Response> {
+    const url = `${this.#baseUrl}${pathname}`;
+    const response = await fetch(url, { ...init, redirect: 'manual' });
+    const refusal = redirectRefusal('Jellyfin', response, url);
+    if (refusal) throw new JellyfinError(refusal, response.status);
+    return response;
+  }
+
   async #request<T = unknown>(pathname: string, init: RequestInit = {}): Promise<T> {
-    const response = await fetch(`${this.#baseUrl}${pathname}`, {
+    const response = await this.#fetch(pathname, {
       ...init,
       signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
       headers: {

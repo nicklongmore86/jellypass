@@ -17,6 +17,7 @@ import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode,
 import { AttemptCounter } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
+import { redirectRefusal } from './upstream-redirect.js';
 
 const PUBLIC_USERS_PATH = '/users/public';
 const BRANDING_CONFIGURATION_PATH = '/branding/configuration';
@@ -1043,7 +1044,7 @@ export class HouseholdGateway {
   async #revoke(token: string): Promise<void> {
     const authorization = `MediaBrowser Client="JellyPass", Device="JellyPass", DeviceId="jellypass-household-gateway", Version="1.0", Token="${encodeURIComponent(token)}"`;
     try {
-      const response = await fetch(this.#targetUrl('/Sessions/Logout'), {
+      const response = await this.#fetch(this.#targetUrl('/Sessions/Logout'), {
         method: 'POST',
         headers: { Authorization: authorization },
         signal: AbortSignal.timeout(15_000),
@@ -1243,7 +1244,7 @@ export class HouseholdGateway {
       const credentials = this.#credentials(request, requestUrl);
       const url = this.#targetUrl(`/SyncPlay/${groupId}`);
       for (const [name, value] of credentials.query) url.searchParams.append(name, value);
-      const groupResponse = await fetch(url, { headers: credentials.headers, redirect: 'manual', signal: AbortSignal.timeout(15_000) });
+      const groupResponse = await this.#fetch(url, { headers: credentials.headers, signal: AbortSignal.timeout(15_000) });
       if (groupResponse.status >= 500) {
         await groupResponse.body?.cancel().catch(() => undefined);
         throw new Error(`Jellyfin GET /SyncPlay/{id} returned ${groupResponse.status}`);
@@ -1295,7 +1296,7 @@ export class HouseholdGateway {
     if (!current || !isMemberId(memberIds, current.user.Id)) return false;
     if (userIds.some((userId) => userIdKey(userId) !== userIdKey(current.user.Id))) return false;
     for (const itemId of itemIds) {
-      const itemResponse = await fetch(this.#targetUrl(
+      const itemResponse = await this.#fetch(this.#targetUrl(
         `/Users/${encodeURIComponent(current.user.Id)}/Items/${encodeURIComponent(itemId)}${current.suffix}`,
       ), {
         headers: current.headers,
@@ -1397,7 +1398,7 @@ export class HouseholdGateway {
   ): Promise<{ user: CurrentUser; headers: Headers; suffix: string } | undefined> {
     const { headers } = credentials;
     const suffix = credentials.query.size ? `?${credentials.query}` : '';
-    const currentUserResponse = await fetch(this.#targetUrl(`/Users/Me${suffix}`), {
+    const currentUserResponse = await this.#fetch(this.#targetUrl(`/Users/Me${suffix}`), {
       headers,
       signal: AbortSignal.timeout(15_000),
     });
@@ -1430,9 +1431,8 @@ export class HouseholdGateway {
     const url = this.#targetUrl(pathname);
     for (const [name, value] of query) url.searchParams.append(name, value);
     for (const [name, value] of credentials.query) url.searchParams.append(name, value);
-    const response = await fetch(url, {
+    const response = await this.#fetch(url, {
       headers: credentials.headers,
-      redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
@@ -1572,6 +1572,17 @@ export class HouseholdGateway {
 
   #transport(): typeof http | typeof https {
     return this.#target.protocol === 'https:' ? https : http;
+  }
+
+  /**
+   * Every call the gateway itself makes to Jellyfin: each carries a caller's token, so none follows a redirect (see
+   * redirectRefusal). It throws at one, so the caller is told Jellyfin is unavailable, not that their token is wrong.
+   */
+  async #fetch(url: URL, init: RequestInit): Promise<Response> {
+    const response = await fetch(url, { ...init, redirect: 'manual' });
+    const refusal = redirectRefusal('Jellyfin', response, url);
+    if (refusal) throw new Error(refusal);
+    return response;
   }
 
   #targetUrl(pathname: string): URL {

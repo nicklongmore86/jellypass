@@ -37,7 +37,9 @@ describe('JellyPass client version', () => {
     // Load the built client with a different shared version: a matching hard-coded release must still fail.
     const shared = 'data:text/javascript,' + encodeURIComponent("export const JELLYPASS_VERSION = '99.0.0-version-test';");
     const source = (await readFile(new URL('../dist/jellyfin.js', import.meta.url), 'utf8'))
-      .replace(/(['"])\.\/version\.js\1/g, JSON.stringify(shared));
+      .replace(/(['"])\.\/version\.js\1/g, JSON.stringify(shared))
+      // Its other modules as built: a data: module cannot resolve a relative specifier.
+      .replace(/(['"])\.\/([\w-]+\.js)\1/g, (_match, _quote, name) => JSON.stringify(new URL(`../dist/${name}`, import.meta.url).href));
     const { JellyfinClient: VersionedClient } = await import('data:text/javascript,' + encodeURIComponent(source));
     let authorization;
     t.mock.method(globalThis, 'fetch', async (_url, init) => {
