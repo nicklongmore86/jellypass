@@ -660,7 +660,9 @@ server by months still works.
   `403 {"error":"app_access_disabled"}` (authenticated member; household app access off),
   `403 {"error":"kids_restricted"}` (a kids profile asked for "Get this", search or Discover without the corresponding
   household restriction switch enabled; see `GET /me`'s `kids`),
-  `404 {"error":"not_found"}`, `409 {"error":"hidden_limit_reached"}` (only from hiding a new title past the member's
+  `404 {"error":"not_found"}` (also a title, season or collection a kids profile may not see: while the household's
+  Discover switch is off that is every title outside its own Jellyfin view, answered before TMDB is asked, so the
+  answer never says whether such a title exists), `409 {"error":"hidden_limit_reached"}` (only from hiding a new title past the member's
   2,000; see "Hidden titles"), `429 {"error":"too_many_requests"}` (from the "Get this" submission budgets only, also
   with `retryAfterSeconds` and a `Retry-After` header, the same whole seconds until that budget starts again), `502 {"error":"unavailable"}`; and, before any
   token is checked, `404 {"error":"household_not_found"}` on a household address no household has (the household was

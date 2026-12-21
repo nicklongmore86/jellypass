@@ -881,11 +881,13 @@ export class HouseholdRequests {
   /**
    * The titles (`movie:<id>`, `tv:<id>`) and seasons (`tv:<id>:<n>`) this household has an active record for (a series'
    * seasons until each is ready): its own records only, never derived from membership or from Seerr, read from the
-   * household's own index. The household app's only source of `requested`.
+   * household's own index. The household app's only source of `requested`. With `requesterId`, that member's records only
+   * (a kids profile is never shown anyone else's).
    */
-  public activeKeys(householdId: string): Set<string> {
+  public activeKeys(householdId: string, requesterId?: string): Set<string> {
     const keys = new Set<string>();
     for (const [, record] of this.#store.listAppRequestsForHousehold(householdId)) {
+      if (requesterId !== undefined && record.jellyfinUserId !== requesterId) continue;
       if (!isActive(record) || waitingSeasons(record).length === 0) continue;
       keys.add(`${record.mediaType}:${record.tmdbId}`);
       if (record.mediaType === 'tv') for (const season of waitingSeasons(record)) keys.add(`tv:${record.tmdbId}:${season}`);
@@ -896,11 +898,12 @@ export class HouseholdRequests {
   /**
    * The titles (`movie:<id>`, `tv:<id>`) and seasons (`tv:<id>:<n>`) whose latest record in this household is ready
    * (see #titles). The household app shows them as `requested` unless the caller's own Jellyfin view has them (it
-   * decides `in_library` first): "Ready to watch" is never shown to a member who cannot play the title.
+   * decides `in_library` first): "Ready to watch" is never shown to a member who cannot play the title. `requesterId` as
+   * for activeKeys.
    */
-  public readyKeys(householdId: string): Set<string> {
+  public readyKeys(householdId: string, requesterId?: string): Set<string> {
     const keys = new Set<string>();
-    for (const entry of this.#titles(householdId).values()) {
+    for (const entry of this.#titles(householdId, requesterId, requesterId !== undefined).values()) {
       for (const [season, status] of entry.seasons) {
         if (status !== 'ready') continue;
         keys.add(`${entry.mediaType}:${entry.tmdbId}`);
@@ -925,9 +928,12 @@ export class HouseholdRequests {
    * records, never on whether a title arrived somewhere the caller cannot see. The cost is bounded by
    * {@link MAX_LISTED_TITLES} views (with the caller's library cached, a movie's needs no Jellyfin call and a series'
    * one episode read, only when the caller's own view has the series).
+   *
+   * With `ownOnly` (a kids profile), only the caller's own records are read: a title someone else in the household asked
+   * for is not listed, and says nothing in the caller's own entry for it.
    */
-  public async list(householdId: string, callerId: string, ownView: (mediaType: MediaType, tmdbId: number) => Promise<OwnView>): Promise<RequestsDto> {
-    const listed = [...this.#titles(householdId, callerId).values()]
+  public async list(householdId: string, callerId: string, ownView: (mediaType: MediaType, tmdbId: number) => Promise<OwnView>, ownOnly = false): Promise<RequestsDto> {
+    const listed = [...this.#titles(householdId, callerId, ownOnly).values()]
       .sort((left, right) => right.latest.localeCompare(left.latest) || left.tmdbId - right.tmdbId)
       .slice(0, MAX_LISTED_TITLES);
     for (let index = 0; index < listed.length; index += OWN_VIEW_READS) {
@@ -954,12 +960,13 @@ export class HouseholdRequests {
 
   /**
    * This household's titles, each season (`0` for a movie) with the coarse status its latest record gives it, from the
-   * household's own records only (see list); `byYou` when `callerId` made any of them.
+   * household's own records only (see list); `byYou` when `callerId` made any of them, and
+   * only those they made with `ownOnly`.
    */
-  #titles(householdId: string, callerId?: string): Map<string, ListedTitle> {
+  #titles(householdId: string, callerId?: string, ownOnly = false): Map<string, ListedTitle> {
     const titles = new Map<string, ListedTitle>();
     const records = this.#store.listAppRequestsForHousehold(householdId).map(([, record]) => record)
-      .filter((record) => !record.detached && !record.withdrawn && record.status !== 'deleted')
+      .filter((record) => !record.detached && !record.withdrawn && record.status !== 'deleted' && (!ownOnly || record.jellyfinUserId === callerId))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
     for (const record of records) {
       const key = `${record.mediaType}:${record.tmdbId}`;

@@ -288,6 +288,9 @@ and displays a notice: Kids uses an explicit list, so future libraries need revi
 This stores configuration only; applying policies to Jellyfin is a separate
 step. The Get this and Discover switches (off by default) allow these app
 features for Kids profiles only when explicitly enabled; search follows Discover.
+With Discover off, a Kids profile opens only the titles it can see in Jellyfin
+(any other answers "not found"); with it on, every title. A Kids profile never
+sees what others in the household asked for, only its own requests.
 Missing or invalid restrictions keep both blocked. Turning Kids mode off pauses
 these app restrictions. The schema remains 9 and existing
 households need no migration.

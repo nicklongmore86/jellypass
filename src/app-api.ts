@@ -358,7 +358,8 @@ interface HouseholdView {
   /**
    * The titles and seasons this household's own active "Get this" records name (see HouseholdRequests.activeKeys), and
    * those its records say are ready (HouseholdRequests.readyKeys): a ready title the caller's own view does not have
-   * (another library, a parental limit) is still `requested` for them, never `get_this`.
+   * (another library, a parental limit) is still `requested` for them, never `get_this`. For a kids profile, those of
+   * its own records only: it is never shown what others in the household asked for.
    */
   requested: ReadonlySet<string>;
   /**
@@ -1162,8 +1163,28 @@ export class HouseholdApp implements HouseholdAppHandler {
     return pageOf(answer, page, list === 'films' ? 'movie' : 'tv', view, context.origin, true);
   }
 
+  /**
+   * Whether the caller sees only titles of their own Jellyfin view: a kids profile whose household has not turned Discover
+   * on for Kids mode. Their view holds what the kids policy allows them (libraries, ratings, blocked tags); with Discover
+   * on they may browse and search every title, and so open every title.
+   */
+  #libraryOnly(caller: JellyfinCaller, context: HouseholdAppRequest): boolean {
+    return isKidsCaller(context, caller) && this.#kidsAppAllowed?.(context.householdId, 'discover') !== true;
+  }
+
+  /**
+   * Refuses a title page to a kids profile that may not see the title (see {@link #libraryOnly}), before TMDB is asked
+   * anything: `not_found`, the answer for a title that does not exist, so it never says that a blocked one does, and one
+   * every released client shows without trying again.
+   */
+  async #refuseUnseen(caller: JellyfinCaller, context: HouseholdAppRequest, mediaType: MediaType, tmdbId: number): Promise<void> {
+    if (!this.#libraryOnly(caller, context)) return;
+    if (!(await this.#library(caller, context)).has(titleKey(mediaType, tmdbId))) throw new AppAnswer('not_found');
+  }
+
   async #movie(caller: JellyfinCaller, context: HouseholdAppRequest, input: string): Promise<MovieDto> {
     const tmdbId = tmdbParameter(input);
+    await this.#refuseUnseen(caller, context, 'movie', tmdbId);
     const [answer, view] = await Promise.all([
       this.#title(context, `movie\n${tmdbId}`, (signal) => this.#catalogue.movie(tmdbId, { signal })),
       this.#view(caller, context),
@@ -1187,7 +1208,8 @@ export class HouseholdApp implements HouseholdAppHandler {
    * view, as on any other card, and its release date. A film is `released` once TMDB's release date is today (UTC) or
    * earlier; one without a date is not. Films come oldest first, those without a date last, at most
    * {@link MAX_COLLECTION_FILMS}. Asking for them is one "Get this" per film (POST /movie/:id/get), each counted against
-   * the budgets as any other: there is no collection request.
+   * the budgets as any other: there is no collection request. A kids profile limited to its library (see
+   * {@link #libraryOnly}) gets the films it may see, and `not_found` when there are none, as for no such collection.
    */
   async #collection(caller: JellyfinCaller, context: HouseholdAppRequest, input: string): Promise<CollectionDto> {
     const collectionId = tmdbParameter(input);
@@ -1195,17 +1217,19 @@ export class HouseholdApp implements HouseholdAppHandler {
       this.#title(context, `collection\n${collectionId}`, (signal) => this.#catalogue.collection(collectionId, { signal })),
       this.#view(caller, context),
     ]);
+    const libraryOnly = this.#libraryOnly(caller, context);
     const today = new Date(this.#now()).toISOString().slice(0, 10);
     const parts = field(answer, 'parts');
     const seen = new Set<number>();
     const films = (Array.isArray(parts) ? parts : []).flatMap((entry, index) => {
       const card = cardOf(entry, 'movie', view, context.origin);
-      if (!card || card.mediaType !== 'movie' || seen.has(card.tmdbId)) return [];
+      if (!card || card.mediaType !== 'movie' || seen.has(card.tmdbId) || (libraryOnly && card.state !== 'in_library')) return [];
       seen.add(card.tmdbId);
       const date = field(entry, 'release_date');
       const releaseDate = typeof date === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) ? date : null;
       return [{ index, film: { ...card, mediaType: 'movie' as const, releaseDate, released: releaseDate !== null && releaseDate <= today } }];
     });
+    if (libraryOnly && films.length === 0) throw new AppAnswer('not_found');
     films.sort((left, right) => {
       const a = left.film.releaseDate;
       const b = right.film.releaseDate;
@@ -1226,6 +1250,7 @@ export class HouseholdApp implements HouseholdAppHandler {
 
   async #tv(caller: JellyfinCaller, context: HouseholdAppRequest, input: string): Promise<TvDto> {
     const tmdbId = tmdbParameter(input);
+    await this.#refuseUnseen(caller, context, 'tv', tmdbId);
     const [answer, view] = await Promise.all([
       this.#title(context, `tv\n${tmdbId}`, (signal) => this.#catalogue.tv(tmdbId, { signal })),
       this.#view(caller, context),
@@ -1252,6 +1277,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     const tmdbId = tmdbParameter(input);
     if (!/^(?:0|[1-9][0-9]{0,2})$/.test(seasonInput)) throw new AppAnswer('invalid');
     const seasonNumber = Number(seasonInput);
+    await this.#refuseUnseen(caller, context, 'tv', tmdbId);
     const [answer, view] = await Promise.all([
       this.#title(context, `season\n${tmdbId}\n${seasonNumber}`, (signal) => this.#catalogue.season(tmdbId, seasonNumber, { signal })),
       this.#view(caller, context),
@@ -1394,7 +1420,7 @@ export class HouseholdApp implements HouseholdAppHandler {
   /**
    * The household's own titles with their coarse status (see HouseholdRequests.list), `ready` only for what the
    * caller's own Jellyfin view has: the same view the title pages decide `in_library` from (the caller's library,
-   * reused as for them, and a series' seasons with episodes).
+   * reused as for them, and a series' seasons with episodes). A kids profile gets its own requests only.
    */
   async #list(caller: JellyfinCaller, context: HouseholdAppRequest): Promise<RequestsDto> {
     const library = await this.#library(caller, context);
@@ -1402,7 +1428,7 @@ export class HouseholdApp implements HouseholdAppHandler {
       const itemId = library.get(titleKey(mediaType, tmdbId));
       if (!itemId) return { visible: false, seasons: new Set() };
       return { visible: true, seasons: mediaType === 'tv' ? await this.#seasonsInLibrary(caller, context, { state: 'in_library', itemId }) : new Set() };
-    });
+    }, isKidsCaller(context, caller));
   }
 
   /** What the caller's own Jellyfin view holds of a title, read now with their own credentials (never from a cache). */
@@ -1438,8 +1464,9 @@ export class HouseholdApp implements HouseholdAppHandler {
       cached ? cached.get('blocklist', blocklist) : blocklist(),
       this.#eligibility(caller),
     ]);
+    const requesterId = isKidsCaller(context, caller) ? normalizedUserId(caller.id) : undefined;
     const requested = this.#requests
-      ? new Set([...this.#requests.activeKeys(context.householdId), ...this.#requests.readyKeys(context.householdId)])
+      ? new Set([...this.#requests.activeKeys(context.householdId, requesterId), ...this.#requests.readyKeys(context.householdId, requesterId)])
       : new Set<string>();
     const hidden = this.#hidden ? this.#hidden.keys(context.householdId, normalizedUserId(caller.id)) : new Set<string>();
     return { library, blocklist: blocked, eligible, requested, hidden };

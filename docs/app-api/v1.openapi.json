@@ -1183,7 +1183,7 @@
         }
       },
       "NotFound": {
-        "description": "404 not_found: an unknown path, or a title TMDB does not know. 404 household_not_found: the host is a household address no household has (no token is checked; a client signed in there treats it as the household gone).",
+        "description": "404 not_found: an unknown path, a title TMDB does not know, or a title (or collection) the caller, a kids profile, may not see: the three are never told apart. 404 household_not_found: the host is a household address no household has (no token is checked; a client signed in there treats it as the household gone).",
         "content": {
           "application/json": {
             "schema": {
