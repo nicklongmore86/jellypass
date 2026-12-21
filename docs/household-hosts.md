@@ -309,7 +309,19 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   is what an app says of itself**: a binding keeps the ordinary apps on a child's
   device to the kids profiles, but does not stop someone able to change
   what an app sends, or to clear its storage and get a new DeviceId. Give a
-  child's device no grown-up's password. The official Jellyfin Tizen app is expected to request
+  child's device no grown-up's password.
+  **After updating from 4.9.0 or earlier**, a grown-up still signed in to the web
+  app on a device bound to Kids mode is signed out there the next time the app is
+  opened or reloaded. Until then the app named no device, so a sign-in made before
+  the binding went on working; now it does, and the binding applies to it as it
+  always has in Jellyfin web. The app then shows its sign-in with "Your sign-in
+  has expired, or can't be used on this device. A device set up for kids takes
+  only kids profiles." and lists only the kids profiles. Choose a kids profile
+  there, and use the grown-up's sign-in on another device. If the device should
+  not be a kids one, unbind it (or turn Kids mode off) under **Kids mode…** on the
+  admin site: the saved sign-in then works again, or, if binding or unbinding signed
+  the device out at Jellyfin, the grown-up signs in again. Nobody else's sign-in
+  changes. The official Jellyfin Tizen app is expected to request
   `/Users/Public` without a DeviceId, so a bound TV may still list grown-ups
   in its picker while sign-in and tokens are refused on requests identifying
   that device. This has not yet been verified on a real TV. A Jellyfin

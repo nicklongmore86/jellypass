@@ -768,7 +768,10 @@ elsewhere; the files are never proxied to Jellyfin.
   Beyond that it stores one random device ID (`jellypass_device_id`), deliberately not Jellyfin web's `_deviceId2`, so
   Jellyfin never treats the app's sign-in as a re-login of the web client's device. Every API call names the browser by
   these IDs, so a browser bound to Kids mode is known in the app too: the app's own in `Authorization` (`DeviceId`, beside
-  the token) and Jellyfin web's, which the app only reads, in `X-Emby-Device-Id`; a sign-in sends both as well. With only one
+  the token) and Jellyfin web's, which the app only reads, in `X-Emby-Device-Id`; a sign-in and the
+  picker's list send both as well, so a device set up for kids is offered only its kids profiles. When a refused
+  sign-in's member is not in that list, the picker says that it has expired or can't be used on this device, and that a
+  device set up for kids takes only kids profiles (the server's `401` doesn't say which). With only one
   of them (Jellyfin web did the signing in) that one is in `Authorization`, and with neither the call names no device.
   *Sign-out* (the **Sign out** button in the Account tab's member card, not the header) calls
   `POST /Sessions/Logout` with the token (best effort, five seconds), then removes `UserId` and `AccessToken` from this

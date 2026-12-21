@@ -4850,6 +4850,43 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     assert.equal(credentials(page).Servers.length, 1);
   });
 
+  it('says why a grown-up is signed out on a device set up for kids, and lists only who can sign in there', async (t) => {
+    const app = await startApp(t, signInWorld(), { kids: true });
+    await app.store.setUserPasswordless(ANN, true);
+    const deviceIds = { jellypass_device_id: 'jellypass-00000000-0000-4000-8000-000000000001', _deviceId2: 'TW96aWxsYS81LjA/fDE3+w11' };
+    const open = (user) => openApp(t, app, { store: new Map([...Object.entries(deviceIds),
+      ['jellyfin_credentials', JSON.stringify({ Servers: [{ ManualAddress: `https://${HOST_A}`, AccessToken: TOKENS[user], UserId: user }] })]]) });
+    await homeLoaded(await open(ALICE));
+    await app.store.setHouseholdKids('grove', { profileIds: [ANN], enabled: true }, { kind: 'root' });
+    const names = (page) => [...page.main().querySelectorAll('.profile-name')].map((name) => name.textContent);
+    // Bound by either of the two IDs this browser has.
+    for (const deviceId of Object.values(deviceIds)) {
+      const id = `binding-${deviceId.length}`;
+      await app.store.addKidsDevice('grove', { id, deviceId, scope: 'kids', label: 'Kids tablet', client: '', deviceName: '', appVersion: '', method: 'recent_device', boundAt: new Date().toISOString(), boundBy: { kind: 'root' } });
+      const page = await open(ALICE);
+      await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+      assert.match(page.main().textContent, /Your sign-in has expired, or can't be used on this device\. A device set up for kids takes only kids profiles\./);
+      assert.deepEqual(names(page), ['Ann'], 'a grown-up is not offered a sign-in that would be refused');
+      // A kids profile's sign-in goes on working there.
+      const kids = await open(ANN);
+      await kids.until(() => kids.requests.some((request) => request.url.startsWith('/jellypass/app/v1/discover/')) && kids.main().querySelector('h1'), 'the app');
+      assert.notEqual(kids.main().querySelector('h1').textContent, 'Sign in');
+      await app.store.removeKidsDevice('grove', id, { kind: 'root' });
+    }
+    // Off the list, the same saved sign-in works again.
+    await homeLoaded(await open(ALICE));
+  });
+
+  it('says only that a sign-in has expired when its member can sign in there again', async (t) => {
+    const app = await signInApp(t);
+    for (const UserId of [ALICE, ALICE.toUpperCase()]) {
+      const page = await openApp(t, app, { store: new Map([['jellyfin_credentials', JSON.stringify({ Servers: [{ ManualAddress: `https://${HOST_A}`, AccessToken: 'token-revoked', UserId }] })]]) });
+      await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+      assert.match(page.main().textContent, /Your sign-in has expired\. Choose your profile to sign in again\./);
+      assert.doesNotMatch(page.main().textContent, /kids/);
+    }
+  });
+
   it('signs out: revokes the token at Jellyfin, clears the stored sign-in and shows the picker again', async (t) => {
     const app = await signInApp(t);
     const page = await openApp(t, app, { signedIn: false });

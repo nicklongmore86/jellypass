@@ -28,11 +28,20 @@ export interface StoredSignIn {
  * used, not even when it is the only one: it would send that server's token to this household.
  */
 export function jellyfinToken(storage: Pick<Storage, 'getItem'>, origin: string): string | undefined {
+  return savedSignIn(storage, origin)?.['AccessToken'] as string | undefined;
+}
+
+/** Whose sign-in {@link jellyfinToken} is: the member's Jellyfin user ID. */
+export function signedInUser(storage: Pick<Storage, 'getItem'>, origin: string): string | undefined {
+  const userId = savedSignIn(storage, origin)?.['UserId'];
+  return typeof userId === 'string' ? userId : undefined;
+}
+
+function savedSignIn(storage: Pick<Storage, 'getItem'>, origin: string): Record<string, unknown> | undefined {
   try {
-    const saved = readServers(storage).find(
+    return readServers(storage).find(
       (server) => typeof server['AccessToken'] === 'string' && server['AccessToken'] !== '' && Boolean(server['UserId']) && matchesOrigin(server, origin),
     );
-    return saved?.['AccessToken'] as string | undefined;
   } catch {
     return undefined;
   }

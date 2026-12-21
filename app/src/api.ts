@@ -323,7 +323,7 @@ export interface SignInResult {
 export interface SignInApiOptions {
   fetch: typeof fetch;
   deviceId: () => string;
-  /** The device IDs this browser has (session.ts): one besides `deviceId` is sent with a sign-in too. */
+  /** The device IDs this browser has (session.ts): sent with the picker's list, and one besides `deviceId` with a sign-in too. */
   deviceIds?: () => string[];
   /** A short device name for Jellyfin's device list (letters and digits only). */
   deviceName: string;
@@ -372,7 +372,15 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
 
   return {
     async profiles(signal) {
-      const response = await call('/Users/Public', { headers: { Accept: 'application/json' } }, signal);
+      // The device's IDs, as every call sends them, so a device set up for kids is offered only the profiles it takes.
+      const [device, otherDevice] = options.deviceIds?.() ?? [];
+      const response = await call('/Users/Public', {
+        headers: {
+          Accept: 'application/json',
+          ...(device ? { Authorization: `MediaBrowser DeviceId="${encodeURIComponent(device)}"` } : {}),
+          ...otherDeviceHeader(otherDevice),
+        },
+      }, signal);
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         throw new SignInError(response.status === 429 ? 'rate_limited' : 'unavailable');
