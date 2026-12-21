@@ -69,6 +69,10 @@ export class WebAuth {
   readonly #failures: AttemptCounter;
   readonly #nameClientFailures: AttemptCounter;
   readonly #nameFailures: AttemptCounter;
+  /** Attempts under way, by the same keys as the failures: each holds a place in its limits until it is decided. */
+  readonly #clientAttempts = new Map<string, number>();
+  readonly #nameClientAttempts = new Map<string, number>();
+  readonly #nameAttempts = new Map<string, number>();
   readonly #loginFailureDelayMs: number;
   readonly #nameDelayStepMs: number;
   readonly #nameDelayMaxMs: number;
@@ -104,6 +108,11 @@ export class WebAuth {
    * Jellyfin. The per-name count never refuses: past a few failures it only adds a wait before Jellyfin is asked
    * (doubling, up to #nameDelayMaxMs), so guessing one name from many addresses cannot lock its owner out; their right
    * password from an address of their own still signs in.
+   *
+   * An attempt takes its place in all three before Jellyfin is asked and holds it until Jellyfin has answered, so
+   * attempts sent at once are limited like attempts one after another. Then a refused attempt becomes a failure, one that
+   * worked gives its place back, and so does one Jellyfin failed to decide (see {@link undecided}): an outage refuses
+   * nobody, though it still counts towards the name's wait.
    */
   public async login(username: unknown, password: unknown, clientId: string): Promise<{ token: string; username: string } | null> {
     const started = performance.now();
@@ -111,28 +120,40 @@ export class WebAuth {
     const name = typeof username === 'string' ? username.trim() : '';
     const nameKey = usernameKey(name);
     const nameClientKey = `${clientId}\u0000${nameKey}`;
-    if (this.#failures.attempts(clientId) >= MAX_FAILURES || this.#nameClientFailures.attempts(nameClientKey) >= MAX_NAME_CLIENT_FAILURES) {
+    if (this.#failures.attempts(clientId) + (this.#clientAttempts.get(clientId) ?? 0) >= MAX_FAILURES
+      || this.#nameClientFailures.attempts(nameClientKey) + (this.#nameClientAttempts.get(nameClientKey) ?? 0) >= MAX_NAME_CLIENT_FAILURES) {
       await floor();
       throw new Error('too_many_login_attempts');
     }
-    const nameDelay = this.#nameDelayMs(this.#nameFailures.attempts(nameKey));
-    if (nameDelay > 0) await delay(nameDelay);
+    const nameDelay = this.#nameDelayMs(this.#nameFailures.attempts(nameKey) + (this.#nameAttempts.get(nameKey) ?? 0));
+    // Nothing is awaited between the check above and these.
+    const attempts: Array<[Map<string, number>, string]> = [
+      [this.#clientAttempts, clientId], [this.#nameClientAttempts, nameClientKey], [this.#nameAttempts, nameKey],
+    ];
+    for (const [counts, key] of attempts) adjust(counts, key, 1);
     let user: Awaited<ReturnType<AdministratorDirectory['authenticateAdministrator']>> = null;
-    if (name && name.length <= MAX_USERNAME_LENGTH && typeof password === 'string' && password && password.length <= MAX_PASSWORD_LENGTH) {
-      try {
+    let decided = true;
+    try {
+      if (nameDelay > 0) await delay(nameDelay);
+      if (name && name.length <= MAX_USERNAME_LENGTH && typeof password === 'string' && password && password.length <= MAX_PASSWORD_LENGTH) {
         user = await this.#jellyfin.authenticateAdministrator(name, password);
-      } catch (error) {
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'administrator sign-in could not be checked at Jellyfin',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
-        user = null;
       }
+    } catch (error) {
+      decided = !undecided(error);
+      console.error(JSON.stringify({
+        level: 'error',
+        message: 'administrator sign-in could not be checked at Jellyfin',
+        detail: error instanceof Error ? error.message : String(error),
+      }));
+    } finally {
+      // Given back in the same turn a failure is counted in, below.
+      for (const [counts, key] of attempts) adjust(counts, key, -1);
     }
     if (!user) {
-      this.#failures.increment(clientId);
-      this.#nameClientFailures.increment(nameClientKey);
+      if (decided) {
+        this.#failures.increment(clientId);
+        this.#nameClientFailures.increment(nameClientKey);
+      }
       this.#nameFailures.increment(nameKey);
       await floor();
       return null;
@@ -296,6 +317,21 @@ function singleHeader(value: string | string[] | undefined): string | undefined 
 
 function expiredCookie(name: string, secure: boolean): string {
   return `${name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`;
+}
+
+/** Adds `by` to the count under `key`, dropping it at zero. */
+function adjust(counts: Map<string, number>, key: string, by: number): void {
+  const count = (counts.get(key) ?? 0) + by;
+  if (count > 0) counts.set(key, count);
+  else counts.delete(key);
+}
+
+/**
+ * Whether a sign-in failed without Jellyfin deciding it: no answer, or a 5xx. Any other answer (Jellyfin refuses a
+ * disabled user with a 403) decides it, as a wrong password does.
+ */
+function undecided(error: unknown): boolean {
+  return !(error instanceof JellyfinError) || error.status >= 500;
 }
 
 /** Jellyfin matches names case-insensitively, so a name's failures are counted under one key however it is spelled. */

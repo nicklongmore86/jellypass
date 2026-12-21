@@ -765,7 +765,10 @@ least one second. The exception is the rate limit, a fixed
 (eight failures in five minutes) or per name from one address (ten in 15
 minutes). Both count whether or not the account exists and are keyed by the
 caller's address, so a `429` reveals no account and only the address that
-caused it sees it. Failures for a name from anywhere never lock it out: past
+caused it sees it. Attempts still waiting for Jellyfin hold a place in both
+limits, so sending many at once gets no more of them through; a sign-in that
+works, or one Jellyfin could not answer, gives its place back. Failures for a
+name from anywhere never lock it out: past
 five in 15 minutes its sign-ins wait longer (up to five seconds) before
 Jellyfin is asked, and the right password still signs in.
 
