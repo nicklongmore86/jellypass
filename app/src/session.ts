@@ -68,13 +68,21 @@ export function storeSignIn(storage: Pick<Storage, 'getItem' | 'setItem'>, origi
 }
 
 /**
- * Signs out the way Jellyfin web does: the user and token are taken out of the server entries and the entries stay.
- * Jellyfin web reads this same entry, so it is signed out too. Returns whether no sign-in is left.
+ * Signs out of the server at `origin` the way Jellyfin web does: the user and token are taken out of its entry, which
+ * stays. Jellyfin web reads this same entry, so it is signed out too. Returns whether no sign-in is left.
+ *
+ * Another server's entry keeps its sign-in: Jellyfin web's own sign-out empties them all because it signs out of them all,
+ * and this one revokes only this server's token. An entry is this server's if any of its addresses is `origin` (Jellyfin web
+ * opens it here by any of them, so its token would be back in use), or if it has the server ID or the token of one that is.
  */
 export function clearSignIn(storage: Pick<Storage, 'getItem' | 'setItem'>, origin: string): boolean {
   try {
     const file = readFile(storage);
-    const servers = recordsOf(file['Servers']).map((server) => {
+    const saved = recordsOf(file['Servers']);
+    const here = saved.filter((server) => ADDRESS_KEYS.some((key) => isAddressOf(server[key], origin)));
+    const shares = (server: Record<string, unknown>, key: 'Id' | 'AccessToken') => Boolean(server[key]) && here.some((other) => other[key] === server[key]);
+    const servers = saved.map((server) => {
+      if (!here.includes(server) && !shares(server, 'Id') && !shares(server, 'AccessToken')) return server;
       const { AccessToken: _token, UserId: _user, ...rest } = server;
       return rest;
     });
@@ -150,7 +158,10 @@ function recordsOf(value: unknown): Array<Record<string, unknown>> {
  * address they decide nothing: another home's server can give the same private one.
  */
 function matchesOrigin(server: Record<string, unknown>, origin: string): boolean {
-  const address = ADDRESS_KEYS.map((key) => server[key]).find((value) => typeof value === 'string' && value !== '');
+  return isAddressOf(ADDRESS_KEYS.map((key) => server[key]).find((value) => typeof value === 'string' && value !== ''), origin);
+}
+
+function isAddressOf(address: unknown, origin: string): boolean {
   try {
     // Parsed, so that letter case, a trailing slash or a default port is no difference; anything more is.
     return new URL(address as string).href === new URL(origin).href;

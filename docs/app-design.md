@@ -771,8 +771,11 @@ elsewhere; the files are never proxied to Jellyfin.
   the token) and Jellyfin web's, which the app only reads, in `X-Emby-Device-Id`; a sign-in sends both as well. With only one
   of them (Jellyfin web did the signing in) that one is in `Authorization`, and with neither the call names no device.
   *Sign-out* (the **Sign out** button in the Account tab's member card, not the header) calls
-  `POST /Sessions/Logout` with the token (best effort, five seconds), then removes `UserId` and `AccessToken` from the
-  server entries, as Jellyfin web's own sign-out does. As the session is shared, **it signs Jellyfin web out too**. The
+  `POST /Sessions/Logout` with the token (best effort, five seconds), then removes `UserId` and `AccessToken` from this
+  server's entry. Jellyfin web's own sign-out empties every server's, because it signs out of each; the app revokes only
+  this one, so another server's sign-in stays. An entry counts as this server's here if any of its addresses is the page's
+  own (Jellyfin web would open it here by any of them), or if it has the server ID or the token of one that is, so no
+  token for this household is left behind. As the session is shared, **it signs Jellyfin web out too**. The
   sign-out passes through the household host, so the app API forgets the token at once (see Identity above): its next
   call is refused. Only a token revoked outside JellyPass keeps the app API's five-minute trust (`APP_SESSION_TTL_MS`). The service worker never handles `/Users/*`, `/Sessions/*` or any non-allowlisted path,
   so no credential or sign-in answer is cached. A `storage` event, the page being shown again or opened again follows a

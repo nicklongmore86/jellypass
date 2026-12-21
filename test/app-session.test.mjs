@@ -2,7 +2,7 @@
 // sign-in is this household's. The page around it is tested in test/app-pwa.test.mjs.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { deviceId, jellyfinToken, knownDeviceIds, storeSignIn } from '../dist/app-js/session.js';
+import { clearSignIn, deviceId, jellyfinToken, knownDeviceIds, storeSignIn } from '../dist/app-js/session.js';
 
 const ORIGIN = 'https://grove.example.test';
 const storageOf = (initial = {}) => {
@@ -46,6 +46,52 @@ describe('which saved sign-in the app uses', () => {
     assert.equal(storeSignIn(storage, ORIGIN, { serverId: 'server', userId: 'user', token: 'mine' }), true);
     assert.equal(jellyfinToken(storage, ORIGIN), 'mine');
     assert.deepEqual(JSON.parse(storage.items.get('jellyfin_credentials')).Servers[1], other);
+  });
+});
+
+describe('signing out', () => {
+  const servers = (storage) => JSON.parse(storage.items.get('jellyfin_credentials')).Servers;
+
+  it('leaves the sign-ins of other servers, and everything else saved, as they were', () => {
+    const others = [
+      signedIn({ Id: 'other', ManualAddress: 'https://elsewhere.example.test', LocalAddress: 'http://192.168.1.10:8096' }, 'other'),
+      signedIn({ Id: 'near', ManualAddress: `${ORIGIN}:8443` }, 'near'),
+      signedIn({ Id: 'none' }, 'none'),
+    ];
+    const storage = saved(others[0], signedIn({ ManualAddress: ORIGIN, Name: 'Home', LocalAddress: 'http://192.168.1.10:8096' }, 'mine'), others[1], others[2]);
+    assert.equal(clearSignIn(storage, ORIGIN), true);
+    assert.equal(jellyfinToken(storage, ORIGIN), undefined);
+    assert.deepEqual(servers(storage), [others[0], { Id: 'server', ManualAddress: ORIGIN, Name: 'Home', LocalAddress: 'http://192.168.1.10:8096' }, others[1], others[2]]);
+  });
+
+  it('leaves no token for this household in another record: the address written otherwise, or the same server under another', () => {
+    const elsewhere = 'https://old-name.example.test';
+    const leftovers = {
+      'the same address, written otherwise': { Id: 'older', ManualAddress: `${ORIGIN.toUpperCase()}:443/` },
+      'one Jellyfin web would open here, by the address the server gives for itself': { Id: 'older', ManualAddress: elsewhere, LocalAddress: `${ORIGIN}/` },
+      'the same, by its remote address': { Id: 'older', ManualAddress: elsewhere, RemoteAddress: ORIGIN },
+      'the same server at another address': { Id: 'server', ManualAddress: elsewhere },
+    };
+    for (const [label, leftover] of Object.entries(leftovers)) {
+      const mine = signedIn({ ManualAddress: ORIGIN }, 'mine');
+      for (const list of [[mine, signedIn(leftover, 'left')], [signedIn(leftover, 'left'), mine]]) {
+        const storage = saved(...list);
+        assert.equal(clearSignIn(storage, ORIGIN), true, label);
+        assert.deepEqual(servers(storage).filter((server) => server.AccessToken || server.UserId), [], label);
+        assert.equal(servers(storage).length, 2, label);
+      }
+    }
+    // The very token that was revoked goes wherever it is.
+    const copy = saved(signedIn({ ManualAddress: ORIGIN }, 'mine'), signedIn({ Id: 'copy', ManualAddress: elsewhere }, 'mine'));
+    clearSignIn(copy, ORIGIN);
+    assert.deepEqual(servers(copy).filter((server) => server.AccessToken), []);
+  });
+
+  it('changes no other server when nobody is signed in here', () => {
+    const other = signedIn({ Id: 'other', ManualAddress: 'https://elsewhere.example.test' }, 'other');
+    const storage = saved(other, { ManualAddress: ORIGIN }, signedIn({ Id: undefined, ManualAddress: 'https://third.example.test' }, 'third'));
+    assert.equal(clearSignIn(storage, ORIGIN), true);
+    assert.deepEqual(servers(storage).map((server) => server.AccessToken), ['other', undefined, 'third']);
   });
 });
 
