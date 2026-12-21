@@ -917,6 +917,48 @@ docker compose logs --tail=100 jellypass
 `/health` (on the admin listener only) reports process liveness. It does not guarantee that Jellyfin or
 Seerr is reachable; use the UI synchronization status and logs for that.
 
+The logs name what failed, not who watches or asks for what. They have:
+
+- Seerr request IDs, and item and household IDs where a title or household needs
+  attention (a failed, moved or orphaned grant). A title's name is on the
+  **Grants** tab.
+- For a call to Jellyfin or Seerr that failed: the method, path without its
+  query, status, and up to 200 characters of the answer's message, without IDs,
+  addresses, file paths, tokens or quoted text.
+- A user only as a hash: `/Users/user:1a2b3c4d5e6f7a8b/Policy`. To find which one,
+  compare it with `printf %s "$USER_ID" | sha256sum | cut -c1-16` for the IDs in
+  `GET /v1/users`, each in lower case.
+
+They still are records of your server: request IDs lead to people in Seerr, and
+times say when it was used. Limit how long they are kept, and look them over
+before posting them anywhere.
+
+#### Log rotation
+
+JellyPass writes its log to standard output and keeps no log file, so how much of
+it is kept is Docker's to say, and by default Docker's `json-file` driver keeps
+all of it for as long as the container exists. Bound it in the Compose file (the
+lines are there, commented out):
+
+```yaml
+services:
+  jellypass:
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+```
+
+Then recreate the container (`docker compose up -d`): a container keeps the
+settings it was created with, and its old log goes with the old container. With
+`docker run`, use `--log-opt max-size=10m --log-opt max-file=5`. To bound every
+container's instead, set `log-driver` and `log-opts` in Docker's
+`/etc/docker/daemon.json` and restart Docker (it applies to containers created
+afterwards). Docker limits by size only; to keep logs for a number of days, use
+the `journald` driver and its `MaxRetentionSec`. Copies sent elsewhere (a log
+collector, a backup of `/var/lib/docker`) have their own retention.
+
 ### Administrative API examples
 
 All examples except health require `Authorization: Bearer $ADMIN_TOKEN`.

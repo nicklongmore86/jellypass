@@ -450,7 +450,7 @@ export class AccessService {
             groupIds: this.#grantGroups(requestId, hold.requesterId ?? UNKNOWN_REQUESTER),
             mediaType: hold.mediaType,
           });
-          console.log(JSON.stringify({ level: 'info', message: 'household app title held: its cancelled request was deleted in Seerr', requestId, itemId: grant.itemId }));
+          console.log(JSON.stringify({ level: 'info', message: 'household app title held: its cancelled request was deleted in Seerr', requestId }));
           await this.#reconcileGrant(grant, signal);
           throwIfAborted(signal);
           await this.#settleAppRequests(grant.itemId, requestId, signal);
@@ -1271,8 +1271,8 @@ export class AccessService {
       if (change) {
         joined.push(change.current);
         result = 'joined';
-        const join = change.current.joins?.at(-1);
-        console.log(JSON.stringify({ level: 'info', message: 'household app join', userId, itemId: change.current.itemId, groupIds: join?.groupIds ?? [] }));
+        // Who joined which title, and when, is on the grant (its joins); the log is no second record of it.
+        console.log(JSON.stringify({ level: 'info', message: 'household app join' }));
         continue;
       }
       const grant = this.#store.get(itemId);
@@ -1387,7 +1387,7 @@ export class AccessService {
    */
   async #grantAsJoin(itemId: string, requestId: string, signal?: AbortSignal): Promise<GrantRecord | null> {
     await this.#store.markRequestsHandled([requestId]);
-    console.log(JSON.stringify({ level: 'info', message: 'household app request granted as a join', requestId, itemId: normalizeId(itemId) }));
+    console.log(JSON.stringify({ level: 'info', message: 'household app request granted as a join', requestId }));
     await this.#settleAppRequests(itemId, requestId, signal);
     return this.#store.get(itemId) ?? null;
   }
@@ -1546,7 +1546,7 @@ export class AccessService {
           throwIfAborted(signal);
           result.granted.push(grant.itemId);
           this.#metrics.increment('jfa_request_backfill_total', { result: 'granted' });
-          console.log(JSON.stringify({ level: 'info', message: 'request backfill granted item', requestId, itemId: grant.itemId, groupIds: grant.groupIds }));
+          console.log(JSON.stringify({ level: 'info', message: 'request backfill granted item', requestId }));
         } catch (error) {
           rethrowIfCancelled(error, signal);
           result.failed += 1;
@@ -2272,7 +2272,7 @@ export class AccessService {
       if (change.action === 'none') continue;
       throwIfAborted(signal);
       const user = context.users.find((entry) => entry.Id === change.userId);
-      if (!user) throw new Error(`Jellyfin user disappeared during reconciliation: ${change.userId}`);
+      if (!user) throw new Error(`Jellyfin user disappeared during reconciliation: ${deviceHash(change.userId)}`);
       await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: change.after });
       this.#metrics.increment('jfa_policy_updates_total');
     }

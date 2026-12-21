@@ -207,7 +207,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
       const result = await service.backfillRequests(backfillSince, { signal });
       if (signal.aborted) return;
       if (result.granted.length > 0 || result.failed > 0) {
-        console.log(JSON.stringify({ level: 'info', message: 'request backfill finished', ...result }));
+        console.log(JSON.stringify({ level: 'info', message: 'request backfill finished', ...result, granted: result.granted.length }));
       }
     } catch (error) {
       if (signal.aborted) return;

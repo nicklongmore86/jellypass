@@ -409,7 +409,7 @@ export class AdminRequests {
     if (outcome.result === 'not_found') throw new AdminRequestNotFoundError('held title');
     if (outcome.result === 'not_held') throw new ConflictError('the title is no longer held; change its access in Grants', 'title_not_held');
     if (outcome.result === 'unchanged') return { status: 'released', changed: false, itemId: outcome.itemId };
-    console.log(JSON.stringify({ level: 'info', message: 'admin released a held title', requestId, itemId: outcome.itemId, households: wanted.length }));
+    console.log(JSON.stringify({ level: 'info', message: 'admin released a held title', requestId, households: wanted.length }));
     return { status: 'released', changed: true, itemId: outcome.itemId };
   }
 

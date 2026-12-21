@@ -1,5 +1,6 @@
 import type { ParentalRating, SurveySnapshot } from './kids-restrictions.js';
 import { randomUUID } from 'node:crypto';
+import { upstreamDetail, upstreamPath } from './upstream-error.js';
 import { redirectRefusal } from './upstream-redirect.js';
 import { JELLYPASS_VERSION } from './version.js';
 import type { JellyfinItem, JellyfinItemQueryResult, JellyfinPolicy, JellyfinSession, JellyfinUser, LibraryCatalogItem, LibraryItemSummary } from './types.js';
@@ -180,9 +181,8 @@ export class JellyfinClient {
     });
     if (response.status === 401) return null;
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
       throw new JellyfinError(
-        `Jellyfin POST /Users/AuthenticateByName returned ${response.status}${detail ? `: ${detail}` : ''}`,
+        `Jellyfin POST /Users/AuthenticateByName returned ${response.status}${await upstreamDetail(response)}`,
         response.status,
       );
     }
@@ -426,9 +426,8 @@ export class JellyfinClient {
     });
 
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
       throw new JellyfinError(
-        `Jellyfin ${init.method ?? 'GET'} ${pathname} returned ${response.status}${detail ? `: ${detail}` : ''}`,
+        `Jellyfin ${init.method ?? 'GET'} ${upstreamPath(pathname)} returned ${response.status}${await upstreamDetail(response)}`,
         response.status,
       );
     }

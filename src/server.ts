@@ -23,6 +23,7 @@ import { SetupError, type SetupWizard } from './setup.js';
 import { SETUP_APP_JS, SETUP_HTML } from './setup-ui.js';
 import { BackgroundTasks } from './shutdown.js';
 import { TvAssets } from './tv-assets.js';
+import { loggedMessage } from './upstream-error.js';
 import { parseWebhook } from './webhook.js';
 
 const BODY_LIMIT = 64 * 1024;
@@ -964,12 +965,12 @@ function contained(handler: (request: IncomingMessage, socket: Duplex, head: Buf
 /** The admin API's (and the webhook's) answer to an error a handler threw; an answer already begun is cut short instead. */
 function answerError(response: ServerResponse, error: unknown): void {
   if (response.headersSent) {
-    console.error(JSON.stringify({ level: 'error', message: error instanceof Error ? error.message : 'unknown error' }));
+    console.error(JSON.stringify({ level: 'error', message: error instanceof Error ? loggedMessage(error.message) : 'unknown error' }));
     response.destroy();
     return;
   }
   if (error instanceof UserProvisioningError) {
-    console.error(JSON.stringify({ level: 'error', message: error.message, userId: error.user.id }));
+    console.error(JSON.stringify({ level: 'error', message: error.message, stage: error.stage, detail: error.cause instanceof Error ? loggedMessage(error.cause.message) : undefined }));
     return json(response, 502, {
       error: error.message,
       code: error.stage === 'household' ? 'user_created_household_assignment_failed' : 'user_created_jellyseerr_import_failed',
@@ -986,7 +987,7 @@ function answerError(response: ServerResponse, error: unknown): void {
   if (error instanceof VersionConfirmationError) return json(response, 409, { error: error.message });
   if (error instanceof HouseholdAddressError) return json(response, error.code === 'address_conflict' ? 409 : 400, { error: error.message, code: error.code });
   const message = error instanceof Error ? error.message : 'unknown error';
-  console.error(JSON.stringify({ level: 'error', message }));
+  console.error(JSON.stringify({ level: 'error', message: loggedMessage(message) }));
   const status = message.includes('not found') ? 404 : isClientError(message) ? 400 : 502;
   return json(response, status, { error: message });
 }
