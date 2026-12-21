@@ -21,6 +21,8 @@ export interface ForgetPerson {
   withdraw: Array<{ requestId: string; mediaType: 'movie' | 'tv'; tmdbId: number; titleHold: boolean; createdAt: string }>;
   /** Seerr requests of theirs that a safety tombstone covers only by their ID (see AppSafetyTombstone). */
   covered: Array<{ requestId: string; mediaType: 'movie' | 'tv'; tmdbId: number }>;
+  /** No Seerr is configured to say what they asked for (see GrantState.forgottenWithoutSeerrAt). */
+  requestsUnknown?: boolean;
 }
 
 /** The requester a record keeps once its own is forgotten: nobody (see UNKNOWN_REQUESTER in store.ts). */
@@ -141,6 +143,7 @@ export function forgetPersonIn(state: GrantState, userId: string, change: Forget
       [requestId]: { householdIds: [], ...request, ...before, requester: true, ...(titleHold || before?.titleHold ? { titleHold: true as const } : {}) },
     };
   }
+  if (change.requestsUnknown) state.forgottenWithoutSeerrAt = now;
   for (const { request } of state.deferredWebhooks ?? []) {
     if (request.requestedBy?.jellyfinUserId && is(request.requestedBy.jellyfinUserId)) delete request.requestedBy;
   }

@@ -254,6 +254,12 @@ export interface GrantState {
    * without reading it, and keeps such a grant active (blocked for every non-administrator) until it rebuilds it.
    */
   keptRestricted?: Record<string, KeptRestricted>;
+  /**
+   * When a person was last forgotten with no Seerr configured to say what they had asked for (see
+   * AccessService.forgetPerson). What someone neither Jellyfin nor a household knows asked for until then may be theirs,
+   * so it is held for nobody. Names nobody. Additive in 9: an earlier build keeps the field without reading it.
+   */
+  forgottenWithoutSeerrAt?: string;
 }
 
 /**

@@ -1454,7 +1454,11 @@ export class AccessService {
       if (!this.#requesterWithdrew(event.request.id)) throw new Error(`Seerr request ${event.request.id} is missing a Jellyfin user ID`);
       userId = UNKNOWN_REQUESTER;
     }
-    return { itemId, userId: this.#recordedRequester(event.request.id, userId), ...(mediaType ? { mediaType } : {}) };
+    const requester = this.#recordedRequester(event.request.id, userId);
+    // Private either way, as nobody is that account; asked only where it may name someone forgotten.
+    const forgotten = requester !== UNKNOWN_REQUESTER && this.#mayBeForgotten()
+      && await this.#listedUsers().then((users) => this.#isUnknownPerson(requester, new Set(users.map((user) => normalizeId(user.Id)))), () => false);
+    return { itemId, userId: forgotten ? UNKNOWN_REQUESTER : requester, ...(mediaType ? { mediaType } : {}) };
   }
 
   /**
@@ -1464,6 +1468,20 @@ export class AccessService {
   #recordedRequester(requestId: string, userId: string): string {
     const withdrawal = this.#store.getAppWithdrawal(requestId);
     return withdrawal?.requester && !withdrawal.requesterId ? UNKNOWN_REQUESTER : userId;
+  }
+
+  /**
+   * Whether a request made at `createdAt` (unknown: whenever) by someone nobody knows (see #isUnknownPerson) may be that
+   * of a person forgotten while no Seerr could say what they had asked for (GrantState.forgottenWithoutSeerrAt).
+   */
+  #mayBeForgotten(createdAt?: string): boolean {
+    const at = this.#store.forgottenWithoutSeerrAt();
+    return at !== undefined && !(Date.parse(createdAt ?? '') > Date.parse(at));
+  }
+
+  /** Whether neither Jellyfin (its users' normalized IDs) nor any household has this requester. */
+  #isUnknownPerson(userId: string, knownUserIds: ReadonlySet<string>): boolean {
+    return userId !== UNKNOWN_REQUESTER && !knownUserIds.has(normalizeId(userId)) && this.#store.listGroupIdsForUser(userId).length === 0;
   }
 
   /**
@@ -1506,7 +1524,7 @@ export class AccessService {
           throwIfAborted(signal);
           const itemId = requestItemId(request);
           const requester = request.requestedBy?.jellyfinUserId || (withdrew ? UNKNOWN_REQUESTER : undefined);
-          const userId = requester && this.#recordedRequester(requestId, requester);
+          let userId = requester && this.#recordedRequester(requestId, requester);
           const existing = itemId ? this.#store.get(itemId) : undefined;
           if (!itemId || userId === undefined || (existing && (Object.keys(existing.requests).length === 0 || requestId in existing.requests))) {
             result.skipped += 1;
@@ -1515,9 +1533,12 @@ export class AccessService {
           knownUserIds ??= new Set((await this.#listedUsers()).map((user) => normalizeId(user.Id)));
           throwIfAborted(signal);
           // A deleted requester a household still lists: the title is that household's, so it is granted all the same.
-          if (userId !== UNKNOWN_REQUESTER && !knownUserIds.has(normalizeId(userId)) && this.#store.listGroupIdsForUser(userId).length === 0) {
-            result.skipped += 1;
-            continue;
+          if (this.#isUnknownPerson(userId, knownUserIds)) {
+            if (!this.#mayBeForgotten(request.createdAt)) {
+              result.skipped += 1;
+              continue;
+            }
+            userId = UNKNOWN_REQUESTER;
           }
           try {
             await this.#jellyfin.getItem(itemId);
@@ -1889,7 +1910,9 @@ export class AccessService {
    *
    * What they requested in Seerr and JellyPass has not granted yet is held for no household should it still arrive (see
    * AppWithdrawal; a household that followed the title joins it as usual): their account no longer says whose it is, so
-   * it would otherwise be left public. Seerr is read for it before anything changes, and not in the write queue.
+   * it would otherwise be left public. Seerr is read for it before anything changes, and not in the write queue; one that
+   * cannot be read refuses the change. With no Seerr configured nobody can say what they asked for, so the state notes
+   * when that was, and what a later webhook or a Seerr set up since names for someone unknown is held for nobody.
    */
   public async forgetPerson(userId: string, choice: { titles?: 'keep' | 'release'; confirmation?: string } = {}): Promise<{ keptRestricted: string[]; released: string[] }> {
     const decided = async () => {
@@ -1908,11 +1931,12 @@ export class AccessService {
     };
     await this.#exclusive(decided);
     const key = normalizedIdKey(userId);
+    const requestsUnknown = this.#seerr === undefined;
     const requests = (await this.#seerr?.listRequestsSince(new Date(0)) ?? [])
       .filter((request) => request.status !== DECLINED_REQUEST_STATUS && normalizedIdKey(request.requestedBy?.jellyfinUserId ?? '') === key);
     return this.#exclusive(async () => {
       const itemIds = await decided();
-      const released = await this.#store.forgetPerson(userId, { unrestricted: choice.titles ?? 'keep', ...await this.#outstandingRequests(requests) });
+      const released = await this.#store.forgetPerson(userId, { unrestricted: choice.titles ?? 'keep', ...await this.#outstandingRequests(requests), requestsUnknown });
       for (const [itemId, owners] of this.#missingOwners) {
         const left = owners.filter((id) => normalizedIdKey(id) !== key);
         if (left.length > 0) this.#missingOwners.set(itemId, left);

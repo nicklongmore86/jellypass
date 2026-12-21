@@ -301,6 +301,51 @@ describe('forgetting a person everywhere the state names them', () => {
   });
 });
 
+describe('forgetting a person when JellyPass has no Seerr to ask', () => {
+  const EARLIER = new Date(Date.now() - 86_400_000).toISOString();
+  const arrived = (id, itemId, change = {}) => seerrRequest(id, 600 + id, { createdAt: EARLIER, status: 5, media: { mediaType: 'movie', tmdbId: 600 + id, status: 5, jellyfinMediaId: itemId }, ...change });
+  /** JellyPass restarted with this Seerr configured. */
+  async function withSeerr(context, seerr) {
+    const store = new GrantStore(context.file);
+    await store.load();
+    return new AccessService(context.jellyfin, store, undefined, seerr);
+  }
+
+  it('works, and a later delivery of theirs is private and does not record them again', async (t) => {
+    const { file, jellyfin, service } = await world(t);
+    await forget(service, 'keep');
+    await service.processWebhook(webhook(80, 'free', ANN_KEY));
+    assert.deepEqual(jellyfin.viewers('free'), NOBODY);
+    assert.equal(await namesAnn(file), false);
+  });
+
+  it('holds what a Seerr set up later says they asked for before', async (t) => {
+    const context = await world(t);
+    await forget(context.service, 'keep');
+    const service = await withSeerr(context, fakeSeerr([arrived(81, 'free')]));
+    const result = await service.backfillRequests(new Date(0));
+    assert.deepEqual(result.granted, ['free']);
+    assert.deepEqual(context.jellyfin.viewers('free'), NOBODY);
+    assert.equal(await namesAnn(context.file), false);
+  });
+
+  it('leaves a deleted account\'s request alone otherwise, as before', async (t) => {
+    // Asked for after anyone was forgotten; and nobody forgotten without Seerr at all.
+    const after = await world(t);
+    await forget(after.service, 'keep');
+    const later = new Date(Date.now() + 60_000).toISOString();
+    const first = await withSeerr(after, fakeSeerr([arrived(82, 'free', { createdAt: later })]));
+    assert.equal((await first.backfillRequests(new Date(0))).skipped, 1);
+    assert.deepEqual(after.jellyfin.viewers('free'), [BEN, CAL, ADMIN]);
+
+    const other = await world(t, { seerr: fakeSeerr([]) });
+    await forget(other.service, 'keep');
+    const second = await withSeerr(other, fakeSeerr([arrived(83, 'free')]));
+    assert.equal((await second.backfillRequests(new Date(0))).skipped, 1);
+    assert.deepEqual(other.jellyfin.viewers('free'), [BEN, CAL, ADMIN]);
+  });
+});
+
 describe('the admin API for people whose account is gone', () => {
   it('lists them, previews and follows the decision', async (t) => {
     const { file, jellyfin, service } = await world(t);

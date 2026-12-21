@@ -510,6 +510,13 @@ What the person had asked for in Seerr and has not arrived yet is held for no
 household when it does (**Requests → Held titles**), except that a household
 following the title in the app still gets it. For that JellyPass reads the
 person's requests from Seerr first, and changes nothing if Seerr cannot be read.
+With no Seerr configured there is nothing to read, so JellyPass notes only the
+time, not the person: a title that a later webhook, or the
+[request backfill](#request-backfill) of a Seerr you set up afterwards, names for
+an account that neither Jellyfin nor a group has, and that was asked for before
+then, is restricted for nobody but Jellyfin administrators rather than left
+public. That includes titles other deleted accounts had asked for; revoke the
+grant in the admin site to release one.
 A household app request of theirs that is still being settled is waited for
 (`409 person_request_in_progress`; try again after a few minutes). A record that
 still decides something for others, such as the request a title was granted for,

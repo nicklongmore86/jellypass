@@ -904,6 +904,11 @@ export class GrantStore {
     return itemsOnlyFor(this.#state, userId);
   }
 
+  /** When a person was last forgotten without a Seerr to ask, if ever (see GrantState.forgottenWithoutSeerrAt). */
+  public forgottenWithoutSeerrAt(): string | undefined {
+    return this.#state.forgottenWithoutSeerrAt;
+  }
+
   /**
    * Removes a person from every record (see forgetPersonIn), in one write. Resolves with the grants it left inactive
    * (`release`), for the caller to reconcile.
@@ -2000,6 +2005,7 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   const origin = (value as { householdOriginFilters?: unknown }).householdOriginFilters;
   if (origin !== undefined && (!safeMap(origin) || !validOriginFilters(origin))) throw new Error('state file has an invalid householdOriginFilters');
   if (extra.keptRestricted !== undefined && !validKeptRestricted(extra.keptRestricted)) throw new Error('state file has an invalid keptRestricted');
+  if (extra.forgottenWithoutSeerrAt !== undefined && !Number.isFinite(Date.parse(extra.forgottenWithoutSeerrAt))) throw new Error('state file has an invalid forgottenWithoutSeerrAt');
   if (candidate.version !== 9) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();
