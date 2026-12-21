@@ -711,8 +711,9 @@ exactly the five secrets.
 
 ### How the workflow talks to EAS and Apple
 
-EAS CLI is pinned (`EAS_CLI_VERSION`, 25.3.0; `eas.json` asks for at least that) and always runs with
-`--non-interactive`. It reads these environment variables
+EAS CLI is pinned with everything it depends on (25.3.0, in `.github/eas-cli/package-lock.json`; `eas.json` asks for at least that) and always runs with
+`--non-interactive`. To change its version, run `npm install --prefix .github/eas-cli --package-lock-only --ignore-scripts --save-exact eas-cli@<version>`
+at the repo root and raise `cli.version` in `eas.json` to match. It reads these environment variables
 ([Building on CI](https://docs.expo.dev/build/building-on-ci/)):
 
 | Variable | From | Used for |

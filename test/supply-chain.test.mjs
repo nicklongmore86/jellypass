@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = (path) => readFileSync(join(root, path), 'utf8');
 const WORKFLOWS = readdirSync(join(root, '.github/workflows')).map((name) => `.github/workflows/${name}`);
-const DOCKERFILES = ['Dockerfile'];
+const DOCKERFILES = ['Dockerfile', 'examples/proxy/caddy/Dockerfile'];
 
 test('every action in every workflow is pinned to a full commit SHA, with its version in a comment', () => {
   let uses = 0;
@@ -84,4 +84,21 @@ test('the screenshot job unpacks Maestro only if its checksum is the pinned one'
   const good = run(createHash('sha256').update('downloaded').digest('hex'));
   assert.equal(good.status, 0, good.stderr);
   assert.equal(readFileSync(join(temp, 'path'), 'utf8'), `${temp}/maestro/bin\n`);
+});
+
+test('the Caddy example builds a pinned release of its plugin', () => {
+  const modules = [...read('examples/proxy/caddy/Dockerfile').matchAll(/--with (\S+)/g)].map((match) => match[1]);
+  assert.ok(modules.length > 0);
+  for (const module of modules) assert.match(module, /@v\d+\.\d+\.\d+$/);
+});
+
+test('EAS CLI is locked with everything it depends on, each package from npm by checksum', () => {
+  const pinned = JSON.parse(read('.github/eas-cli/package.json')).dependencies['eas-cli'];
+  const { '': project, ...locked } = JSON.parse(read('.github/eas-cli/package-lock.json')).packages;
+  assert.deepEqual(project.dependencies, { 'eas-cli': pinned });
+  assert.equal(locked['node_modules/eas-cli'].version, pinned);
+  for (const [path, entry] of Object.entries(locked)) {
+    assert.match(entry.resolved, /^https:\/\/registry\.npmjs\.org\//, path);
+    assert.match(entry.integrity, /^sha512-/, path);
+  }
 });

@@ -95,8 +95,6 @@ jobs:
       PLATFORM: ${{ inputs.platform || 'all' }}
       PROFILE: ${{ inputs.profile || 'production' }}
       SUBMIT: ${{ github.event_name != 'workflow_dispatch' || inputs.submit }}
-      # Pinned like the actions; eas.json's cli.version is the floor.
-      EAS_CLI_VERSION: 25.3.0
       # EAS CLI warns, before a production build starts, that an app without expo-dev-client "uses Expo Go for
       # development". It's advice only, and this variable, read by the CLI from its own environment (eas.json's build
       # env only reaches the builder), hides it without changing the build.
@@ -124,7 +122,14 @@ jobs:
           cache-dependency-path: mobile/pnpm-lock.yaml
       # EAS CLI reads app.config.ts, which needs `expo` installed.
       - run: pnpm install --frozen-lockfile
-      - run: npm install --global "eas-cli@${EAS_CLI_VERSION}"
+      # EAS CLI, and every package it needs, at the versions and checksums in .github/eas-cli/package-lock.json (eas.json's
+      # cli.version is the floor). Outside the checkout, so it is never part of what EAS uploads. No install scripts: two
+      # packages ask for one, neither needed (an optional native tracer, and a version notice).
+      - name: Install EAS CLI from its lockfile
+        run: |
+          cp -R "${GITHUB_WORKSPACE}/.github/eas-cli" "${RUNNER_TEMP}/eas-cli"
+          npm ci --prefix "${RUNNER_TEMP}/eas-cli" --ignore-scripts --no-audit --no-fund
+          echo "${RUNNER_TEMP}/eas-cli/node_modules/.bin" >> "$GITHUB_PATH"
 
       # Signs in and looks up the project before a build is spent, so a bad token or a missing role fails here with a
       # readable message instead of a bare "GraphQL request failed." from the build. `eas whoami` lists the token's

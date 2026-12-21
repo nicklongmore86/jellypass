@@ -17,6 +17,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /
+      - /examples/proxy/caddy
     schedule:
       interval: monthly
     cooldown:
