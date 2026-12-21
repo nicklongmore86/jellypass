@@ -881,7 +881,7 @@ rather than sitting beside it.
 ```mermaid
 flowchart LR
   T["Jellyfin app (Tizen)<br/>file:///www/index.html<br/>+ jellypass-loader.js"] -->|"GET /jellypass/tv/manifest.json<br/>Origin: file:// or null"| G["household gateway<br/>(household address)"]
-  T -->|"&lt;script src=https://&lt;household address&gt;/jellypass/tv/jellypass-tv.&lt;hash&gt;.js&gt;"| G
+  T -->|"GET /jellypass/tv/jellypass-tv.&lt;hash&gt;.js (CORS),<br/>run as an inline script"| G
   T -->|"/jellypass/app/v1/... (CORS)<br/>Authorization: MediaBrowser Token"| G
 ```
 
@@ -912,8 +912,8 @@ flowchart LR
   `Origin`, and its value is one of the two fixed ones, never copied from a request; the body never depends on it. The
   manifest, the API and preflights are never stored. So a cache that ignores `Vary` can at worst give a file's copy that
   allows the app's origin to a web page (which reads nothing it couldn't: the files are public and the same for
-  everyone) or a copy without the header to the app (which loads the files with `<script>` and `<link>`, needing no
-  CORS).
+  everyone) or a copy without the header to the app (which loads the stylesheet with `<link>`, needing no CORS, and asks
+  for the script at an address no cache has: see "The loader").
 - **Never credentials.** `Access-Control-Allow-Credentials` is never sent. The API reads only the `Authorization`
   header and sets and reads no cookie, so a page with the app's origin can do only what a token it already holds lets it
   do. A sandboxed frame on any site also has the origin `null`: it gains nothing for the same reason.
@@ -936,31 +936,42 @@ web's page for anyone anyway). Only at that exact path; another spelling or meth
   the build doesn't trust.
 - **What it asks.** `GET https://<host>/jellypass/tv/manifest.json` with `Accept` only: no token, no cookie
   (`credentials: 'omit'`), no referrer, a redirect is a failure. Ten seconds at most. If the answer is a script name of
-  the add-on's shape, it then reads that script the same way (a minute at most) and checks that it came from the address
-  it asked for: a `<script>` would follow a redirect to any host, and nothing tells the page that it did.
-- **What it adds.** If the script was read, and Jellyfin web is still connected to that
-  host, `<script src="https://<host>/jellypass/tv/<name>?app=<random>" crossorigin integrity="sha256-…" data-jellypass-tv>`
-  in the head, one at a time: the same address, which the browser normally has in its cache by then, and only the bytes
-  that were read. The query is new each time, so a CDN that ignores `Vary: Origin` never answers with a copy made for a
-  request without an `Origin`, which the app may not read; so the script is downloaded once each time the app starts. A
-  browser without `crypto.subtle` gets no `integrity` (Chromium has it on a `file:` page; not checked on a set): the redirect is
-  still refused when the script is read, but the tag is then trusted to load the same file. The add-on is
-  loaded only when that script's `load` fires. If it fires `error` instead (a release deployed between the manifest and
-  the script, so the name is gone; no network), the tag is removed and the manifest is asked again later, as after any
-  failure below; while the tag is loading nothing else is asked. The add-on then runs as
-  it does on LG and in browsers: it finds its own origin from that script, and calls the API only while
-  `ApiClient.serverAddress()` is that origin.
+  the add-on's shape, it then reads that script the same way (a minute at most) and checks that the answer says it came
+  from the very address it asked for. The address has a new `?app=<random>` each time, so a CDN that ignores `Vary: Origin`
+  never answers with a copy made for a request without an `Origin`, which the app may not read; so the script is
+  downloaded once each time the app starts.
+- **What it runs.** If the script was read, and Jellyfin web is still connected to that host, exactly the text it read, as
+  one inline `<script data-jellypass-tv>` in the head. Nothing is asked for a second time, so nothing else can be
+  answered. One statement is added, after the text's `"use strict"`: it sets the script's own `src` to the address it was
+  read from, which loads nothing (the script has started by then) and is how the add-on finds its host, as on LG and in
+  browsers. It then runs as it does there, and calls the API only while `ApiClient.serverAddress()` is that origin. A script that is gone (a
+  release deployed between the manifest and the script) or that doesn't run leaves no tag, and the manifest is asked
+  again later, as after any failure below.
+- **Why inline.** `<script src>` follows a redirect to any host and can't say that it did. An `integrity` on it would hold it to what
+  was read only where the TV's browser supports that (one that doesn't ignores it) and can make the hash. Running the text needs neither, only that
+  the page allows inline scripts: the app's does (jellyfin-tizen's CSP has `'unsafe-inline'`, and no `blob:`, so a blob
+  script would not run). The app's page is Jellyfin web's own, so this allows nothing that was not allowed before.
+- **On which sets** (engines and features from Samsung's
+  [Web Engine Specifications](https://developer.samsung.com/smarttv/develop/specifications/web-engine-specifications.html)):
+
+  | Tizen | Engine | |
+  | --- | --- | --- |
+  | 5.0 and later (2019 on) | Chromium 63 and later | The script is checked and run as above. |
+  | 4.0 (2018) | Chromium 56 | Not a supported set. The check is the same (it has `fetch` and `Response.url`); the add-on is not tested there. |
+  | 3.0 (2017) | Chromium 47 | Not supported. It can't parse the add-on's ES2017 (async functions came in Chromium 55), so nothing of it runs: plain Jellyfin. |
+  | 2.4 and earlier | WebKit | Not supported. No `fetch` and no ES2017: plain Jellyfin. |
+
+  Wherever the answer doesn't say where it came from, or the page runs no inline script, the add-on is not loaded and
+  Jellyfin web stays as it is.
 - **Fails safe.** Anything else (a `404` where the add-on is off, no network, a timeout, a body it can't read, another
-  name, a script that fails to load) leaves no tag, and Jellyfin web runs as the stock app. It asks that host again
+  name, a script that can't be read or doesn't run) leaves no tag, and Jellyfin web runs as the stock app. It asks that host again
   after 30 seconds, then 60, 120…, at most every 30 minutes; a different host is asked at once. Once the add-on's
   script has loaded it stops. It logs, stores
   and shows nothing. Switching to another server after the add-on has loaded leaves the add-on idle (it is the first
-  host's); restarting the app loads the new host's. A script download that never finishes (neither `load` nor `error`)
-  leaves the add-on waiting until the app restarts: there is deliberately no timeout, because a script removed while still
-  downloading can still run, and a retry could then load the add-on twice.
+  host's); restarting the app loads the new host's.
 - **Tests** (`test/tv-samsung.test.mjs`): the built loader parses as ES2017, uses no API Chromium 63 lacks and no
   console, storage, HTML parsing or token; it is run with a fake clock and page for each host case, each failure, a
-  script that fails to load (a deploy race), the backoff and a server change; and against the gateway with a browser-like `fetch` that refuses an answer without the
+  script that is gone (a deploy race) or doesn't run, a page that allows no inline script, the backoff and a server change; and against the gateway with a browser-like `fetch` that refuses an answer without the
   right `Access-Control-Allow-Origin`.
 
 ### The build
@@ -1059,7 +1070,7 @@ With the add-on on for the household and the app signed in to its host:
    request in the Web Inspector: the `Origin` it sent (record it here) and whether the answer has
    `Access-Control-Allow-Origin`. The inspector needs the app launched in debug mode from Tizen Studio or Samsung's
    Tizen TV VS Code extension; a plain `sdb` launch has no inspector target.
-   There, also check that the add-on's `<script>` has an `integrity`, and that it loads.
+   There, also check that the add-on's file is asked for once, and that its `<script data-jellypass-tv>` is an inline one.
 2. **The API works cross-origin**: the Discover page's reads (`GET /discover/trending` and the others) and a title page's are `200`; **Get this**
    (a `POST` with `Content-Type`, so it is preflighted) is accepted.
 3. Then "What must be checked on a real TV" above, items 3 to 12, with Tizen's Back (`10009`).
@@ -1094,8 +1105,8 @@ Each step is its own pull request, behind the same settings:
      one, which a `<script>` from any page may load.)
    - `tv/samsung/`: the build of Jellyfin's Tizen app (jellyfin-tizen)
      whose only change to Jellyfin web is the loader. Once Jellyfin web has its server address, the loader asks that
-     household host's `/jellypass/tv/manifest.json` for the current name and adds
-     `<script src="https://<that host>/jellypass/tv/<current name>">`, so a JellyPass change needs no resideload.
+     household host's `/jellypass/tv/manifest.json` for the current name, reads
+     `https://<that host>/jellypass/tv/<current name>` and runs it, so a JellyPass change needs no resideload.
    - It replaces the stock Jellyfin app on the TVs (operations: the deployment's own runbook, following "Install
      runbook" in "The Samsung app").
 

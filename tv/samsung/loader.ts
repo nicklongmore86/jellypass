@@ -3,8 +3,8 @@
  * build makes to the Jellyfin web it bundles. That Jellyfin web is the app's own copy, so the household gateway can't
  * add the TV add-on to it; this loader does instead, from the household host the member signed in to. It waits for
  * Jellyfin web's `ApiClient` to name a server, and if that server is an HTTPS household host the build lists, asks it
- * for the add-on's current script name (`/jellypass/tv/manifest.json`, never stored), checks that the script comes from
- * that host itself, and adds it to the page.
+ * for the add-on's current script name (`/jellypass/tv/manifest.json`, never stored), reads that script, checks that it
+ * came from that host itself, and runs exactly the text it read.
  * So a JellyPass release reaches the TV with no resideload.
  *
  * It fails safe: any other server, an answer that isn't a script name, no network, a timeout or any surprise leaves
@@ -37,9 +37,6 @@ interface Scope {
   fetch: (url: string, init: RequestInit) => Promise<Response>;
   setTimeout: (run: () => void, ms: number) => unknown;
   performance: { now: () => number };
-  /** `subtle` is there only where the browser takes the page for a secure one, as Chromium does `file:`. */
-  crypto?: { subtle?: { digest: (algorithm: string, data: ArrayBuffer) => Promise<ArrayBuffer> } };
-  btoa: (data: string) => string;
 }
 
 /** Whether `hostname` (lower case) is one of `patterns`: an exact name, or a name with one `*` standing for letters, digits and hyphens in its first label. */
@@ -101,49 +98,63 @@ function manifestScript(scope: Scope, origin: string): Promise<string | undefine
     }));
 }
 
-/** A script the household host was seen to serve itself. */
-interface Checked {
+/** A script the household host was seen to serve itself: the address it was read from, and its text. */
+interface OwnScript {
   url: string;
-  /** Its Subresource Integrity value; undefined where the browser has no `crypto.subtle`. */
-  integrity: string | undefined;
+  text: string;
 }
 
 /**
- * Downloads the script called `name` from `origin` to check it, or undefined on any failure. A `<script>` follows a
- * redirect to any host and can't say that it did, so the file is read first, where a redirect is refused, and the tag
- * then takes only the very bytes read here (`integrity`). The tag normally gets them from the browser's cache.
+ * Reads the script called `name` from `origin`, or undefined on any failure. A redirect is a failure: `redirect: 'error'`
+ * refuses it, and an answer that says it came from any other address, or doesn't say, is not used either.
  *
  * The address carries a query of its own each time. The browser lets the page read the file only if the answer allows
  * the app's origin, and a CDN that ignores `Vary` could hold a copy, made for a TV that asked with no `Origin`, that
  * doesn't. The household host ignores the query.
  */
-function checkedScript(scope: Scope, origin: string, name: string): Promise<Checked | undefined> {
+function ownScript(scope: Scope, origin: string, name: string): Promise<OwnScript | undefined> {
   const url = `${origin}${SCRIPT_PATH}${name}?app=${Math.random().toString(36).slice(2)}`;
   return within(scope, DOWNLOAD_TIMEOUT_MS, () => read(scope, url, {}).then((response) => {
-    if (!response.ok || response.url !== url) return undefined;
-    return response.arrayBuffer().then((body): Checked | Promise<Checked> => {
-      const subtle = scope.crypto && scope.crypto.subtle;
-      if (!subtle) return { url, integrity: undefined };
-      return subtle.digest('SHA-256', body)
-        .then((hash) => ({ url, integrity: `sha256-${scope.btoa(String.fromCharCode(...new Uint8Array(hash)))}` }));
-    });
+    if (!response.ok || response.redirected || response.url !== url) return undefined;
+    return response.text().then((text) => (text ? { url, text } : undefined));
   }));
+}
+
+/**
+ * Runs `script` in the page, as an inline `<script>` of the very text that was read, and says whether it ran. A
+ * `<script src>` would ask for the file again and follow a redirect to any host, and holding it to what was read would
+ * rest on the TV's browser having `integrity` (one without it ignores it) and a hash to give it. This asks for nothing.
+ * The app's page allows inline scripts (jellyfin-tizen's Content-Security-Policy, which does not allow `blob:` ones);
+ * where a page doesn't, or the text is no script, nothing runs and nothing is left.
+ *
+ * The add-on finds its host by its own script's `src`, so the one statement added sets that, first thing after the
+ * directive. The browser has started the script by then, and loads no `src` given to one that has.
+ */
+function runInPage(document: Document, { url, text }: OwnScript): boolean {
+  const directive = /^"use strict";/.exec(text);
+  const start = directive ? directive[0] : '';
+  const script = document.createElement('script');
+  script.setAttribute(MARKER, '');
+  script.textContent = `${start}document.currentScript.setAttribute("src",${JSON.stringify(url)});${text.slice(start.length)}`;
+  const parent = document.head || document.documentElement;
+  parent.appendChild(script);
+  if (script.hasAttribute('src')) return true;
+  parent.removeChild(script);
+  return false;
 }
 
 /**
  * Starts the loader in `scope` (the page's window) for `document`. Runs once per page, however often it is started.
  *
- * The add-on counts as loaded only once its script's `load` fires. If the script fails to load (a release deployed
- * between the manifest and the script, so the name is gone; no network), its tag is removed, so neither the loader nor
- * the add-on takes it for a loaded one, and the host is asked for the manifest again later, as after a failed manifest.
+ * The add-on counts as loaded only once its script has run. If it can't be read (a release deployed between the manifest
+ * and the script, so the name is gone; no network) or doesn't run, no tag is left, so neither the loader nor the add-on
+ * takes it for a loaded one, and the host is asked for the manifest again later, as after a failed manifest.
  */
 export function startLoader(scope: Scope, document: Document, patterns: readonly string[]): void {
   if (scope.__jellypassTvLoader) return;
   scope.__jellypassTvLoader = true;
   let loaded = false;
   let asking = false;
-  /** The add-on's tag this loader added, while the browser loads it. */
-  let adding: HTMLScriptElement | undefined;
   let host: string | undefined;
   let retryAt = 0;
   let wait = FIRST_RETRY_MS;
@@ -151,34 +162,9 @@ export function startLoader(scope: Scope, document: Document, patterns: readonly
     retryAt = scope.performance.now() + wait;
     wait = Math.min(wait * 2, MOST_RETRY_MS);
   };
-  const add = (checked: Checked) => {
-    const script = document.createElement('script');
-    script.addEventListener('load', () => {
-      if (adding !== script) return;
-      adding = undefined;
-      loaded = true;
-    });
-    script.addEventListener('error', () => {
-      if (adding !== script) return;
-      adding = undefined;
-      try {
-        if (script.parentNode) script.parentNode.removeChild(script);
-      } catch {
-        // Fails safe: the tag is left, and is taken for the add-on's on the next look.
-      }
-      backOff();
-    });
-    // Asked for as it was when it was checked (with `Origin`, no credentials), which `integrity` needs too.
-    script.setAttribute('crossorigin', 'anonymous');
-    if (checked.integrity) script.setAttribute('integrity', checked.integrity);
-    script.setAttribute('src', checked.url);
-    script.setAttribute(MARKER, '');
-    adding = script;
-    (document.head || document.documentElement).appendChild(script);
-  };
   const check = () => {
-    if (loaded || asking || adding) return;
-    // A page that already has the add-on (not from this loader: its own tag is `adding` until it loads) is never given another.
+    if (loaded || asking) return;
+    // A page that already has the add-on is never given another.
     if (document.querySelector(`script[${MARKER}]`)) {
       loaded = true;
       return;
@@ -192,19 +178,15 @@ export function startLoader(scope: Scope, document: Document, patterns: readonly
     }
     if (scope.performance.now() < retryAt) return;
     asking = true;
-    void manifestScript(scope, origin).then((name) => (name ? checkedScript(scope, origin, name) : undefined)).then((checked) => {
+    void manifestScript(scope, origin).then((name) => (name ? ownScript(scope, origin, name) : undefined)).then((script) => {
       asking = false;
       try {
-        if (loaded) return;
         // Only for the server Jellyfin web is still connected to: one it left while this was asked is not used.
-        if (checked && householdOrigin(scope.ApiClient, patterns) === origin && !document.querySelector(`script[${MARKER}]`)) {
-          add(checked);
-          return;
-        }
-        if (!checked) backOff();
+        if (script && (householdOrigin(scope.ApiClient, patterns) !== origin || document.querySelector(`script[${MARKER}]`))) return;
+        if (script && runInPage(document, script)) loaded = true;
+        else backOff();
       } catch {
         // Fails safe: Jellyfin web is left as it is, and the host is asked again later.
-        adding = undefined;
         backOff();
       }
     });
