@@ -57,6 +57,23 @@ protected for the owners that remain, and with none left it is blocked for
 every non-administrator. See
 [A household member's Jellyfin account was deleted](#a-household-members-jellyfin-account-was-deleted).
 
+A new Jellyfin account is blocked from every title that is not its own:
+
+- when JellyPass creates it, in its first policy change, before it joins its
+  household;
+- when an administrator adds it to a household, before the household is saved;
+- when it signs in on a household address, before it gets its session (an
+  account already blocked, as nearly all are, is not held up);
+- at the start of every reconciliation.
+
+**An account made directly in Jellyfin can see private titles until one of
+these happens.** Jellyfin does not tell JellyPass about new accounts, so between
+making one and the next reconciliation (`RECONCILE_INTERVAL_SECONDS`, five
+minutes by default; never, with `0`) anyone signed in as it on the main Jellyfin
+address sees every title its libraries hold. Create accounts on JellyPass's
+**Groups** page instead, or give a new one its password only after adding it to a
+household in JellyPass.
+
 Administrator accounts are never blocked. Existing, unmanaged media remains
 public to users whose normal Jellyfin policy allows it.
 

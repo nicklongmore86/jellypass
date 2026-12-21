@@ -903,6 +903,8 @@ export async function createFakeJellyfinForApp(state) {
     }
     // `state.adminSessionsAnswer` (`{ status, body }`): Jellyfin's answer to JellyPass's own GET /Sessions, if set.
     if (request.method === 'GET' && url.pathname === '/Sessions') return send(response, state.adminSessionsAnswer?.status ?? 200, state.adminSessionsAnswer?.body ?? state.sessions);
+    const listed = /^\/Users\/([0-9a-f]{32})$/.exec(url.pathname);
+    if (request.method === 'GET' && listed && state.jellyfinUsers[listed[1]]) return send(response, 200, { Id: listed[1], ...state.jellyfinUsers[listed[1]] });
     if (request.method === 'GET' && url.pathname === '/Items' && !parameter('userId')) {
       const types = (parameter('includeItemTypes') ?? '').split(',');
       const ids = parameter('ids')?.split(',');
@@ -961,6 +963,13 @@ export async function createFakeJellyfinForApp(state) {
       return send(response, 204);
     }
     const policy = /^\/Users\/([0-9a-f]{32})\/Policy$/.exec(url.pathname);
+    if (request.method === 'POST' && url.pathname === '/Users/New') {
+      // A new account, as Jellyfin makes one (hidden from its sign-in screen), under the ID the test gives it.
+      state.jellyfinUsers[state.createdUserId] = { Name: body.Name, Policy: { BlockedTags: [], IsHidden: true, EnableAllFolders: true } };
+      return send(response, 200, { Id: state.createdUserId, ...state.jellyfinUsers[state.createdUserId] });
+    }
+    // `state.failPolicies`: Jellyfin refuses every policy change.
+    if (request.method === 'POST' && policy && state.failPolicies) return send(response, 500, { message: 'canary failure' });
     if (request.method === 'POST' && policy && state.jellyfinUsers[policy[1]]) {
       state.jellyfinUsers[policy[1]].Policy = body;
       return send(response, 204);

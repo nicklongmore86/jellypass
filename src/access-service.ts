@@ -589,8 +589,10 @@ export class AccessService {
       }
       let updatedGroup: AccessGroup;
       try {
-        if (created.Policy.IsHidden !== false) {
-          created.Policy = { ...created.Policy, IsHidden: false };
+        // Blocked from every other household's titles in its first policy change, before anyone is told it exists.
+        const blockedTags = this.#blockedTags(created, group.id);
+        if (created.Policy.IsHidden !== false || blockedTags) {
+          created.Policy = { ...created.Policy, IsHidden: false, ...(blockedTags ? { BlockedTags: blockedTags } : {}) };
           await this.#jellyfin.updatePolicy(created.Id, created.Policy);
         }
         if (!input.password) await this.#store.setUserPasswordless(created.Id, true);
@@ -619,6 +621,48 @@ export class AccessService {
         throw new UserProvisioningError(user, 'seerr', updatedGroup, error);
       }
     });
+  }
+
+  /**
+   * The user's blocked tags with those of every title private to others added, or undefined when none is missing (an
+   * administrator is never blocked). Adds only: what a user may see again is a reconciliation's to unblock. `joining` is
+   * a household they are about to be a member of, whose titles are left out.
+   */
+  #blockedTags(user: JellyfinUser, joining?: string): string[] | undefined {
+    if (user.Policy?.IsAdministrator === true) return undefined;
+    const userId = normalizeId(user.Id);
+    const before = user.Policy?.BlockedTags ?? [];
+    const present = new Set(before.map((tag) => tag.toLowerCase()));
+    const missing = this.#store.list()
+      .filter((grant) => grant.active && !present.has(accessTag(grant.itemId).toLowerCase())
+        && !(joining !== undefined && grant.groupIds.includes(joining)) && !this.#store.resolveOwners(grant).includes(userId))
+      .map((grant) => accessTag(grant.itemId));
+    return missing.length > 0 ? [...before, ...missing] : undefined;
+  }
+
+  /**
+   * Blocks each of these users, as Jellyfin just listed them, from every private title that is not theirs and that they
+   * are not blocked from yet, one policy change each: an account JellyPass has not met before would otherwise see those
+   * titles until each is reconciled. Only within #exclusive, as a policy is written whole.
+   */
+  async #blockUnseen(users: JellyfinUser[], options: { joining?: string; signal?: AbortSignal } = {}): Promise<void> {
+    for (const user of users) {
+      const blockedTags = this.#blockedTags(user, options.joining);
+      if (!blockedTags) continue;
+      throwIfAborted(options.signal);
+      await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: blockedTags });
+      this.#metrics.increment('jfa_policy_updates_total');
+    }
+  }
+
+  /**
+   * Makes sure a member signing in on a household address is blocked from other households' titles, before they get
+   * their token. `listed` is the member as the user list read for the sign-in has them: someone already blocked, as
+   * nearly everyone is, costs no call to Jellyfin and no waiting for the queue.
+   */
+  public async protectMember(listed: { Id: string }): Promise<void> {
+    if (!this.#blockedTags(listed as JellyfinUser)) return;
+    await this.#exclusive(async () => this.#blockUnseen([await this.#jellyfin.getUser(listed.Id)]));
   }
 
   public searchLibrary(query: string): Promise<LibraryItemSummary[]> {
@@ -1533,6 +1577,12 @@ export class AccessService {
       const plans: ChangePlan[] = [];
       const errors: Error[] = [];
       if (!options.dryRun) await this.#applyTitleHolds(options.signal);
+      if (!options.dryRun && this.#store.list().some((grant) => grant.active && grant.sync.lastSuccessAt && grant.sync.state !== 'orphaned')) {
+        // An account made in Jellyfin since the last run is blocked from every title now, not as each one's turn comes
+        // (which a title not applied yet has in this run).
+        // Should this fail, each title still is reconciled below, and reports its own failure.
+        await this.#listedUsers().then((users) => this.#blockUnseen(users, options)).catch((error: unknown) => rethrowIfCancelled(error, options.signal));
+      }
       for (const { itemId } of this.#store.list()) {
         throwIfAborted(options.signal);
         // Re-read: a grant moved earlier in this run may have been deleted, or merged into this one.
@@ -1736,7 +1786,9 @@ export class AccessService {
 
   public upsertGroup(input: { id: string; name: string; userIds: string[] }): Promise<AccessGroup> {
     return this.#exclusive(async () => {
-      await this.#validateUsers(input.userIds);
+      const members = await this.#validateUsers(input.userIds);
+      // Before the household is stored: a member who cannot be blocked from other households' titles is not added.
+      await this.#blockUnseen(members, { joining: normalizeId(input.id) });
       const group = await this.#store.upsertGroup(input);
       await this.#reconcileReferencingGroup(group.id);
       return group;
@@ -1797,11 +1849,14 @@ export class AccessService {
     }
   }
 
-  async #validateUsers(userIds: string[]): Promise<void> {
+  /** The Jellyfin users with these IDs; throws if Jellyfin does not have one of them. */
+  async #validateUsers(userIds: string[]): Promise<JellyfinUser[]> {
     const users = await this.#jellyfin.getUsers();
     const known = new Set(users.map((user) => normalizeId(user.Id)));
     const missing = userIds.map(normalizeId).filter((id) => !known.has(id));
     if (missing.length > 0) throw new Error(`Jellyfin user not found: ${missing.join(', ')}`);
+    const wanted = new Set(userIds.map(normalizeId));
+    return users.filter((user) => wanted.has(normalizeId(user.Id)));
   }
 
   async #validateManualAudience(userIds: string[], groupIds: string[]): Promise<JellyfinUser[]> {

@@ -129,6 +129,11 @@ export interface HouseholdGatewayOptions {
    */
   users?: () => Promise<Array<{ Id: string; Name: string }>>;
   /**
+   * Makes sure a member (one of `users`) is blocked from other households' titles, before a sign-in gives them their
+   * token; one it rejects for is not signed in.
+   */
+  protectMember?: (user: { Id: string; Name: string }) => Promise<void>;
+  /**
    * Every session Jellyfin has now, whoever's: remote control finds the session it is for in it. Without it every
    * remote-control request is refused.
    */
@@ -207,6 +212,7 @@ export class HouseholdGateway {
   readonly #isPasswordless: NonNullable<HouseholdGatewayOptions['isPasswordless']>;
   readonly #users: HouseholdGatewayOptions['users'];
   readonly #sessions: HouseholdGatewayOptions['sessions'];
+  readonly #protectMember: HouseholdGatewayOptions['protectMember'];
   readonly #loginFailureDelayMs: number;
   readonly #loginNameDelayStepMs: number;
   readonly #loginNameDelayMaxMs: number;
@@ -243,6 +249,7 @@ export class HouseholdGateway {
     this.#isPasswordless = options.isPasswordless ?? (() => false);
     this.#users = options.users;
     this.#sessions = options.sessions;
+    this.#protectMember = options.protectMember;
     this.#loginFailureDelayMs = options.loginFailureDelayMs ?? DEFAULT_LOGIN_FAILURE_DELAY_MS;
     this.#loginNameDelayStepMs = options.loginNameDelayStepMs ?? DEFAULT_LOGIN_NAME_DELAY_STEP_MS;
     this.#loginNameDelayMaxMs = options.loginNameDelayMaxMs ?? DEFAULT_LOGIN_NAME_DELAY_MAX_MS;
@@ -865,6 +872,11 @@ export class HouseholdGateway {
       if (signedIn?.userId.toLowerCase() === member.Id.toLowerCase()) {
         this.#loginNameFailures.delete(nameKey);
         this.#loginNameClientFailures.delete(nameClientKey);
+        // After the password was right, so nobody else can cause it or learn from how long it takes.
+        if (!await this.#isProtected(member)) {
+          await this.#revoke(signedIn.token);
+          return unavailable();
+        }
         const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
         response.writeHead(200, sanitizedHeaders(answer.headers, encoded.length));
         response.end(encoded);
@@ -1060,6 +1072,24 @@ export class HouseholdGateway {
       });
       upstream.end(body);
     });
+  }
+
+  /** Whether a member is blocked from other households' titles, now if not before (see protectMember), in #loginTimeoutMs. */
+  async #isProtected(member: { Id: string; Name: string }): Promise<boolean> {
+    if (!this.#protectMember) return true;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.#protectMember(member),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out; it goes on, so signing in again may work')), this.#loginTimeoutMs); }),
+      ]);
+      return true;
+    } catch (error) {
+      console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in refused: the member could not be blocked from other households\' titles', detail: error instanceof Error ? error.message : String(error) }));
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Signs a session out at Jellyfin. Best effort: a failure is only logged. */
