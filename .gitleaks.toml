@@ -1,0 +1,27 @@
+# The secret scan's rules (scripts/secret-scan.sh): Gitleaks' own, with what the tests need to look like a secret let
+# through. Each allowance is one made-up value, in the tests only; add to them only a value that never opened anything.
+title = "JellyPass"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The sample Sec-WebSocket-Key of RFC 6455 (section 1.3), in handshakes the tests write by hand"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^test/[\w-]+\.test\.mjs$''']
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
+
+[[allowlists]]
+description = "A device's key in the admin site's tests: sixteen hex digits, counted up"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^test/admin-ui\.test\.mjs$''']
+regexes = ['''^0123456789abcdef$''']
+
+[[allowlists]]
+description = "Made-up TMDB tokens: JWTs whose signature is the word 'synthetic', in base64url, so they sign nothing"
+targetRules = ["jwt", "generic-api-key"]
+condition = "AND"
+paths = ['''^test/(?:config|tmdb-client)\.test\.mjs$''']
+regexes = ['''\.c3ludGhldGlj[\w-]*$''']

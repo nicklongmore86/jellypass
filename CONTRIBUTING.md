@@ -95,9 +95,11 @@ docker ps --all --filter label=jellypass-local-ci
 docker image ls jellypass-local-ci
 ```
 
-Not run: the mobile release and store screenshot workflows, and publishing the
-container image and GitHub release. They need secrets, a macOS runner or a
-release tag. `mobile-check` runs for every commit, though GitHub runs it only
+Not run: the secret scan (`bash scripts/secret-scan.sh origin/main` runs it:
+every commit since `main` and every file, printing where a finding is but never
+the text), the mobile release and store screenshot workflows, and publishing the
+container image and GitHub release. The last three need secrets, a macOS runner
+or a release tag. `mobile-check` runs for every commit, though GitHub runs it only
 when certain paths change. The private identifier guard skips, as it does in CI
 without a deny-list.
 

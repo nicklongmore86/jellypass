@@ -7,3 +7,9 @@ data/
 .DS_Store
 
 .private-denylist.txt
+
+# Real settings and secrets made from the tracked examples (.env.example, examples/proxy/*/env.example).
+.env.*
+!.env.example
+jellypass.env
+/examples/proxy/*/credentials.json

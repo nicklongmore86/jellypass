@@ -102,3 +102,35 @@ test('EAS CLI is locked with everything it depends on, each package from npm by 
     assert.match(entry.integrity, /^sha512-/, path);
   }
 });
+
+const git = (...args) => spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+
+test('Git ignores the settings made from every example file, and none of the examples', () => {
+  const made = ['.env', '.env.production', 'examples/proxy/cloudflare-tunnel/credentials.json',
+    ...['caddy', 'cloudflare-tunnel', 'traefik'].flatMap((name) => ['.env', 'jellypass.env', 'data/grants.json'].map((file) => `examples/proxy/${name}/${file}`))];
+  for (const path of made) assert.equal(git('check-ignore', '--no-index', '-q', path).status, 0, `${path} is not ignored`);
+  // --no-index: as if they were not tracked yet, so an ignored example would be noticed.
+  for (const path of ['.env.example', ...['caddy', 'cloudflare-tunnel', 'traefik'].map((name) => `examples/proxy/${name}/env.example`)]) {
+    assert.equal(git('check-ignore', '--no-index', '-q', path).status, 1, `${path} is ignored`);
+  }
+  assert.equal(git('ls-files', '--cached', '--ignored', '--exclude-standard').stdout, '', 'a tracked file is ignored');
+});
+
+test('the secret scan runs on every pull request and push to main, with read-only access and no secret', () => {
+  const workflow = read('.github/workflows/secret-scan.yaml');
+  assert.match(workflow, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n\npermissions:\n {2}contents: read\n\n/m);
+  assert.equal(workflow.match(/permissions:/g).length, 1);
+  assert.doesNotMatch(workflow, /secrets\.|github\.token|continue-on-error|\bif:/);
+  assert.match(workflow, /run: bash scripts\/secret-scan\.sh "\$BASE"$/m);
+});
+
+// Gitleaks itself is not downloaded here: the script runs with a curl that writes a file of our own.
+test('the secret scan never runs a Gitleaks whose checksum is not the pinned one', (t) => {
+  const temp = mkdtempSync(join(tmpdir(), 'secret-scan-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  writeFileSync(join(temp, 'curl'), '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done; printf downloaded > "$2"\n', { mode: 0o755 });
+  writeFileSync(join(temp, 'tar'), `#!/bin/sh\necho unpacked > "${temp}/log"\n`, { mode: 0o755 });
+  const { status } = spawnSync('bash', ['scripts/secret-scan.sh'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${temp}:${process.env.PATH}` } });
+  assert.notEqual(status, 0);
+  assert.equal(existsSync(join(temp, 'log')), false);
+});
