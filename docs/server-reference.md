@@ -62,8 +62,9 @@ A new Jellyfin account is blocked from every title that is not its own:
 - when JellyPass creates it, in its first policy change, before it joins its
   household;
 - when an administrator adds it to a household, before the household is saved;
-- when it signs in on a household address, before it gets its session (an
-  account already blocked, as nearly all are, is not held up);
+- when it signs in on a household address, before it gets its session. During a
+  long reconciliation that sign-in can fail and has to be tried again; a member
+  who was blocked before is not held up, whatever JellyPass is busy with;
 - at the start of every reconciliation.
 
 **An account made directly in Jellyfin can see private titles until one of

@@ -188,6 +188,8 @@ export class AccessService {
   readonly #backfillMissingItems = new Set<string>();
   /** The owners of each grant (by item ID) Jellyfin did not have when it was last applied (see #noteMissingOwners). */
   readonly #missingOwners = new Map<string, string[]>();
+  /** The accounts found or made blocked from every title private to others, since the start (see #isSettled). */
+  readonly #met = new Set<string>();
   /** Each title hold's last turn in #applyTitleHolds (see #holdTurn), so the least recently checked go first. */
   readonly #holdTurns = new Map<string, number>();
   #holdTurn = 0;
@@ -629,20 +631,24 @@ export class AccessService {
   }
 
   /**
-   * The user's blocked tags with those of every title private to others added, or undefined when none is missing (an
-   * administrator is never blocked). Adds only: what a user may see again is a reconciliation's to unblock. `joining` is
-   * a household they are about to be a member of, whose titles are left out.
+   * The grants of titles private to others that a user is not blocked from, of `grants`; none for an administrator, who
+   * is never blocked. `joining` is a household they are about to be a member of, whose titles are left out.
+   */
+  #notBlocked(user: JellyfinUser, grants: GrantRecord[], joining?: string): GrantRecord[] {
+    if (user.Policy?.IsAdministrator === true) return [];
+    const userId = normalizeId(user.Id);
+    const present = new Set((user.Policy?.BlockedTags ?? []).map((tag) => tag.toLowerCase()));
+    return grants.filter((grant) => grant.active && !present.has(accessTag(grant.itemId).toLowerCase())
+      && !(joining !== undefined && grant.groupIds.includes(joining)) && !this.#store.resolveOwners(grant).includes(userId));
+  }
+
+  /**
+   * The user's blocked tags with those of every title private to others added, or undefined when none is missing (see
+   * #notBlocked). Adds only: what a user may see again is a reconciliation's to unblock.
    */
   #blockedTags(user: JellyfinUser, joining?: string): string[] | undefined {
-    if (user.Policy?.IsAdministrator === true) return undefined;
-    const userId = normalizeId(user.Id);
-    const before = user.Policy?.BlockedTags ?? [];
-    const present = new Set(before.map((tag) => tag.toLowerCase()));
-    const missing = this.#store.list()
-      .filter((grant) => grant.active && !present.has(accessTag(grant.itemId).toLowerCase())
-        && !(joining !== undefined && grant.groupIds.includes(joining)) && !this.#store.resolveOwners(grant).includes(userId))
-      .map((grant) => accessTag(grant.itemId));
-    return missing.length > 0 ? [...before, ...missing] : undefined;
+    const missing = this.#notBlocked(user, this.#store.list(), joining).map((grant) => accessTag(grant.itemId));
+    return missing.length > 0 ? [...(user.Policy?.BlockedTags ?? []), ...missing] : undefined;
   }
 
   /**
@@ -653,21 +659,42 @@ export class AccessService {
   async #blockUnseen(users: JellyfinUser[], options: { joining?: string; signal?: AbortSignal } = {}): Promise<void> {
     for (const user of users) {
       const blockedTags = this.#blockedTags(user, options.joining);
-      if (!blockedTags) continue;
-      throwIfAborted(options.signal);
-      await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: blockedTags });
-      this.#metrics.increment('jfa_policy_updates_total');
+      if (blockedTags) {
+        throwIfAborted(options.signal);
+        await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: blockedTags });
+        this.#metrics.increment('jfa_policy_updates_total');
+      }
+      this.#met.add(normalizedIdKey(user.Id));
     }
   }
 
   /**
    * Makes sure a member signing in on a household address is blocked from other households' titles, before they get
-   * their token. `listed` is the member as the user list read for the sign-in has them: someone already blocked, as
-   * nearly everyone is, costs no call to Jellyfin and no waiting for the queue.
+   * their token. `listed` is the member as the user list read for the sign-in has them, some seconds ago: someone
+   * already blocked, as nearly everyone is, costs no call to Jellyfin.
+   *
+   * Only an account JellyPass has not blocked yet waits for the write queue, which a long reconciliation can hold for
+   * minutes. A returning member does not (see #isSettled): a title they are not blocked from yet is one the queue is
+   * still applying, to them as to everyone signed in already.
    */
   public async protectMember(listed: { Id: string }): Promise<void> {
-    if (!this.#blockedTags(listed as JellyfinUser)) return;
+    // As they were before the member is read again: whatever was applied by then is in the policy read.
+    const grants = this.#store.list();
+    if (this.#isSettled(listed as JellyfinUser, grants) || this.#isSettled(await this.#jellyfin.getUser(listed.Id), grants)) return;
     await this.#exclusive(async () => this.#blockUnseen([await this.#jellyfin.getUser(listed.Id)]));
+  }
+
+  /**
+   * Whether a user is blocked from every title private to others but those still being applied: one never applied to
+   * anyone, and, for an account blocked from everything before (#met), one whose audience changed or that failed and is
+   * to be tried again. A title applied (`synced`) that they are not blocked from means a new account, or a policy reset
+   * in Jellyfin.
+   */
+  #isSettled(user: JellyfinUser, grants: GrantRecord[]): boolean {
+    const key = normalizedIdKey(user.Id);
+    const missing = this.#notBlocked(user, grants).filter(({ sync }) => sync.state !== 'pending' || sync.lastSuccessAt);
+    if (missing.length === 0) this.#met.add(key);
+    return missing.length === 0 || (this.#met.has(key) && missing.every(({ sync }) => sync.state !== 'synced'));
   }
 
   public searchLibrary(query: string): Promise<LibraryItemSummary[]> {
@@ -1942,6 +1969,7 @@ export class AccessService {
         if (left.length > 0) this.#missingOwners.set(itemId, left);
         else this.#missingOwners.delete(itemId);
       }
+      this.#met.delete(key);
       for (const kids of [this.#kidsMissingWarnings, this.#kidsMissingObservations]) for (const id of kids.keys()) if (normalizedIdKey(id) === key) kids.delete(id);
       console.log(JSON.stringify({ level: 'info', message: 'person forgotten', keptRestricted: released.length > 0 ? 0 : itemIds.length, released: released.length }));
       for (const grant of released) await this.#reconcileGrant(grant);

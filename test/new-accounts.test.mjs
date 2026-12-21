@@ -1,10 +1,13 @@
 // A Jellyfin account JellyPass creates, or meets for the first time, is blocked from every private title that is not its
 // own before it is used: not only from the titles of the household it joins, and not only at the next reconciliation.
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ALICE, ANN, BOB, CAROL, HOST_A, ITEMS, JELLYFIN_ADMIN, OUTSIDER, post, startApp, world } from './support/household-app.mjs';
 
 const OWN = '55550000555500005555000055550000';
+const NEW = '66660000666600006666000066660000';
 const LATE = 'dada0000dada0000dada0000dada0000';
 const tag = (itemId) => `jfa:private:${itemId}`;
 const AUTHORIZATION = 'MediaBrowser Client="Jellyfin Web", Device="TV", DeviceId="new-accounts", Version="10.11.3"';
@@ -104,5 +107,78 @@ describe('a new Jellyfin account', { timeout: 60_000 }, () => {
     for (const id of [ALICE, ANN]) assert.deepEqual(blocked(users[id]), THEIRS);
     assert.deepEqual(blocked(users[OUTSIDER]), [...THEIRS, tag(OWN)].sort());
     assert.deepEqual(blocked(users[JELLYFIN_ADMIN]), []);
+  });
+});
+
+describe('a returning member, while JellyPass is busy', { timeout: 60_000 }, () => {
+  /** Holds JellyPass's write queue, as a long reconciliation does, until the test ends or `release()`. */
+  function busy(t, app) {
+    let release;
+    const held = app.service.serialized(() => new Promise((resolve) => { release = resolve; }));
+    t.after(async () => { release?.(); await held; });
+    return { release: () => release() };
+  }
+  const gateway = { loginTimeoutMs: 1000 };
+  const signedIn = async (app, name, password) => {
+    const started = performance.now();
+    const answer = await signIn(app, name, password);
+    assert.equal(answer.status, 200, answer.text);
+    assert.ok(performance.now() - started < 500, `${performance.now() - started} ms`);
+  };
+
+  it('signs in at once when nothing is new to them', async (t) => {
+    const { app } = await appWithGrants(t, { gateway });
+    busy(t, app);
+    await delay(20);
+    await signedIn(app, 'Alice', 'alice-pass');
+  });
+
+  it('signs in at once while a title is still being applied to everyone', async (t) => {
+    const { app } = await appWithGrants(t, { gateway });
+    app.jellyfin.state.items.push(item(NEW, 'New'));
+    // As when JellyPass starts, and every few minutes.
+    await app.service.reconcileAll();
+    busy(t, app);
+    await delay(20);
+    // Stored, and waiting for its turn: another household's new title, and one of Alice's that is now theirs.
+    await app.store.setManualAccess({ itemId: NEW, userIds: [], groupIds: ['mill'] });
+    await app.store.setManualAccess({ itemId: OWN, userIds: [], groupIds: ['mill'] });
+    await signedIn(app, 'Alice', 'alice-pass');
+  });
+
+  it('signs in at once when the user list read for the sign-in is from before a title was applied', async (t) => {
+    const { app, users } = await appWithGrants(t, { gateway });
+    app.jellyfin.state.items.push(item(NEW, 'New'));
+    assert.equal((await signIn(app, 'Alice', 'wrong')).status, 401);
+    await app.service.setManualAccess({ itemId: NEW, userIds: [], groupIds: ['mill'] });
+    assert.ok(blocked(users[ALICE]).includes(tag(NEW)));
+    busy(t, app);
+    await delay(20);
+    await signedIn(app, 'Alice', 'alice-pass');
+  });
+
+  it('is told apart from an account JellyPass has not blocked, which gets no token until it is', async (t) => {
+    const { app, users } = await appWithGrants(t, { gateway });
+    users[LATE] = newAccount();
+    await app.store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN, LATE] });
+    // Alice's own policy was reset in Jellyfin.
+    users[ALICE].Policy.BlockedTags = [];
+    const queue = busy(t, app);
+    await delay(20);
+    for (const [name, password] of [['Late', 'late-pass'], ['Alice', 'alice-pass']]) assert.equal((await signIn(app, name, password)).status, 502, name);
+    assert.equal(app.jellyfin.logouts.length, 2);
+    queue.release();
+    for (const [name, password] of [['Late', 'late-pass'], ['Alice', 'alice-pass']]) assert.equal((await signIn(app, name, password)).status, 200, name);
+    for (const id of [LATE, ALICE]) assert.deepEqual(blocked(users[id]), THEIRS);
+  });
+
+  it('is told apart from a new account that only titles still being changed are missing from', async (t) => {
+    const { app, users } = await appWithGrants(t, { gateway });
+    users[LATE] = newAccount();
+    await app.store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN, LATE] });
+    busy(t, app);
+    await delay(20);
+    for (const [itemId, userIds] of [[ITEMS.tMovie, [BOB]], [ITEMS.tSeries, [BOB, CAROL]]]) await app.store.setManualAccess({ itemId, userIds, groupIds: [] });
+    assert.equal((await signIn(app, 'Late', 'late-pass')).status, 502);
   });
 });
