@@ -328,7 +328,7 @@ describe('household host checks in every spelling Jellyfin routes', { timeout: 6
   });
 
   it('refuses any user ID but the caller\'s own, in the route or the query, in every spelling and form, without proxying it', async (t) => {
-    const app = await startApp(t, world({ tokens: { [JELLYFIN_ADMIN]: 'token-admin' } }));
+    const app = await startApp(t, world({ tokens: { [JELLYFIN_ADMIN]: 'token-admin' }, sessions: [{ Id: 'abc', UserId: ALICE }] }));
     const as = (token) => ({ Host: HOST_A, Authorization: `${AUTHORIZATION}, Token="${token}"` });
     const alice = as('token-alice');
     const dashed = (id) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;

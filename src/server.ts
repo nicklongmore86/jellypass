@@ -165,6 +165,7 @@ export function makeServers(
         memberIds: (householdId) => service.getHouseholdMemberIds(householdId),
         isPasswordless: (userId) => service.isPasswordless(userId),
         users: () => service.listJellyfinUsers(),
+        sessions: () => service.listJellyfinSessions(),
         ...(options.kids ? { kids: options.kids } : {}),
         ...(options.householdApp ? {
           appAssets: AppAssets.load(),

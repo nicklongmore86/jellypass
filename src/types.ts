@@ -80,6 +80,13 @@ export interface JellyfinUser {
   Policy: JellyfinPolicy;
 }
 
+/** One of Jellyfin's sessions, as far as JellyPass reads it: who is signed in on it. */
+export interface JellyfinSession {
+  Id?: unknown;
+  UserId?: unknown;
+  AdditionalUsers?: unknown;
+}
+
 export interface JellyfinItem {
   Id: string;
   Name: string;

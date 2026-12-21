@@ -2,7 +2,7 @@ import type { ParentalRating, SurveySnapshot } from './kids-restrictions.js';
 import { randomUUID } from 'node:crypto';
 import { redirectRefusal } from './upstream-redirect.js';
 import { JELLYPASS_VERSION } from './version.js';
-import type { JellyfinItem, JellyfinItemQueryResult, JellyfinPolicy, JellyfinUser, LibraryCatalogItem, LibraryItemSummary } from './types.js';
+import type { JellyfinItem, JellyfinItemQueryResult, JellyfinPolicy, JellyfinSession, JellyfinUser, LibraryCatalogItem, LibraryItemSummary } from './types.js';
 
 interface JellyfinAuthenticationResult {
   User?: {
@@ -61,6 +61,13 @@ export class JellyfinClient {
   /** One user, read with JellyPass's API key; a user Jellyfin does not have throws a JellyfinError with status 404. */
   public getUser(userId: string): Promise<JellyfinUser> {
     return this.#request<JellyfinUser>(`/Users/${encodeURIComponent(userId)}`);
+  }
+
+  /** Every session Jellyfin has now, whoever's: an API key is not limited to those one user may control. */
+  public async getSessions(): Promise<JellyfinSession[]> {
+    const sessions = await this.#request<unknown>('/Sessions');
+    if (!Array.isArray(sessions)) throw new Error('Jellyfin GET /Sessions did not answer with a list');
+    return sessions as JellyfinSession[];
   }
 
   public async kidsVisibleCount(userId: string, libraryId: string): Promise<number> {

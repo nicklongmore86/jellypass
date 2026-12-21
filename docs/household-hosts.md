@@ -161,6 +161,15 @@ routes are relayed unchanged. Jellyfin 10.11.3 itself fails a first share by
 path (`500`) and keeps a share removed by path (`204`); sharing through the
 playlist body works.
 
+Remote control and casting work within the household only: a request that acts
+on a session by its ID (`/Sessions/{id}/Playing`, `/Command`, `/Message`,
+`/System`, `/User` and `/Viewing`, and the `id` or `sessionId` of
+`/Sessions/Capabilities` and `/Sessions/Viewing`) is relayed when everyone
+signed in on that session is a member, the same sessions `GET /Sessions` lists
+there. Any other session answers `404` (`item_not_found`), as one that does not
+exist does, and `502` answers while Jellyfin cannot list its sessions. The
+household's Kids mode narrows it as it does the listing.
+
 The user objects Jellyfin answers with on a household hostname (sign-in,
 `/Users/Me`, `/Users/{id}`, `/Users` and `/Sessions`) leave out the tags JellyPass
 manages in `Policy.BlockedTags`, as each names a title the user may not see.

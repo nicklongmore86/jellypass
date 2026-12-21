@@ -901,6 +901,8 @@ export async function createFakeJellyfinForApp(state) {
       if (state.failAdminUsers) return send(response, 500, { message: 'canary failure' });
       return send(response, 200, Object.entries(state.jellyfinUsers).map(([Id, user]) => ({ Id, Name: user.Name, Policy: user.Policy })));
     }
+    // `state.adminSessionsAnswer` (`{ status, body }`): Jellyfin's answer to JellyPass's own GET /Sessions, if set.
+    if (request.method === 'GET' && url.pathname === '/Sessions') return send(response, state.adminSessionsAnswer?.status ?? 200, state.adminSessionsAnswer?.body ?? state.sessions);
     if (request.method === 'GET' && url.pathname === '/Items' && !parameter('userId')) {
       const types = (parameter('includeItemTypes') ?? '').split(',');
       const ids = parameter('ids')?.split(',');

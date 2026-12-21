@@ -17,6 +17,7 @@ import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode,
 import { AttemptCounter } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
+import type { JellyfinSession } from './types.js';
 import { redirectRefusal } from './upstream-redirect.js';
 
 const PUBLIC_USERS_PATH = '/users/public';
@@ -127,6 +128,11 @@ export interface HouseholdGatewayOptions {
    * name belongs to in it. Without it every household sign-in is refused.
    */
   users?: () => Promise<Array<{ Id: string; Name: string }>>;
+  /**
+   * Every session Jellyfin has now, whoever's: remote control finds the session it is for in it. Without it every
+   * remote-control request is refused.
+   */
+  sessions?: () => Promise<JellyfinSession[]>;
   /** The least time a refused household sign-in takes, in milliseconds (default DEFAULT_LOGIN_FAILURE_DELAY_MS). */
   loginFailureDelayMs?: number;
   /**
@@ -200,6 +206,7 @@ export class HouseholdGateway {
   readonly #memberIds: HouseholdGatewayOptions['memberIds'];
   readonly #isPasswordless: NonNullable<HouseholdGatewayOptions['isPasswordless']>;
   readonly #users: HouseholdGatewayOptions['users'];
+  readonly #sessions: HouseholdGatewayOptions['sessions'];
   readonly #loginFailureDelayMs: number;
   readonly #loginNameDelayStepMs: number;
   readonly #loginNameDelayMaxMs: number;
@@ -235,6 +242,7 @@ export class HouseholdGateway {
     this.#memberIds = options.memberIds;
     this.#isPasswordless = options.isPasswordless ?? (() => false);
     this.#users = options.users;
+    this.#sessions = options.sessions;
     this.#loginFailureDelayMs = options.loginFailureDelayMs ?? DEFAULT_LOGIN_FAILURE_DELAY_MS;
     this.#loginNameDelayStepMs = options.loginNameDelayStepMs ?? DEFAULT_LOGIN_NAME_DELAY_STEP_MS;
     this.#loginNameDelayMaxMs = options.loginNameDelayMaxMs ?? DEFAULT_LOGIN_NAME_DELAY_MAX_MS;
@@ -355,10 +363,20 @@ export class HouseholdGateway {
         return;
       case 'userList':
       case 'syncPlayJoin':
+      case 'remoteControl':
       case 'caller':
+        // Which sessions there are is only told to a member: a request without any token is refused as a non-member's.
+        if (decision.kind === 'remoteControl' && !carriesToken(this.#credentials(request, requestUrl))) {
+          writeJson(response, 401, NOT_A_MEMBER);
+          return;
+        }
         try {
           const checked = decision.kind === 'caller' || decision.userIds.length > 0;
           if (checked && !await this.#callerMay(request, requestUrl, memberIds, decision.userIds, decision.kind === 'caller' ? decision.itemIds : [])) {
+            writeJson(response, 404, { error: 'item_not_found' });
+            return;
+          }
+          if (decision.kind === 'remoteControl' && !await this.#householdSessions(decision.sessionIds, memberIds)) {
             writeJson(response, 404, { error: 'item_not_found' });
             return;
           }
@@ -453,6 +471,9 @@ export class HouseholdGateway {
     const list = method === 'GET' ? userListOf(route) : undefined;
     if (list) return { kind: 'userList', list, userIds };
     if (method === 'POST' && route === SYNCPLAY_JOIN_ROUTE) return { kind: 'syncPlayJoin', userIds };
+    // A browser's preflight carries no credentials and acts on nothing.
+    const sessionIds = method === 'OPTIONS' ? [] : remoteSessionIds(route, query);
+    if (sessionIds.length) return { kind: 'remoteControl', userIds, sessionIds };
     const itemIds = itemScopedIds(method, route, query);
     return userIds.length || itemIds.length ? { kind: 'caller', userIds, itemIds } : { kind: 'proxy' };
   }
@@ -1185,9 +1206,7 @@ export class HouseholdGateway {
     }
     if (list === 'sessions') {
       await this.#proxyJson(request, response, 'invalid_jellyfin_sessions', (value) => withoutManagedTags(jsonObjects(value).filter((session) =>
-        member(session.UserId) && (session.AdditionalUsers === undefined || session.AdditionalUsers === null
-          || (Array.isArray(session.AdditionalUsers) && session.AdditionalUsers.every((user) =>
-            Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId)))))), { failClosed: true });
+        isHouseholdSession(session, memberIds))), { failClosed: true });
       return;
     }
     let ours: (group: unknown) => boolean;
@@ -1202,6 +1221,21 @@ export class HouseholdGateway {
       return;
     }
     await this.#proxyJson(request, response, 'invalid_jellyfin_syncplay_group', (value) => ours(value) ? value : REFUSED, { failClosed: true });
+  }
+
+  /**
+   * Whether every session a request acts on (see {@link remoteSessionIds}) is the household's own, by the rule its
+   * listing goes by. Jellyfin lets a user control anyone's session with a policy that allows it, and checks nobody on
+   * some of these routes. Read from Jellyfin each time, as a session's ID stays the same when another user signs in on
+   * its device. Throws if Jellyfin's sessions cannot be read.
+   */
+  async #householdSessions(sessionIds: readonly string[], memberIds: readonly string[]): Promise<boolean> {
+    if (!this.#sessions) throw new Error('Jellyfin sessions are not available');
+    const sessions = await this.#sessions();
+    return sessionIds.every((sessionId) => {
+      const named = sessions.filter((session) => typeof session?.Id === 'string' && session.Id.toLowerCase() === sessionId.toLowerCase());
+      return named.length > 0 && named.every((session) => isHouseholdSession(session, memberIds));
+    });
   }
 
   /**
@@ -1809,6 +1843,33 @@ function userScopedIds(route: string, query: URLSearchParams): string[] {
   return [...new Set(ids)];
 }
 
+/** The routes under `/Sessions` with a fixed name in a session ID's place: a client's reports on its own session. */
+const OWN_SESSION_NAMES = new Set(['capabilities', 'logout', 'playing', 'viewing']);
+/** The fixed routes under `/Sessions` that act on the session a query parameter names, if any, in place of the caller's own. */
+const SESSION_ID_PARAMETERS = new Map([['/sessions/capabilities', 'id'], ['/sessions/capabilities/full', 'id'], ['/sessions/viewing', 'sessionid']]);
+
+/**
+ * Every session a request on a household host acts on by its ID, from its {@link jellyfinRoute} and query, each of which
+ * must be the household's own before it is proxied: the second segment of every longer route under `/Sessions` but the
+ * fixed ones there, whatever follows it, so a route Jellyfin adds later is checked too; and the session a fixed route
+ * takes in its query, however Jellyfin reads the query. Empty for a request about the caller's own session alone.
+ */
+function remoteSessionIds(route: string, query: URLSearchParams): string[] {
+  const [root, second, third] = route.split('/').slice(1);
+  if (root !== 'sessions' || second === undefined) return [];
+  const parameter = SESSION_ID_PARAMETERS.get(route);
+  if (parameter) return [...new Set([...query, ...encodedPairs([...query])].filter(([name, value]) => value.trim() && name.toLowerCase() === parameter).map(([, value]) => value))];
+  return third === undefined || OWN_SESSION_NAMES.has(second) ? [] : [second];
+}
+
+/** Whether a Jellyfin session is the household's own: everyone signed in on it is a member. */
+function isHouseholdSession(session: JellyfinSession, memberIds: readonly string[]): boolean {
+  const member = (id: unknown) => typeof id === 'string' && isMemberId(memberIds, id);
+  const others = session.AdditionalUsers;
+  return member(session.UserId) && (others === undefined || others === null
+    || (Array.isArray(others) && others.every((user) => Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId))));
+}
+
 /**
  * Whether a `GET` {@link jellyfinRoute} is answered with one user object: `/Users/Me` or `/Users/{userId}`. With the
  * listings (see {@link userListOf}), the profile picker and sign-in, these are all the routes a household host relays
@@ -1919,6 +1980,7 @@ type RouteDecision =
   | { kind: 'userImage'; userIds: string[] }
   | { kind: 'userList'; list: UserList; userIds: string[] }
   | { kind: 'syncPlayJoin'; userIds: string[] }
+  | { kind: 'remoteControl'; userIds: string[]; sessionIds: string[] }
   | { kind: 'caller'; userIds: string[]; itemIds: string[] };
 
 /**
@@ -1929,7 +1991,7 @@ type RouteDecision =
  * or a user, whose own check refuses a non-member with its fixed 404; and sign-out, which checks its token itself (see
  * HouseholdGateway.#proxySignOut) so that a sign-out Jellyfin cannot be asked about is still forgotten.
  */
-const TOKEN_CHECKED_KINDS = new Set<RouteDecision['kind']>(['proxy', 'userImage', 'webPage', 'userList', 'syncPlayJoin']);
+const TOKEN_CHECKED_KINDS = new Set<RouteDecision['kind']>(['proxy', 'userImage', 'webPage', 'userList', 'syncPlayJoin', 'remoteControl']);
 
 /** Jellyfin's route for joining a SyncPlay group; see HouseholdGateway.#proxySyncPlayJoin. */
 const SYNCPLAY_JOIN_ROUTE = '/syncplay/join';

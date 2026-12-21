@@ -19,6 +19,7 @@ import type {
   GrantRecord,
   IgnoredWebhook,
   JellyfinItem,
+  JellyfinSession,
   JellyfinUser,
   KeptRestricted,
   LibraryCatalogItem,
@@ -528,6 +529,11 @@ export class AccessService {
   /** Every Jellyfin user, as Jellyfin's admin API lists them (hidden and disabled users included). */
   public listJellyfinUsers(): Promise<JellyfinUser[]> {
     return this.#jellyfin.getUsers();
+  }
+
+  /** Every session Jellyfin has now, for a household address to tell its members' own from the rest. */
+  public listJellyfinSessions(): Promise<JellyfinSession[]> {
+    return this.#jellyfin.getSessions();
   }
 
   public isPasswordless(userId: string): boolean {
