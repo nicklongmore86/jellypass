@@ -247,7 +247,7 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `JELLYFIN_URL` | Yes | — | Base URL reachable from JellyPass, without a trailing slash. |
 | `JELLYFIN_API_KEY` | Yes | — | Jellyfin administrator API key used for catalog, tag, and policy operations. |
 | `WEBHOOK_TOKEN` | Yes | — | Secret accepted by `/webhooks/seerr`. Use a long random value. |
-| `ADMIN_TOKEN` | Recommended | the setup token in `admin-token`, else `WEBHOOK_TOKEN` | Separate bearer token for administrative APIs, metrics and the setup wizard. Without it, setup mode writes a random setup token to `admin-token` and that token is the admin token from then on. |
+| `ADMIN_TOKEN` | Recommended | the token in `admin-token` | Separate bearer token for administrative APIs, metrics and the setup wizard. Must differ from `WEBHOOK_TOKEN`. Without it, JellyPass writes a random token to `admin-token` and that token is the admin token from then on. |
 | `SEERR_URL` | Conditional | — | Seerr base URL reachable from JellyPass. Configure with `SEERR_API_KEY`. |
 | `SEERR_API_KEY` | Conditional | — | Seerr API key. Configure with `SEERR_URL`. |
 | `TMDB_API_KEY` | Conditional | — | TMDB API key (v3, 32 hexadecimal characters) or API read access token (v4) the [household app API](household-hosts.md#household-app-api) reads search, discover and title details with, straight from TMDB. Required when `HOUSEHOLD_APP_ENABLED` is true. Get one from your TMDB account's API settings. Startup stops if it is malformed or TMDB refuses it; it is never logged. See [docs/app-design.md](app-design.md#catalogue-source). |
@@ -283,9 +283,17 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `JELLYPASS_IMAGE` | Compose only | `ghcr.io/nicklongmore86/jellypass:latest` | Container tag used by `compose.yaml`. |
 | `JELLYPASS_ENV_FILE` | Compose only | `.env` | Alternate environment-file path used by either Compose file. |
 
-`SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` falls back
-to `WEBHOOK_TOKEN` for backward compatibility, but using different values limits
-the impact of a leaked webhook URL or notification configuration.
+`SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` and
+`WEBHOOK_TOKEN` must be different: Seerr holds the webhook token, so JellyPass
+does not start with one value for both.
+
+**Upgrading an install that never set `ADMIN_TOKEN`:** the webhook token used to
+be the admin token too; it no longer is. At its first start JellyPass writes a
+random admin token to `admin-token` (next to `settings.json`, by default in the
+state file's directory) and logs a warning naming the file. Scripts, `/metrics`
+scrapers and the setup wizard need that token, or an `ADMIN_TOKEN` you set;
+until then they get `401`. The Seerr webhook and signing in to the admin site
+with a Jellyfin administrator account work as before.
 
 ### Setup wizard
 
@@ -303,14 +311,14 @@ it is the bearer token for the admin API, `/metrics` and the wizard for as long
 as JellyPass runs, so keep `admin-token` as private as `settings.json`. To
 rotate it, either:
 
-- stop JellyPass, delete `admin-token`, and start it again: an install the
-  wizard configured writes a new random token to the file at startup (read it
-  as above; the old one stops working), or
+- stop JellyPass, delete `admin-token`, and start it again: it writes a new
+  random token to the file at startup (read it as above; the old one stops
+  working), or
 - set `ADMIN_TOKEN` in the environment (`openssl rand -hex 32`), which wins
   over the file from the next start; delete `admin-token` afterwards.
 
-An install whose environment sets every required variable never gets the file
-and keeps its admin token (`ADMIN_TOKEN`, else `WEBHOOK_TOKEN`) as before.
+An install configured only by environment variables gets the file in the same
+way when it does not set `ADMIN_TOKEN`.
 
 While the required settings are missing, or the wizard has stored some of them
 but has not been finished, JellyPass runs in **setup mode**: the

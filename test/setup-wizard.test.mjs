@@ -946,6 +946,53 @@ describe('setup mode and the configured start, as a process', () => {
     await assert.rejects(stat(path.join(directory, 'admin-token')), { code: 'ENOENT' });
   });
 
+  it('gives an install without ADMIN_TOKEN an admin token of its own in a 0600 file, never the webhook token', async (t) => {
+    const jellyfin = await createSetupJellyfin();
+    t.after(() => jellyfin.close());
+    const directory = await makeTempDir(t, 'jfa-setup-no-admin-token-');
+    const file = path.join(directory, 'admin-token');
+    const webhookToken = 'env-webhook-token-0000000000000000';
+    const [adminPort] = await freePorts(1);
+    const environment = {
+      STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), JELLYFIN_URL: jellyfin.url, JELLYFIN_API_KEY: 'env-jellyfin-key',
+      WEBHOOK_TOKEN: webhookToken, RECONCILE_INTERVAL_SECONDS: '0', CATALOG_SYNC_INTERVAL_SECONDS: '0',
+    };
+    const status = async (token, pathname = '/v1/groups') => (await fetch(`http://127.0.0.1:${adminPort}${pathname}`, { headers: { Authorization: `Bearer ${token}` } })).status;
+    const child = startProcess(t, environment);
+    await child.waitFor(/"message":"server started"/);
+    for (const pathname of ['/v1/groups', '/v1/setup', '/metrics']) assert.equal(await status(webhookToken, pathname), 401, pathname);
+    const token = (await readFile(file, 'utf8')).trim();
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal(await status(token), 200);
+    // The webhook itself is as it was, and the log says where the admin token is, never what it is.
+    const hook = await fetch(`http://127.0.0.1:${adminPort}/webhooks/seerr`, { method: 'POST', headers: { Authorization: `Bearer ${webhookToken}` }, body: JSON.stringify({ notificationType: 'TEST_NOTIFICATION', event: '', media: {}, request: { id: '', requestedBy: { jellyfinUserId: '', username: '' } } }) });
+    assert.equal(hook.status, 202);
+    const warning = child.output().split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((entry) => /ADMIN_TOKEN is not set/.test(entry.message));
+    assert.deepEqual([warning.level, warning.adminTokenFile], ['warn', file]);
+    assert.match(warning.message, /WEBHOOK_TOKEN no longer/);
+    assertNoSecret(child.output(), [token, webhookToken]);
+    // The same token after a restart.
+    await child.stop();
+    const restarted = startProcess(t, environment);
+    await restarted.waitFor(/"message":"server started"/);
+    assert.equal(await status(token), 200);
+  });
+
+  it('refuses to start, in setup mode too, with one value for both tokens, naming them and never the value', async (t) => {
+    const directory = await makeTempDir(t, 'jfa-setup-same-token-');
+    const [adminPort] = await freePorts(1);
+    const same = 'one-value-for-both-0000000000000000';
+    const base = { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), ADMIN_TOKEN: same, WEBHOOK_TOKEN: same };
+    for (const environment of [base, { ...base, JELLYFIN_URL: 'http://127.0.0.1:9', JELLYFIN_API_KEY: 'k' }]) {
+      const child = startProcess(t, environment);
+      await child.waitFor(/ADMIN_TOKEN and WEBHOOK_TOKEN must be different/);
+      await child.stop();
+      assert.doesNotMatch(child.output(), /server started|not configured yet/);
+      assertNoSecret(child.output(), [same]);
+    }
+  });
+
   it('lets the environment win over a stored setting at startup', async (t) => {
     const jellyfin = await createSetupJellyfin();
     t.after(() => jellyfin.close());

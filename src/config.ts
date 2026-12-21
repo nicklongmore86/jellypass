@@ -135,6 +135,8 @@ function readConfig(): Config {
   }
 
   const webhookToken = required('WEBHOOK_TOKEN');
+  const adminToken = required('ADMIN_TOKEN');
+  checkTokens(env);
   const seerrUrl = env.SEERR_URL?.trim().replace(/\/+$/, '');
   const seerrApiKey = env.SEERR_API_KEY?.trim();
   if (!!seerrUrl !== !!seerrApiKey) {
@@ -200,13 +202,6 @@ function readConfig(): Config {
     perHousehold: positiveIntegerEnvironment('GET_THIS_LIMIT_PER_HOUSEHOLD', DEFAULT_GET_THIS_LIMITS.perHousehold, MAX_GET_THIS_LIMIT),
     windowMs: positiveIntegerEnvironment('GET_THIS_WINDOW_SECONDS', DEFAULT_GET_THIS_LIMITS.windowMs / 1000, MAX_GET_THIS_WINDOW_SECONDS) * 1000,
   };
-  const adminToken = env.ADMIN_TOKEN?.trim();
-  if (!adminToken) {
-    console.warn(JSON.stringify({
-      level: 'warn',
-      message: 'ADMIN_TOKEN is not set; falling back to WEBHOOK_TOKEN, which also grants full admin API access',
-    }));
-  }
   return {
     jellyfinPublicUrls: publicProbeUrls(env.JELLYFIN_PUBLIC_URLS),
     ...(env.SEERR_PUBLIC_URL ? { seerrPublicUrl: publicProbeUrls(env.SEERR_PUBLIC_URL)[0] } : {}),
@@ -216,7 +211,7 @@ function readConfig(): Config {
     adminHost,
     adminPort,
     webhookToken,
-    adminToken: adminToken || webhookToken,
+    adminToken,
     jellyfinUrl: required('JELLYFIN_URL').replace(/\/+$/, ''),
     jellyfinApiKey: required('JELLYFIN_API_KEY'),
     ...(seerrUrl && seerrApiKey ? { seerrUrl, seerrApiKey } : {}),
@@ -240,6 +235,17 @@ function readConfig(): Config {
     ...(jellyfinUntestedVersionOk ? { jellyfinUntestedVersionOk } : {}),
     getThisLimits,
   };
+}
+
+/**
+ * Throws, naming the variable and never its value, unless ADMIN_TOKEN and WEBHOOK_TOKEN differ where both are set. Seerr
+ * holds the webhook token, so one value for both would let whoever reads Seerr's settings administer JellyPass.
+ */
+export function checkTokens(environment: Record<string, string | undefined>): void {
+  const adminToken = environment.ADMIN_TOKEN?.trim();
+  if (adminToken && adminToken === environment.WEBHOOK_TOKEN?.trim()) {
+    throw new Error('ADMIN_TOKEN and WEBHOOK_TOKEN must be different: set ADMIN_TOKEN to a new random value (openssl rand -hex 32)');
+  }
 }
 
 /**

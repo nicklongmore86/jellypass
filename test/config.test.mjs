@@ -31,6 +31,17 @@ function restoreEnvironment() {
 const TMDB_V3_KEY = 'f00dfeedf00dfeedf00dfeedf00dfeed';
 const TMDB_V4_TOKEN = 'eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJzeW50aGV0aWMiLCJzdWIiOiJ0ZXN0In0.c3ludGhldGljLXNpZ25hdHVyZQ';
 
+describe('the admin and webhook tokens', () => {
+  afterEach(restoreEnvironment);
+
+  it('are separate: no admin token is an error, never the webhook token, and one value for both is refused', () => {
+    assert.throws(() => load({ ADMIN_TOKEN: undefined }), /^Error: ADMIN_TOKEN is required$/);
+    assert.throws(() => load({ ADMIN_TOKEN: ' ' }), /^Error: ADMIN_TOKEN is required$/);
+    assert.throws(() => load({ ADMIN_TOKEN: BASE.WEBHOOK_TOKEN }), (error) => /ADMIN_TOKEN and WEBHOOK_TOKEN must be different/.test(error.message) && !error.message.includes(BASE.WEBHOOK_TOKEN));
+    assert.deepEqual([load().adminToken, load().webhookToken], [BASE.ADMIN_TOKEN, BASE.WEBHOOK_TOKEN]);
+  });
+});
+
 describe('JELLYFIN_UNTESTED_VERSION_OK', () => {
   afterEach(restoreEnvironment);
 

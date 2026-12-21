@@ -45,7 +45,7 @@ export interface SetupWizardOptions {
   /** `setup` while JellyPass waits for its first configuration, `running` once it serves. */
   mode: 'setup' | 'running';
   /** Where the admin token comes from: ADMIN_TOKEN, or the setup token file. */
-  adminTokenSource: 'environment' | 'file' | 'webhook_token';
+  adminTokenSource: 'environment' | 'file';
   /** Applies the settings: restarts JellyPass's services with them. Called after `finish` has answered. */
   apply: () => void;
   /** TMDB's API base URL (tests). */
@@ -439,7 +439,7 @@ export class SetupWizard {
       const missing = missingRequired(merged);
       if (missing.length) throw new SetupError(409, 'setup_incomplete', `Still needed: ${missing.map(describeRequired).join(', ')}.`, { missing: missing.map(describeRequired) });
       try {
-        // The setup token file stands in for ADMIN_TOKEN (index.ts reads it), so the check does not warn it is missing.
+        // The setup token file stands in for ADMIN_TOKEN (index.ts reads it), so the check does not find it missing.
         loadConfig(this.#adminTokenSource === 'file' && !merged.ADMIN_TOKEN?.trim() ? { ...merged, ADMIN_TOKEN: 'setup-token-file' } : merged);
       } catch (error) {
         // loadConfig's messages name settings, never their values.

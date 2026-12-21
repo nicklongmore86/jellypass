@@ -115,8 +115,8 @@ export function generateSecret(): string {
 }
 
 /**
- * The admin token for an install without ADMIN_TOKEN: the one in `file` (written the first time setup mode starts,
- * mode 0600), or undefined when there is none and `create` is false.
+ * The admin token for an install without ADMIN_TOKEN: the one in `file` (written the first time JellyPass starts
+ * without one, mode 0600), or undefined when there is none and `create` is false.
  */
 export async function readAdminTokenFile(file: string, { create }: { create: boolean }): Promise<string | undefined> {
   try {

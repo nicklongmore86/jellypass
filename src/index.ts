@@ -3,7 +3,7 @@ import { SelfCheck, versionCheckResult } from './self-check.js';
 import { AccessService } from './access-service.js';
 import { AdminRequests } from './admin-requests.js';
 import { WebAuth } from './auth.js';
-import { loadConfig, type Config } from './config.js';
+import { checkTokens, loadConfig, type Config } from './config.js';
 import { JellyfinClient } from './jellyfin.js';
 import { JellyfinVersionGate } from './jellyfin-version.js';
 import { KidsAdmin } from './kids-admin.js';
@@ -42,16 +42,21 @@ async function main(): Promise<void> {
   const paths = settingsPaths(environment);
   for (;;) {
     const settings = await SettingsStore.load(paths.settingsFile);
-    // An install the wizard configured (the environment alone lacks a required setting) keeps its admin token in the
-    // setup token file, made again if it was deleted to rotate the token. One whose environment has every required
-    // setting never gets the file, so its admin token stays what it was.
-    const wizardInstall = settings.current !== undefined && missingRequired(environment).length > 0;
-    const fileToken = setInEnvironment(environment, 'ADMIN_TOKEN') ? undefined : await readAdminTokenFile(paths.adminTokenFile, { create: wizardInstall });
+    // An install without ADMIN_TOKEN keeps its admin token in the setup token file, made again if it was deleted to
+    // rotate the token. The webhook token never stands in for it.
+    const adminTokenSource = setInEnvironment(environment, 'ADMIN_TOKEN') ? 'environment' : 'file';
+    const fileToken = adminTokenSource === 'environment' ? undefined : await readAdminTokenFile(paths.adminTokenFile, { create: true });
     const merged = mergedEnvironment(environment, settings.current, fileToken);
     if (setupRequired(environment, settings.current, merged)) {
       await runSetup(environment, settings, paths.adminTokenFile, missingRequired(merged));
     } else {
-      const adminTokenSource = setInEnvironment(environment, 'ADMIN_TOKEN') ? 'environment' : fileToken ? 'file' : 'webhook_token';
+      if (adminTokenSource === 'file' && missingRequired(environment).length === 0) {
+        console.warn(JSON.stringify({
+          level: 'warn',
+          message: 'ADMIN_TOKEN is not set; the admin token is the one in the file adminTokenFile names. WEBHOOK_TOKEN no longer grants admin access: use that token, or set ADMIN_TOKEN',
+          adminTokenFile: paths.adminTokenFile,
+        }));
+      }
       await run(loadConfig(merged), (apply) => new SetupWizard({ settings, environment, mode: 'running', adminTokenSource, apply }));
     }
     // Between phases a signal exits at once (see onSignal).
@@ -62,6 +67,7 @@ async function main(): Promise<void> {
 
 /** Setup mode: the admin listener serves the setup wizard only, until it finishes. */
 async function runSetup(environment: Record<string, string | undefined>, settings: SettingsStore, adminTokenFile: string, missing: string[]): Promise<void> {
+  checkTokens(environment);
   const adminToken = environment.ADMIN_TOKEN?.trim() || await readAdminTokenFile(adminTokenFile, { create: true }) as string;
   const adminHost = environment.ADMIN_HOST?.trim() || '127.0.0.1';
   const adminPort = Number.parseInt(environment.ADMIN_PORT ?? '8788', 10);
