@@ -18,14 +18,16 @@ export interface StoredSignIn {
   token: string;
 }
 
+/**
+ * The token of the sign-in saved for `origin`, if there is one. Another server's (Jellyfin web can hold several) is never
+ * used, not even when it is the only one: it would send that server's token to this household.
+ */
 export function jellyfinToken(storage: Pick<Storage, 'getItem'>, origin: string): string | undefined {
   try {
-    const servers = readServers(storage).filter(
-      (server) => typeof server['AccessToken'] === 'string' && server['AccessToken'] !== '' && Boolean(server['UserId']),
+    const saved = readServers(storage).find(
+      (server) => typeof server['AccessToken'] === 'string' && server['AccessToken'] !== '' && Boolean(server['UserId']) && matchesOrigin(server, origin),
     );
-    const matching = servers.filter((server) => matchesOrigin(server, origin));
-    const token = (matching[0] ?? servers[0])?.['AccessToken'];
-    return typeof token === 'string' ? token : undefined;
+    return saved?.['AccessToken'] as string | undefined;
   } catch {
     return undefined;
   }
@@ -121,12 +123,20 @@ function recordsOf(value: unknown): Array<Record<string, unknown>> {
   return Array.isArray(value) ? value.filter(isRecord) : [];
 }
 
+/**
+ * Whether `server` is the one at `origin`, by the address it is reached at: the first it has, in the order Jellyfin web
+ * uses them (its getServerAddress). Jellyfin web sets `ManualAddress` to the page's own address every time it opens, so
+ * a sign-in made here always has it. The other two are what the server says of itself, so where there is a manual
+ * address they decide nothing: another home's server can give the same private one.
+ */
 function matchesOrigin(server: Record<string, unknown>, origin: string): boolean {
-  const here = origin.toLowerCase();
-  return ADDRESS_KEYS.some((key) => {
-    const address = server[key];
-    return typeof address === 'string' && address.replace(/\/+$/, '').toLowerCase() === here;
-  });
+  const address = ADDRESS_KEYS.map((key) => server[key]).find((value) => typeof value === 'string' && value !== '');
+  try {
+    // Parsed, so that letter case, a trailing slash or a default port is no difference; anything more is.
+    return new URL(address as string).href === new URL(origin).href;
+  } catch {
+    return false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

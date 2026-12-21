@@ -1,0 +1,50 @@
+// The household app's own reading of what this browser keeps (app/src/session.ts), as compiled: which saved Jellyfin web
+// sign-in is this household's. The page around it is tested in test/app-pwa.test.mjs.
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { jellyfinToken, storeSignIn } from '../dist/app-js/session.js';
+
+const ORIGIN = 'https://grove.example.test';
+const storageOf = (initial = {}) => {
+  const items = new Map(Object.entries(initial));
+  return { items, getItem: (key) => items.get(key) ?? null, setItem: (key, value) => void items.set(key, String(value)) };
+};
+const saved = (...servers) => storageOf({ jellyfin_credentials: JSON.stringify({ Servers: servers }) });
+const signedIn = (server, token = 'token') => ({ Id: 'server', UserId: 'user', AccessToken: token, ...server });
+
+describe('which saved sign-in the app uses', () => {
+  it('never uses another server\'s, even when it is the only one', () => {
+    for (const ManualAddress of ['https://elsewhere.example.test', 'http://grove.example.test', `${ORIGIN}:8443`, `${ORIGIN}.evil.example`, `${ORIGIN}/other-server`,
+      'https://grove.example.test@evil.example', 'grove.example.test', '', undefined, 7]) {
+      assert.equal(jellyfinToken(saved(signedIn({ ManualAddress })), ORIGIN), undefined, String(ManualAddress));
+    }
+    assert.equal(jellyfinToken(saved(signedIn({})), ORIGIN), undefined, 'a record with no address says nothing about whose it is');
+  });
+
+  it('goes by the address a server was reached at, not by one the server gave for itself', () => {
+    // LocalAddress is whatever the server's /System/Info/Public said: two homes can both say http://192.168.1.10:8096.
+    const home = 'http://192.168.1.10:8096';
+    assert.equal(jellyfinToken(saved(signedIn({ ManualAddress: 'https://elsewhere.example.test', LocalAddress: home })), home), undefined);
+    assert.equal(jellyfinToken(saved(signedIn({ ManualAddress: 'https://elsewhere.example.test', RemoteAddress: ORIGIN })), ORIGIN), undefined);
+  });
+
+  it('keeps every sign-in Jellyfin web or the app saved for this address', () => {
+    for (const ManualAddress of [ORIGIN, `${ORIGIN}/`, 'https://Grove.Example.Test', `${ORIGIN}:443`]) {
+      assert.equal(jellyfinToken(saved(signedIn({ ManualAddress })), ORIGIN), 'token', ManualAddress);
+    }
+    assert.equal(jellyfinToken(saved(signedIn({ ManualAddress: 'http://192.168.1.10:8787' })), 'http://192.168.1.10:8787'), 'token');
+    // No address was typed: Jellyfin web then uses the local one, or the remote one.
+    assert.equal(jellyfinToken(saved(signedIn({ LocalAddress: ORIGIN })), ORIGIN), 'token');
+    assert.equal(jellyfinToken(saved(signedIn({ ManualAddress: '', RemoteAddress: ORIGIN })), ORIGIN), 'token');
+    // Whatever else is saved, and in whatever order.
+    assert.equal(jellyfinToken(saved(signedIn({ ManualAddress: 'https://elsewhere.example.test' }, 'other'), signedIn({ ManualAddress: ORIGIN, LocalAddress: 'http://10.0.0.5:8096' }, 'mine')), ORIGIN), 'mine');
+  });
+
+  it('signs in beside another server\'s sign-in, which stays as it was', () => {
+    const other = signedIn({ Id: 'other', ManualAddress: 'https://elsewhere.example.test', LocalAddress: ORIGIN }, 'other');
+    const storage = saved(other);
+    assert.equal(storeSignIn(storage, ORIGIN, { serverId: 'server', userId: 'user', token: 'mine' }), true);
+    assert.equal(jellyfinToken(storage, ORIGIN), 'mine');
+    assert.deepEqual(JSON.parse(storage.items.get('jellyfin_credentials')).Servers[1], other);
+  });
+});

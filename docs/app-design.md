@@ -755,7 +755,9 @@ elsewhere; the files are never proxied to Jellyfin.
   `ServerId` of the login answer), `ManualAddress` (the page's origin), `LastConnectionMode: 2` (manual),
   `DateLastAccessed`, `UserId`, `AccessToken`), merged into what is there: other entries and fields are kept, and an
   older entry for the same address under another server ID is replaced so the app and Jellyfin web cannot pick
-  different sessions. Both then read one session, which is what makes **Play** and `/web/` stay signed in. The risk of
+  different sessions. Both then read one session, which is what makes **Play** and `/web/` stay signed in. The app uses
+  only the entry whose address is the page's own (its `ManualAddress`, which Jellyfin web sets whenever it opens here;
+  the server's own idea of its address counts only in an entry without one), never another server's token. The risk of
   writing another program's format is accepted because the format is what the app already read, has the one required
   field (`Id`) and is read back after writing (a failed write is reported, never assumed); the app still reads Jellyfin
   web's entry written by anyone, so a change to the format shows up as the picker appearing, not as a broken app.

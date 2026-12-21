@@ -4594,6 +4594,15 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     assert.equal(stored.Servers[1].AccessToken, undefined);
   });
 
+  it('never sends the household a sign-in saved for another server: it shows the picker, and leaves that sign-in alone', async (t) => {
+    const app = await signInApp(t);
+    const before = JSON.stringify({ Servers: [{ Id: 'elsewhere', ManualAddress: 'https://elsewhere.example.test', UserId: BOB, AccessToken: 'token-of-another-server' }] });
+    const page = await openApp(t, app, { store: new Map([['jellyfin_credentials', before]]) });
+    await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+    assert.doesNotMatch(JSON.stringify(page.requests), /token-of-another-server/);
+    assert.equal(page.store.get('jellyfin_credentials'), before);
+  });
+
   it('signs in with one tap for a member marked passwordless, as Jellyfin web does', async (t) => {
     const app = await signInApp(t);
     const page = await openApp(t, app, { signedIn: false });
