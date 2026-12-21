@@ -14,7 +14,7 @@ import { DEFAULT_WS_IDLE_TIMEOUT_MS, DEFAULT_WS_UPSTREAM_IDLE_TIMEOUT_MS, type L
 import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-response.js';
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
 import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
-import { AttemptCounter } from './rate-limit.js';
+import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
 import type { JellyfinSession } from './types.js';
@@ -59,6 +59,12 @@ const MAX_LOGIN_NAMES = 10_000;
 const LOGIN_NAME_FAILURES_BEFORE_DELAY = 5;
 const DEFAULT_LOGIN_NAME_DELAY_STEP_MS = 250;
 const DEFAULT_LOGIN_NAME_DELAY_MAX_MS = 5000;
+/** Most sign-ins waiting at once because their name failed often: for one name of a household, and in all. */
+const MAX_WAITING_LOGINS_PER_NAME = 16;
+const MAX_WAITING_LOGINS = 256;
+/** For how long, and how many of, the networks a household's members were seen on are known: sign-ins there never wait. */
+const KNOWN_NETWORK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_KNOWN_NETWORKS = 64;
 /** Most characters of a name kept to count it by. */
 const MAX_LOGIN_NAME_KEY = 256;
 /** Largest answer to a household sign-in read from Jellyfin, in bytes. */
@@ -227,6 +233,9 @@ export class HouseholdGateway {
   /** Failed sign-ins by household and name, and by those and the client: what one has of the other's are its own mistypes. */
   readonly #loginNameFailures = new AttemptCounter({ windowMs: LOGIN_NAME_WINDOW_MS, maxKeys: MAX_LOGIN_NAMES });
   readonly #loginNameClientFailures = new AttemptCounter({ windowMs: LOGIN_NAME_WINDOW_MS, maxKeys: MAX_LOGIN_NAMES });
+  readonly #waitingLogins = new WaitingPlaces({ perKey: MAX_WAITING_LOGINS_PER_NAME, total: MAX_WAITING_LOGINS });
+  /** Where each household's members signed in or used a token on its address. Not kept over a restart: use refills it. */
+  readonly #knownNetworks = new KnownNetworks({ perHousehold: MAX_KNOWN_NETWORKS, ttlMs: KNOWN_NETWORK_TTL_MS });
   readonly #app: HouseholdGatewayOptions['app'];
   readonly #appAssets: HouseholdGatewayOptions['appAssets'];
   readonly #tvAddon: HouseholdGatewayOptions['tvAddon'];
@@ -306,18 +315,20 @@ export class HouseholdGateway {
     if (TOKEN_CHECKED_KINDS.has(decision.kind)) {
       // A token works on a household host only for that household's members: anyone else's, and one Jellyfin does not
       // know, get the same fixed answer, so it tells nothing about the token.
+      const credentials = this.#credentials(request, requestUrl);
       let member: boolean;
       try {
-        member = await this.#tokenIsMember(this.#credentials(request, requestUrl), memberIds);
+        member = await this.#tokenIsMember(credentials, memberIds);
       } catch {
         writeJson(response, 502, { error: 'jellyfin_unavailable' });
         return;
       }
       if (!member) {
-        if (scope.deviceBound) await this.#countKidsRefusal(this.#credentials(request, requestUrl), householdMemberIds, 'token');
+        if (scope.deviceBound) await this.#countKidsRefusal(credentials, householdMemberIds, 'token');
         writeJson(response, 401, NOT_A_MEMBER);
         return;
       }
+      if (carriesToken(credentials)) this.#knownNetworks.add(householdId, clientNetwork(this.#clientAddress(request)));
     }
     switch (decision.kind) {
       case 'app':
@@ -744,14 +755,37 @@ export class HouseholdGateway {
 
   /**
    * How long a sign-in for a name waits before it is looked up: nothing until the name has failed often from other
-   * clients, then twice as long with each further failure, up to #loginNameDelayMaxMs. It never refuses, so guessing a
-   * member's password from many addresses cannot lock them out, and a client's own failures (a household's mistypes, which
-   * its own allowance bounds) never slow it down.
+   * clients, then twice as long with each further failure, up to #loginNameDelayMaxMs. A client's own failures (a
+   * household's mistypes, which its own allowance bounds) never slow it down. Nor does anything where a member of the
+   * household was seen lately (#knownNetworks), so guessing a member's password from many addresses, which can take every
+   * place to wait (#waitingLogins), neither slows them down at home nor locks them out there.
    */
   #loginNameDelayMs(nameKey: string, nameClientKey: string): number {
     const failures = this.#loginNameFailures.attempts(nameKey) - this.#loginNameClientFailures.attempts(nameClientKey);
     if (failures < LOGIN_NAME_FAILURES_BEFORE_DELAY) return 0;
     return Math.min(this.#loginNameDelayMaxMs, this.#loginNameDelayStepMs * 2 ** Math.min(failures - LOGIN_NAME_FAILURES_BEFORE_DELAY, 30));
+  }
+
+  /**
+   * Waits `ms` in one of the name's places (see #waitingLogins), given back when the wait ends or the client leaves:
+   * `waited`, `full` when there was no place, or `left`. Nothing is asked of Jellyfin meanwhile.
+   */
+  async #waitToSignIn(response: ServerResponse, nameKey: string, ms: number): Promise<'waited' | 'full' | 'left'> {
+    if (response.destroyed) return 'left';
+    const leave = this.#waitingLogins.take(nameKey);
+    if (!leave) return 'full';
+    const gone = new AbortController();
+    const onClose = () => gone.abort();
+    response.once('close', onClose);
+    try {
+      await delay(ms, undefined, { signal: gone.signal });
+      return 'waited';
+    } catch {
+      return 'left';
+    } finally {
+      response.off('close', onClose);
+      leave();
+    }
   }
 
   /**
@@ -817,7 +851,8 @@ export class HouseholdGateway {
    *   success, whatever its status.
    *
    * A name that has failed often from other clients waits first (see #loginNameDelayMs), a member's or not, on top of
-   * that least time, so the wait tells nothing either.
+   * that least time, so the wait tells nothing either. When too many wait already, it is refused at once, uncounted for
+   * the name (429, again a member's or not); a client that leaves while it waits is not signed in at all.
    */
   async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, householdId: string, memberIds: string[], scope: KidsScope): Promise<void> {
     const client = clientNetwork(this.#clientAddress(request));
@@ -846,8 +881,15 @@ export class HouseholdGateway {
       this.#loginNameClientFailures.increment(nameClientKey);
       return fail(401, 'invalid_credentials');
     };
-    nameDelay = this.#loginNameDelayMs(nameKey, nameClientKey);
-    if (nameDelay > 0) await delay(nameDelay);
+    nameDelay = this.#knownNetworks.has(householdId, client) ? 0 : this.#loginNameDelayMs(nameKey, nameClientKey);
+    if (nameDelay > 0) {
+      const outcome = await this.#waitToSignIn(response, nameKey, nameDelay);
+      if (outcome === 'left') return;
+      if (outcome === 'full') {
+        writeJson(response, 429, { error: 'too_many_login_attempts' }, { 'Retry-After': String(Math.ceil(nameDelay / 1000)) });
+        return;
+      }
+    }
     let member: { Id: string; Name: string } | undefined;
     try {
       member = await this.#householdMember(memberIds, credentials.Username);
@@ -872,6 +914,7 @@ export class HouseholdGateway {
       if (signedIn?.userId.toLowerCase() === member.Id.toLowerCase()) {
         this.#loginNameFailures.delete(nameKey);
         this.#loginNameClientFailures.delete(nameClientKey);
+        this.#knownNetworks.add(householdId, client);
         // After the password was right, so nobody else can cause it or learn from how long it takes.
         if (!await this.#isProtected(member)) {
           await this.#revoke(signedIn.token);

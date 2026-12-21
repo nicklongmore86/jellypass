@@ -93,7 +93,12 @@ take any address there). That is far more than a family signing in on every TV
 at once needs. Wrong passwords for one name from *other* clients never lock it
 out: past five in 15 minutes, sign-ins for that name on that household's address
 wait first, longer with each failure and at most five seconds, then the right
-password works as usual. A household's own mistypes never slow it down.
+password works as usual. A household's own mistypes never slow it down, and
+nothing slows sign-ins from a network where one of its members signed in or used
+JellyPass in the last 30 days (the 64 most recent, forgotten when JellyPass
+restarts and learned again from the first TV that calls). At most 16 sign-ins
+wait for one name, and 256 in all; while those places are taken, a sign-in for
+such a name from any other network gets the same `429`, with `Retry-After`.
 
 Quick Connect is never offered on a household hostname, whatever Jellyfin's
 own setting: it signs in whoever authorizes the code, without the membership

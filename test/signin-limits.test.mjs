@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { describe, it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { WebAuth } from '../dist/auth.js';
 import { clientNetwork, normaliseIp } from '../dist/client-ip.js';
+import { KnownNetworks, WaitingPlaces } from '../dist/rate-limit.js';
 import { makeServers } from '../dist/server.js';
-import { ALICE, ANN, BOB, HOST_A, HOST_B, post, startApp, world } from './support/household-app.mjs';
+import { ALICE, ANN, authorization, BOB, HOST_A, HOST_B, post, startApp, world } from './support/household-app.mjs';
 
 const AUTHORIZATION = 'MediaBrowser Client="Jellyfin Web", Device="TV", DeviceId="signin-limits", Version="10.11.3"';
 const passwords = { [ALICE]: 'alice-pass', [ANN]: 'ann-pass', [BOB]: 'bob-pass' };
@@ -121,5 +123,122 @@ describe('repeated failures for one member\'s name', { timeout: 60_000 }, () => 
       // The least time of a refusal is added to the wait, not hidden by it: it still covers what Jellyfin was asked.
       assert.ok(ms >= 1345 && ms < 1650, `${name}: ${ms} ms`);
     }
+  });
+});
+
+describe('sign-ins waiting because a name failed often', { timeout: 60_000 }, () => {
+  const PLACES = 16;
+  const WAIT = 1500;
+  const gateway = { loginNameDelayStepMs: WAIT, loginNameDelayMaxMs: WAIT };
+  /** Outsiders' failures for Alice's name, enough for the next one to wait. */
+  const slowDown = async (attempt, name = 'Alice') => { for (let index = 0; index < 5; index += 1) await attempt(`198.51.100.${index}`, name, 'wrong'); };
+  /** A sign-in whose client can leave: `leave()`. */
+  const opened = (app, client, Username = 'Alice', Pw = 'wrong') => {
+    const request = httpRequest({
+      host: '127.0.0.1', port: app.port, method: 'POST', path: '/Users/AuthenticateByName', agent: false,
+      headers: { Host: HOST_A, 'Content-Type': 'application/json', Authorization: AUTHORIZATION, 'X-Forwarded-For': client },
+    });
+    request.on('error', () => {});
+    request.end(JSON.stringify({ Username, Pw }));
+    return { leave: () => request.destroy() };
+  };
+  const until = async (check) => { while (!check()) await delay(5); };
+
+  it('are bounded for one name, without keeping the household out or asking Jellyfin meanwhile', async (t) => {
+    const { app, attempt } = await signInApp(t, gateway);
+    assert.equal((await attempt('203.0.113.60', 'Alice', 'alice-pass')).status, 200);
+    // A TV of the household that signed in long ago: its requests say as much.
+    const used = await app.get('/Users/Me', { Host: HOST_A, Authorization: authorization(ANN), 'X-Forwarded-For': '203.0.113.61' });
+    assert.equal(used.status, 200);
+    await slowDown(attempt);
+    const asked = app.jellyfin.signInAttempts.length;
+    const outsiders = Array.from({ length: PLACES + 10 }, (_, index) => attempt(`192.0.2.${index}`, 'Alice', 'wrong'));
+    await delay(300);
+    assert.equal(app.jellyfin.signInAttempts.length, asked);
+    for (const [client, name, password] of [['203.0.113.60', 'Alice', 'alice-pass'], ['203.0.113.61', 'Alice', 'alice-pass'], ['203.0.113.60', 'Ann', 'ann-pass']]) {
+      const member = await attempt(client, name, password);
+      assert.equal(member.status, 200, client);
+      assert.ok(member.ms < 500, `${client}: ${member.ms} ms`);
+    }
+    const answers = await Promise.all(outsiders);
+    const refused = answers.filter((answer) => answer.status === 429);
+    assert.equal(refused.length, 10);
+    for (const { text, ms } of refused) {
+      assert.equal(text, '{"error":"too_many_login_attempts"}');
+      assert.ok(ms < 1000, `refused after ${ms} ms`);
+    }
+    assert.equal(answers.filter((answer) => answer.status === 401 && answer.ms >= WAIT - 5).length, PLACES);
+    // Their places are free again.
+    assert.equal((await attempt('192.0.2.200', 'Alice', 'wrong')).status, 401);
+  });
+
+  it('are refused alike whether or not the name is a member\'s', async (t) => {
+    const { attempt } = await signInApp(t, gateway);
+    for (const name of ['nobody', 'Bob']) {
+      await slowDown(attempt, name);
+      const answers = await Promise.all(Array.from({ length: PLACES + 2 }, (_, index) => attempt(`192.0.2.${index}`, name, 'wrong')));
+      assert.deepEqual(answers.map((answer) => answer.status).sort(), [...Array(PLACES).fill(401), 429, 429], name);
+    }
+  });
+
+  it('give up their place at once when their client leaves, and never reach Jellyfin', async (t) => {
+    const { app, attempt } = await signInApp(t, gateway);
+    await slowDown(attempt);
+    const asked = app.jellyfin.signInAttempts.length;
+    const waiting = Array.from({ length: PLACES }, (_, index) => opened(app, `192.0.2.${index}`));
+    await delay(300);
+    assert.equal((await attempt('192.0.2.100', 'Alice', 'wrong')).status, 429);
+    for (const client of waiting) client.leave();
+    await delay(100);
+    const next = await attempt('192.0.2.101', 'Alice', 'alice-pass');
+    assert.equal(next.status, 200);
+    assert.ok(next.ms >= WAIT - 5);
+    assert.equal(app.jellyfin.signInAttempts.length, asked + 1);
+  });
+
+  it('still count an attempt sent to Jellyfin whose client left', async (t) => {
+    const { app, attempt } = await signInApp(t, { ...gateway, loginTimeoutMs: 200 });
+    app.jellyfin.state.signInHangs = true;
+    for (let index = 0; index < 5; index += 1) {
+      const sent = app.jellyfin.signInAttempts.length;
+      const client = opened(app, `198.51.100.${index}`);
+      await until(() => app.jellyfin.signInAttempts.length > sent);
+      client.leave();
+    }
+    await delay(500);
+    app.jellyfin.state.signInHangs = false;
+    assert.ok((await attempt('192.0.2.1', 'Alice', 'wrong')).ms >= WAIT - 5);
+  });
+
+  it('are bounded in all, too', () => {
+    const places = new WaitingPlaces({ perKey: 2, total: 3 });
+    const first = places.take('a');
+    assert.ok(first && places.take('a'));
+    assert.equal(places.take('a'), undefined);
+    assert.ok(places.take('b'));
+    assert.equal(places.take('c'), undefined);
+    first();
+    first();
+    assert.equal(places.size, 2);
+    assert.ok(places.take('c'));
+    assert.equal(places.take('a'), undefined);
+  });
+});
+
+describe('the networks a household is known on', () => {
+  it('are remembered for a while, a bounded number for each household', () => {
+    let now = 0;
+    const networks = new KnownNetworks({ perHousehold: 2, ttlMs: 100, now: () => now });
+    networks.add('grove', 'home');
+    networks.add('mill', 'theirs');
+    assert.deepEqual([networks.has('grove', 'home'), networks.has('grove', 'theirs'), networks.has('constructor', 'home')], [true, false, false]);
+    networks.add('grove', 'away');
+    networks.add('grove', 'home');
+    // The one used longest ago goes first, and another household's never.
+    networks.add('grove', 'phone');
+    assert.deepEqual(['home', 'away', 'phone'].map((network) => networks.has('grove', network)), [true, false, true]);
+    assert.equal(networks.has('mill', 'theirs'), true);
+    now = 100;
+    assert.equal(networks.has('grove', 'home'), false);
   });
 });
