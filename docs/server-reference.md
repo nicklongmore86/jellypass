@@ -772,6 +772,15 @@ name from anywhere never lock it out: past
 five in 15 minutes its sign-ins wait longer (up to five seconds) before
 Jellyfin is asked, and the right password still signs in.
 
+Each sign-in writes one `administrator sign-in` line to the log, with its
+`outcome` (`signed_in`, `refused`, `limited` or `unavailable`, when Jellyfin did
+not answer) and the `client` address. Only a sign-in that worked names the
+administrator: a name that did not is never logged, as people type passwords
+into that field. An address writes at most a few lines of each kind in five
+minutes, and all together at most 60 failures a minute; how many more there
+were is logged afterwards (`notLogged`). Without `TRUSTED_PROXIES`, `client` is
+your reverse proxy.
+
 Browser-session requests that change anything must come from the admin page
 itself (`Sec-Fetch-Site: same-origin`, or an `Origin` naming the admin host),
 and request bodies must be `Content-Type: application/json`. One from anywhere

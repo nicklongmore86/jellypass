@@ -123,3 +123,58 @@ describe('administrator sign-in limit with attempts at once', { timeout: 20_000 
     await Promise.all(flood);
   });
 });
+
+describe('administrator sign-in log', { timeout: 20_000 }, () => {
+  const jellyfin = { authenticateAdministrator: async (username, password) => (password === 'right-password' ? ADMIN : null) };
+
+  it('says who signed in and from where, and that a sign-in was refused, without the name typed or any secret', async (t) => {
+    const webAuth = new WebAuth(jellyfin, { loginFailureDelayMs: 0, nameDelayMaxMs: 0 });
+    let token;
+    const { text, entries } = await logged(t, async () => {
+      ({ token } = await webAuth.login('admin', 'right-password', '203.0.113.9'));
+      await webAuth.login('hunter2-typed-as-a-name', 'wrong-password', '203.0.113.10');
+    });
+    assert.deepEqual(entries, [
+      { level: 'info', message: 'administrator sign-in', outcome: 'signed_in', client: '203.0.113.9', username: 'Admin' },
+      { level: 'warn', message: 'administrator sign-in', outcome: 'refused', client: '203.0.113.10' },
+    ]);
+    for (const secret of [token, 'right-password', 'wrong-password', 'hunter2']) assert.ok(!text.includes(secret), secret);
+  });
+
+  it('says once that an address is limited, and names a failure at Jellyfin without its text', async (t) => {
+    let fail = false;
+    const webAuth = new WebAuth({
+      authenticateAdministrator: async () => {
+        if (fail) throw new JellyfinError('Jellyfin POST /Users/AuthenticateByName returned 500: typed-name echoed back', 500);
+        return null;
+      },
+    }, { loginFailureDelayMs: 0, nameDelayMaxMs: 0, now: () => 0 });
+    const { text, entries } = await logged(t, async () => {
+      for (let index = 0; index < 8; index += 1) await webAuth.login('admin', 'wrong', '203.0.113.9');
+      for (let index = 0; index < 30; index += 1) await webAuth.login('admin', 'wrong', '203.0.113.9').catch(() => {});
+      fail = true;
+      for (let index = 0; index < 30; index += 1) await webAuth.login('typed-name', 'x', '203.0.113.10');
+    });
+    const count = (outcome) => entries.filter((entry) => entry.outcome === outcome).length;
+    assert.deepEqual([count('refused'), count('limited')], [8, 1]);
+    assert.ok(count('unavailable') >= 1 && count('unavailable') <= 3, String(count('unavailable')));
+    assert.deepEqual(entries.find((entry) => entry.outcome === 'unavailable'), { level: 'error', message: 'administrator sign-in', outcome: 'unavailable', client: '203.0.113.10', status: 500 });
+    assert.ok(!text.includes('typed-name'));
+  });
+
+  it('writes a bounded number of lines whatever the number of addresses, and later says how many it left out', async (t) => {
+    const clock = { now: 0 };
+    const webAuth = new WebAuth(jellyfin, { loginFailureDelayMs: 0, nameDelayMaxMs: 0, now: () => clock.now });
+    const { entries } = await logged(t, async () => {
+      for (let index = 0; index < 500; index += 1) await webAuth.login('admin', 'wrong', `2001:db8::${index.toString(16)}`);
+      // A sign-in that worked is still logged in the middle of a flood.
+      await webAuth.login('admin', 'right-password', '203.0.113.9');
+      clock.now += MINUTE;
+      await webAuth.login('admin', 'wrong', '203.0.113.10');
+    });
+    assert.ok(entries.length <= 65, String(entries.length));
+    assert.equal(entries.filter((entry) => entry.outcome === 'signed_in').length, 1);
+    const left = entries.find((entry) => entry.notLogged !== undefined);
+    assert.equal(left.notLogged + entries.filter((entry) => entry.outcome === 'refused').length, 501);
+  });
+});
