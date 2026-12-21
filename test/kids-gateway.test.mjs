@@ -10,6 +10,8 @@ import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { createApi, createSignInApi } from '../dist/app-js/api.js';
+import { knownDeviceIds } from '../dist/app-js/session.js';
 import { JellyfinClient } from '../dist/jellyfin.js';
 import { KIDS_ADMINISTRATORS_FAILURE_TTL_MS, KIDS_ADMINISTRATORS_TTL_MS, KidsAdmin } from '../dist/kids-admin.js';
 import { deviceHash, kidsScope, requestDeviceIds } from '../dist/kids-scope.js';
@@ -522,6 +524,74 @@ describe('Kids mode on a household host', { timeout: 60_000 }, () => {
       }
       assert.equal(await metric(app, 'app_get_this'), 1, 'nothing more was refused');
     });
+  });
+
+  describe('JellyPass\'s own apps on the bound device', () => {
+    /** The web app as compiled, in a browser with this storage, on grove's address. */
+    const webApp = (app, items) => {
+      const storage = { getItem: (key) => items.get(key) ?? null };
+      const fetch = async (pathname, init) => {
+        const answer = await get(app.port, pathname, { Host: HOST_A, ...init.headers }, { method: init.method, body: init.body });
+        return new Response(answer.body, { status: answer.status });
+      };
+      const deviceIds = () => knownDeviceIds(storage);
+      return {
+        api: (token) => createApi({ fetch, token: () => token, deviceIds }),
+        signInApi: createSignInApi({ fetch, deviceId: () => items.get('jellypass_device_id'), deviceIds, deviceName: 'iPad' }),
+      };
+    };
+    const kind = (promise) => promise.then(() => 'ok', (error) => error.kind);
+
+    it('refuse a grown-up\'s token left there, whichever of the browser\'s two device IDs was bound, and keep a kids profile\'s', async (t) => {
+      const { app } = await boundApp(t);
+      const own = 'jellypass-00000000-0000-4000-8000-000000000001';
+      const browsers = {
+        'Jellyfin web\'s, signed in there': [['_deviceId2', KIDS_TV]],
+        'Jellyfin web\'s, with the app signed in too': [['jellypass_device_id', own], ['_deviceId2', KIDS_TV]],
+        'the app\'s own': [['jellypass_device_id', KIDS_TV], ['_deviceId2', OTHER_DEVICE]],
+      };
+      for (const [label, items] of Object.entries(browsers)) {
+        const { api } = webApp(app, new Map(items));
+        assert.equal(await kind(api('token-alice').me()), 'unauthorized', label);
+        assert.deepEqual((await api('token-ann').me()).kids, { profile: true, device: true }, label);
+      }
+      const elsewhere = webApp(app, new Map([['jellypass_device_id', own], ['_deviceId2', OTHER_DEVICE]]));
+      assert.equal((await elsewhere.api('token-alice').me()).kids.device, false);
+      await setKids(app, false);
+      assert.equal(await kind(webApp(app, new Map(browsers['the app\'s own'])).api('token-alice').me()), 'ok');
+    });
+
+    it('refuse a grown-up\'s sign-in there, instead of giving a token no call takes', async (t) => {
+      const { app } = await boundApp(t);
+      const { signInApi } = webApp(app, new Map([['jellypass_device_id', 'jellypass-00000000-0000-4000-8000-000000000001'], ['_deviceId2', KIDS_TV]]));
+      assert.equal(await kind(signInApi.signIn('Alice', 'alice-pass')), 'invalid');
+      assert.equal(await kind(signInApi.signIn('Ann', 'ann-pass')), 'ok');
+    });
+
+    it('go on working with no device ID, as released apps send none: the token alone is judged', async (t) => {
+      const { app } = await boundApp(t);
+      const { api } = webApp(app, new Map());
+      assert.deepEqual((await api('token-alice').me()).kids, { profile: false, device: false });
+      assert.deepEqual((await api('token-ann').me()).kids, { profile: true, device: false });
+    });
+
+    it('read the device ID beside a token alone, as the phone and TV apps send it', async (t) => {
+      const { app } = await boundApp(t);
+      const call = (Authorization, extra = {}) => get(app.port, `${APP}/me`, { Host: HOST_A, Authorization, ...extra });
+      assert.equal((await call(`MediaBrowser Token="token-alice", DeviceId="${KIDS_TV}"`)).status, 401);
+      assert.equal((await call('MediaBrowser Token="token-alice"', { 'X-Emby-Device-Id': KIDS_TV })).status, 401);
+      assert.equal((await call(`MediaBrowser Token="token-alice", DeviceId="${OTHER_DEVICE}"`)).status, 200);
+    });
+  });
+
+  it('keeps a recent device\'s name, app and version when its last call gave only its ID', async (t) => {
+    const { app } = await boundApp(t);
+    const phone = async () => (await admin(app, 'GET', '/v1/groups/grove/kids/recent-devices')).json().devices.find((device) => device.lastUserName === 'Alice' && device.appVersion === '1.6.1');
+    const before = await phone();
+    assert.deepEqual([before.client, before.deviceName, before.seenHere], ['Jellyfin iOS', 'Parent phone', false]);
+    assert.equal((await get(app.port, `${APP}/me`, { Host: HOST_A, Authorization: `MediaBrowser Token="token-alice", DeviceId="${OTHER_DEVICE}"` })).status, 200);
+    const after = await phone();
+    assert.deepEqual([after?.client, after?.deviceName, after?.seenHere], ['Jellyfin iOS', 'Parent phone', true]);
   });
 
   describe('WebSocket /socket', () => {

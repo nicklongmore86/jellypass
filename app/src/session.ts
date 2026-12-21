@@ -6,8 +6,13 @@
  */
 const CREDENTIALS_KEY = 'jellyfin_credentials';
 const DEVICE_ID_KEY = 'jellypass_device_id';
+/** Where Jellyfin web keeps its own device ID for this browser; only ever read here. */
+const JELLYFIN_WEB_DEVICE = '_deviceId2';
+/** The longest device ID passed on: Jellyfin web's is the browser's description and a time, in base64. */
+const MAX_DEVICE_ID_LENGTH = 1024;
 /** Jellyfin web's ConnectionMode.Manual: the server is reached at the address that was typed or, here, the page's own. */
 const CONNECTION_MODE_MANUAL = 2;
+const OWN_DEVICE_ID = /^[A-Za-z0-9-]{16,80}$/;
 const ADDRESS_KEYS = ['ManualAddress', 'LocalAddress', 'RemoteAddress'] as const;
 
 /** A sign-in as Jellyfin's AuthenticateByName reports it. */
@@ -87,7 +92,7 @@ export function clearSignIn(storage: Pick<Storage, 'getItem' | 'setItem'>, origi
 export function deviceId(storage: Pick<Storage, 'getItem' | 'setItem'>, random: () => string = randomId): string {
   try {
     const stored = storage.getItem(DEVICE_ID_KEY);
-    if (stored && /^[A-Za-z0-9-]{16,80}$/.test(stored)) return stored;
+    if (stored && OWN_DEVICE_ID.test(stored)) return stored;
   } catch {
     // Unreadable storage: a fresh ID for this page is still a valid one.
   }
@@ -98,6 +103,21 @@ export function deviceId(storage: Pick<Storage, 'getItem' | 'setItem'>, random: 
     // Not kept: the next page makes another, which Jellyfin simply sees as another device.
   }
   return fresh;
+}
+
+/**
+ * The device IDs this browser has, for the server to know the device by: the app's own first, once a sign-in has made
+ * it, then Jellyfin web's. The token may be from either's sign-in, and a household can have bound either to Kids mode.
+ * Nothing is made or stored here, so a browser with neither sends none.
+ */
+export function knownDeviceIds(storage: Pick<Storage, 'getItem'>): string[] {
+  try {
+    const own = storage.getItem(DEVICE_ID_KEY);
+    const web = storage.getItem(JELLYFIN_WEB_DEVICE);
+    return [...(own && OWN_DEVICE_ID.test(own) ? [own] : []), ...(web && web.length <= MAX_DEVICE_ID_LENGTH ? [web] : [])];
+  } catch {
+    return [];
+  }
 }
 
 function randomId(): string {

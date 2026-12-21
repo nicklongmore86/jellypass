@@ -141,7 +141,7 @@ unchanged, untested against that version's page.
     `min()`/`max()`/`clamp()`. Spacing is margins, a poster is a `padding-top: 150%` box, and focus is `:focus`.
 - **Jellyfin web coupling** is all in `tv/src/jellyfin-web.ts`, which is the file to check on a Jellyfin web upgrade,
   apart from the search requests' addresses and limits, in `tv/src/search-cap.ts` ("The search cap"):
-  - `window.ApiClient` (`accessToken()`, `serverAddress()`, `getCurrentUserId()`);
+  - `window.ApiClient` (`accessToken()`, `serverAddress()`, `getCurrentUserId()`, `deviceId()`);
   - the `viewshow` event that each page dispatches (and which bubbles) as it is shown (the Search row listens for its page's);
   - the class names the Search row borrows: `verticalSection` and the section heading's classes, so it lines up with
     Jellyfin's own rows, `focuscontainer-x`, and its card markup as `cardBuilder` writes it (`card overflowPortraitCard
@@ -688,8 +688,10 @@ replacement is in the test suite on a reconciliation-like fixture.
   web's `ApiClient.serverAddress()` is that same origin. So a token Jellyfin web holds for one server is only ever sent
   to that server. On LG and in browsers the origin is the household host the page came from. In the later Samsung app
   it is the household host the loader fetched the script from, the same one the member signed in to.
-- **How.** `Authorization: MediaBrowser Token="<token>"` and `Accept: application/json`, `credentials: 'omit'`, no
-  cookie, no token in a URL, no other header. That is the native-client contract, and it is what a CORS request from
+- **How.** `Authorization: MediaBrowser Token="<token>", DeviceId="<Jellyfin web's own>"` and `Accept: application/json`,
+  `credentials: 'omit'`, no cookie, no token in a URL, no other header. The device ID is `ApiClient.deviceId()`, the one a
+  Kids mode binding names, so a TV bound to it is held to the kids profiles here as in Jellyfin web; without that
+  function the call goes without it. That is the native-client contract, and it is what a CORS request from
   another origin needs: the Samsung app's page is another origin (`file://`), and the household host allows exactly
   that origin, `Authorization` and `Content-Type`, with no credentials (see "The Samsung app").
 - **The token** is read from `ApiClient.accessToken()` for each request and passed only to that request's header. It is

@@ -639,7 +639,11 @@ server by months still works.
   Client="<app name>", Device="<device model>", DeviceId="<random, generated once, kept on the device>",
   Version="<app version>"`. All four fields are required and non-empty, or the gateway answers `400`. The password is
   only ever in that one request body. The answer's `AccessToken`, `User.Id` and `ServerId` are what the client keeps.
-- **Every API call** sends the token as `Authorization: MediaBrowser Token="<token>"` and nothing else that identifies
+- **Every API call** sends the token, and the sign-in's device ID beside it, as `Authorization: MediaBrowser
+  Token="<token>", DeviceId="<the same as at sign-in>"`. The device ID is what lets the server hold a device bound to Kids
+  mode to its kids profiles; the server also accepts a call without one, judged by its token alone, as clients released before
+  this was asked send none (the mobile app up to 1.6.1, the web app and TV add-on up to 4.9.0). It is what the client says of itself, not proof of the
+  device: nothing may rely on it as a strong control. Nothing else identifies
   the caller: no cookie (the API sets and reads none), no `api_key` or other token in a URL (the API accepts one, for
   Jellyfin web's sake, but a URL ends up in logs), and no reliance on `Origin`, `Referer` or `Sec-Fetch-*` (the API
   checks none). `Accept: application/json`; a `POST` sends `Content-Type: application/json`. **CORS stays off**: the API
@@ -762,7 +766,11 @@ elsewhere; the files are never proxied to Jellyfin.
   field (`Id`) and is read back after writing (a failed write is reported, never assumed); the app still reads Jellyfin
   web's entry written by anyone, so a change to the format shows up as the picker appearing, not as a broken app.
   Beyond that it stores one random device ID (`jellypass_device_id`), deliberately not Jellyfin web's `_deviceId2`, so
-  Jellyfin never treats the app's sign-in as a re-login of the web client's device. *Sign-out* (the **Sign out** button in the Account tab's member card, not the header) calls
+  Jellyfin never treats the app's sign-in as a re-login of the web client's device. Every API call names the browser by
+  these IDs, so a browser bound to Kids mode is known in the app too: the app's own in `Authorization` (`DeviceId`, beside
+  the token) and Jellyfin web's, which the app only reads, in `X-Emby-Device-Id`; a sign-in sends both as well. With only one
+  of them (Jellyfin web did the signing in) that one is in `Authorization`, and with neither the call names no device.
+  *Sign-out* (the **Sign out** button in the Account tab's member card, not the header) calls
   `POST /Sessions/Logout` with the token (best effort, five seconds), then removes `UserId` and `AccessToken` from the
   server entries, as Jellyfin web's own sign-out does. As the session is shared, **it signs Jellyfin web out too**. The
   sign-out passes through the household host, so the app API forgets the token at once (see Identity above): its next

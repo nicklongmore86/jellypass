@@ -2,7 +2,7 @@
 // sign-in is this household's. The page around it is tested in test/app-pwa.test.mjs.
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { jellyfinToken, storeSignIn } from '../dist/app-js/session.js';
+import { deviceId, jellyfinToken, knownDeviceIds, storeSignIn } from '../dist/app-js/session.js';
 
 const ORIGIN = 'https://grove.example.test';
 const storageOf = (initial = {}) => {
@@ -46,5 +46,25 @@ describe('which saved sign-in the app uses', () => {
     assert.equal(storeSignIn(storage, ORIGIN, { serverId: 'server', userId: 'user', token: 'mine' }), true);
     assert.equal(jellyfinToken(storage, ORIGIN), 'mine');
     assert.deepEqual(JSON.parse(storage.items.get('jellyfin_credentials')).Servers[1], other);
+  });
+});
+
+describe('the device IDs the app names this browser by', () => {
+  it('are its own, once it has signed in, and Jellyfin web\'s, which it only reads', () => {
+    const storage = storageOf();
+    assert.deepEqual(knownDeviceIds(storage), [], 'none is made for a call: only a sign-in makes one');
+    assert.equal(storage.items.size, 0);
+    storage.setItem('_deviceId2', 'TW96aWxsYS81LjA/fDE3+w11');
+    assert.deepEqual(knownDeviceIds(storage), ['TW96aWxsYS81LjA/fDE3+w11']);
+    const own = deviceId(storage);
+    assert.deepEqual(knownDeviceIds(storage), [own, 'TW96aWxsYS81LjA/fDE3+w11']);
+    assert.deepEqual(knownDeviceIds(storage), [own, 'TW96aWxsYS81LjA/fDE3+w11'], 'the same every time');
+    assert.equal(storage.items.size, 2);
+  });
+
+  it('are left out when storage has nothing usable or can\'t be read', () => {
+    assert.deepEqual(knownDeviceIds(storageOf({ _deviceId2: '', jellypass_device_id: 'short' })), []);
+    assert.deepEqual(knownDeviceIds(storageOf({ _deviceId2: 'x'.repeat(5000) })), []);
+    assert.deepEqual(knownDeviceIds({ getItem() { throw new Error('blocked'); } }), []);
   });
 });

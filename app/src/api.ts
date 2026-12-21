@@ -51,6 +51,8 @@ export interface ApiOptions {
   fetch: typeof fetch;
   /** The Jellyfin access token, read for each call. */
   token: () => string | undefined;
+  /** The device IDs this browser has (session.ts), read for each call; without it a call names no device. */
+  deviceIds?: () => string[];
   /** The titles this member asked for in this page's life; shown as requested while the server catches up. */
   asked?: Asked;
   /** The titles My requests has named in this sign-in; forgotten with the overlay. */
@@ -151,13 +153,15 @@ export function createApi(options: ApiOptions): Api {
     const at = epoch;
     const ended = () => init.guarded === true && session() !== at;
     if (!token) throw new ApiError('unauthorized');
+    const [device, otherDevice] = options.deviceIds?.() ?? [];
     let response: Response;
     try {
       response = await options.fetch(`${API_PREFIX}${path}`, {
         method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
         headers: {
           Accept: 'application/json',
-          Authorization: `MediaBrowser Token="${encodeURIComponent(token).replace(/"/g, '%22')}"`,
+          Authorization: `MediaBrowser Token="${encodeURIComponent(token).replace(/"/g, '%22')}"${device ? `, DeviceId="${encodeURIComponent(device)}"` : ''}`,
+          ...otherDeviceHeader(otherDevice),
           ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
         },
         ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
@@ -319,6 +323,8 @@ export interface SignInResult {
 export interface SignInApiOptions {
   fetch: typeof fetch;
   deviceId: () => string;
+  /** The device IDs this browser has (session.ts): one besides `deviceId` is sent with a sign-in too. */
+  deviceIds?: () => string[];
   /** A short device name for Jellyfin's device list (letters and digits only). */
   deviceName: string;
 }
@@ -336,6 +342,11 @@ const CLIENT_VERSION = '1.0';
 const SIGN_OUT_TIMEOUT_MS = 5000;
 const MAX_PROFILES = 200;
 const MAX_NAME_LENGTH = 256;
+
+/** Names the browser by a second device ID, beside the one in `Authorization`: the server looks at both. */
+function otherDeviceHeader(deviceId: string | undefined): Record<string, string> {
+  return deviceId ? { 'X-Emby-Device-Id': encodeURIComponent(deviceId) } : {};
+}
 
 function signInKind(status: number): SignInErrorKind {
   if (status === 401 || status === 403) return 'invalid';
@@ -384,15 +395,22 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
     },
 
     async signIn(username, password, signal) {
+      const deviceId = options.deviceId();
       const header = [
         `Client="${CLIENT_NAME}"`,
         `Device="${options.deviceName}"`,
-        `DeviceId="${options.deviceId()}"`,
+        `DeviceId="${deviceId}"`,
         `Version="${CLIENT_VERSION}"`,
       ].join(', ');
       const response = await call('/Users/AuthenticateByName', {
         method: 'POST',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `MediaBrowser ${header}` },
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Authorization: `MediaBrowser ${header}`,
+          // As on every call after it, so no one is signed in with a token those calls would then be refused.
+          ...otherDeviceHeader(options.deviceIds?.().find((id) => id !== deviceId)),
+        },
         body: JSON.stringify({ Username: username, Pw: password }),
       }, signal);
       if (!response.ok) {

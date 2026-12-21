@@ -10,6 +10,7 @@ interface ApiClientLike {
   accessToken?: () => unknown;
   serverAddress?: () => unknown;
   getCurrentUserId?: () => unknown;
+  deviceId?: () => unknown;
 }
 
 /** Who is signed in to Jellyfin web, and where: read afresh for every use, never kept. */
@@ -39,6 +40,23 @@ export function currentSession(scope: { ApiClient?: unknown }): Session | undefi
     return { origin: new URL(address).origin, token, userId };
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * `init` with Jellyfin web's own device ID (`ApiClient.deviceId()`) beside the token in its `Authorization`, so the server
+ * can tell which device the call is from, as it can for Jellyfin web's own calls. In that header rather than one of its
+ * own, because the Samsung app may send no other (docs/tv-addon.md, "The Samsung app"). As it was when there is none.
+ */
+export function withDeviceId(scope: { ApiClient?: unknown }, init: RequestInit): RequestInit {
+  try {
+    const client = scope.ApiClient as ApiClientLike | undefined;
+    const deviceId = client && typeof client.deviceId === 'function' ? client.deviceId() : undefined;
+    const headers = init.headers as Record<string, string> | undefined;
+    if (typeof deviceId !== 'string' || !deviceId || !headers || !headers['Authorization']) return init;
+    return { ...init, headers: { ...headers, Authorization: `${headers['Authorization']}, DeviceId="${encodeURIComponent(deviceId)}"` } };
+  } catch {
+    return init;
   }
 }
 

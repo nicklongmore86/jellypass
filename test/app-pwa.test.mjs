@@ -4550,10 +4550,10 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
       Id: 'server', ManualAddress: page.location.origin, LastConnectionMode: 2, DateLastAccessed: 'number', UserId: ALICE, AccessToken: token,
     });
     assert.ok(Math.abs(server.DateLastAccessed - Date.now()) < 60_000);
-    // The app then calls /me and the lists with that token, and with nothing else.
+    // The app then calls /me and the lists with that token and the device ID it signed in with, and with nothing else.
     const calls = page.requests.slice(requests + 1).filter((request) => request.url.startsWith('/jellypass/app/v1/'));
     assert.ok(calls.length >= 5);
-    for (const { init } of calls) assert.equal(init.headers.Authorization, `MediaBrowser Token="${token}"`);
+    for (const { init } of calls) assert.equal(init.headers.Authorization, `MediaBrowser Token="${token}", DeviceId="${deviceId}"`);
     // The password is never in a URL, the page, storage (beyond the credentials above) or another request body.
     for (const request of page.requests) assert.doesNotMatch(String(request.url), /alice-pass|signin-token/);
     assert.doesNotMatch(page.serialize(), /alice-pass|signin-token/);
@@ -4592,6 +4592,36 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     assert.equal(stored.Servers[0].UserId, ALICE);
     assert.equal(stored.Servers[0].AccessToken, app.jellyfin.signIns[0].token);
     assert.equal(stored.Servers[1].AccessToken, undefined);
+  });
+
+  it('names the browser by Jellyfin web\'s device ID as well, where Jellyfin web has one, on calls and sign-ins', async (t) => {
+    const app = await signInApp(t);
+    const web = 'TW96aWxsYS81LjA/fDE3+w11';
+    // Signed in by Jellyfin web: its device ID is the only one there is.
+    const page = await openApp(t, app, { store: new Map([['jellyfin_credentials', JSON.stringify({ Servers: [{ ManualAddress: `https://${HOST_A}`, AccessToken: TOKENS[ALICE], UserId: ALICE }] })], ['_deviceId2', web]]) });
+    await homeLoaded(page);
+    const calls = () => page.requests.filter((request) => request.url.startsWith('/jellypass/app/v1/'));
+    for (const { init } of calls()) {
+      assert.equal(init.headers.Authorization, `MediaBrowser Token="${TOKENS[ALICE]}", DeviceId="${encodeURIComponent(web)}"`);
+      assert.equal(init.headers['X-Emby-Device-Id'], undefined);
+    }
+    assert.equal(page.store.has('jellypass_device_id'), false, 'a call makes no device ID');
+    // Signed in by the app: its own first, and Jellyfin web's beside it.
+    page.store.set('jellyfin_credentials', '{}');
+    for (const listener of page.listeners.storage ?? []) listener({ key: 'jellyfin_credentials' });
+    await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+    click(page, profileButton(page, 'Alice'));
+    await page.until(() => page.main().querySelector('input[type="password"]'), 'the password step');
+    const before = page.requests.length;
+    enterPassword(page, 'alice-pass');
+    await page.until(() => page.requests.slice(before).some((request) => request.url === '/jellypass/app/v1/me'), 'signed in');
+    const own = page.store.get('jellypass_device_id');
+    const [login, ...after] = page.requests.slice(before);
+    assert.equal(login.url, '/Users/AuthenticateByName');
+    for (const { init } of [login, ...after.filter((request) => request.url.startsWith('/jellypass/app/v1/'))]) {
+      assert.ok(init.headers.Authorization.includes(`DeviceId="${own}"`));
+      assert.equal(init.headers['X-Emby-Device-Id'], encodeURIComponent(web));
+    }
   });
 
   it('never sends the household a sign-in saved for another server: it shows the picker, and leaves that sign-in alone', async (t) => {
