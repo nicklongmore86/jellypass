@@ -68,7 +68,8 @@ Identity comes only from Jellyfin, never from anything the client says about its
    percent-encoded or not, with any trailing slashes, and so does reading the tokens: `Token` from `Authorization` or
    `X-Emby-Authorization` parsed as Jellyfin 10.11's `AuthorizationContext` does (a comma inside quotes is part of the
    value, a field given twice has its last value, values URL-decoded with `+` as a space), `X-Emby-Token`,
-   `X-MediaBrowser-Token`, and the first value of each token query parameter: at most `APP_SIGN_OUT_MAX_TOKENS` (7).
+   `X-MediaBrowser-Token`, and each token query parameter (a household host refuses two different values of one): at
+   most `APP_SIGN_OUT_MAX_TOKENS` (7).
    Tracking is bounded so that no one can use it to slow anyone else down, and so that no flood of made-up sign-outs
    can leave a real one untracked. Every sign-out at Jellyfin keeps all of its tokens back, and only so many can be
    there at once: `MAX_SIGN_OUTS_IN_FLIGHT_PER_CLIENT` (8) per client address (the real one, as for every other limit),

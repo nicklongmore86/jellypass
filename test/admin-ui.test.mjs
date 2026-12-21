@@ -1414,6 +1414,24 @@ describe('admin UI grants and in-page confirmations', () => {
     assert.equal(page.toast(), 'Shared access updated');
   });
 
+  it('warns about members and owners whose Jellyfin account was deleted, and says that saving takes them off', async () => {
+    const { page, byId } = await grantsPage({
+      'GET /v1/groups': { status: 200, body: { groups: [{ id: 'grove', name: 'Grove', userIds: ['ANN-ID', 'gone-id'] }] } },
+      'GET /v1/users': { status: 200, body: { users: [{ id: 'ann-id', name: 'Ann' }], jellyseerrImportAvailable: false } },
+      'GET /v1/grants': { status: 200, body: { grants: [{ itemId: GRANT_ID, active: true, owners: ['ann-id', 'gone-id'], missingOwners: ['gone-id'], requests: {}, manualUserIds: [], groupIds: ['grove'], sync: { state: 'synced', attempts: 0 }, updatedAt: '2026-01-01T00:00:00.000Z' }] } },
+      ['GET /v1/grants/' + GRANT_ID + '/plan']: { status: 200, body: { plan: { ...PLAN(GRANT_ID), missingOwners: ['gone-id'] } } },
+    });
+    const note = (selector) => page.document.querySelector(selector + ' .missing-owners')?.textContent ?? '';
+    assert.match(note('#groups-list'), /No longer in Jellyfin: gone-id\. .*Edit and save the group/);
+    assert.match(note('#grants-list'), /No longer in Jellyfin: gone-id\. The title stays restricted/);
+    assert.match(page.view().connection, /Deleted Jellyfin accounts still in Grove/);
+    [...page.document.querySelectorAll('#groups-list button')].find((entry) => entry.textContent === 'Edit').dispatchEvent(new page.window.Event('click'));
+    assert.match(byId('user-options').textContent, /No longer in Jellyfin: gone-id\. Saving takes them off this group\./);
+    cardButton(page, 'Zebra Film', 'Plan').dispatchEvent(new page.window.Event('click'));
+    await page.settle();
+    assert.match(note('#plan-content'), /gone-id/);
+  });
+
   it('deletes a group only after confirming in the page', async () => {
     const { page, sent, byId } = await grantsPage();
     const remove = () => [...page.document.querySelectorAll('#groups-list button')].find((entry) => entry.textContent === 'Delete').dispatchEvent(new page.window.Event('click'));
@@ -1429,6 +1447,64 @@ describe('admin UI grants and in-page confirmations', () => {
     await page.accept('confirm-dialog');
     assert.deepEqual(sent, [['DELETE', '/v1/groups/grove', undefined]]);
     assert.equal(page.toast(), 'Group deleted');
+  });
+
+  describe('deleting a group that is all that restricts a title', () => {
+    const refused = (code, names, confirmation) => ({ status: 409, body: { error: 'raw', code, titles: names.map((name) => ({ itemId: name.toLowerCase() + '-id', name })), confirmation } });
+    async function refusedPage(decided) {
+      const answers = { 'DELETE /v1/groups/grove': refused('group_titles_unrestricted', ['Zebra'], 'c1'), ...decided };
+      const context = await grantsPage(answers);
+      [...context.page.document.querySelectorAll('#groups-list button')].find((entry) => entry.textContent === 'Delete').dispatchEvent(new context.page.window.Event('click'));
+      await context.page.settle();
+      await context.page.accept('confirm-dialog');
+      return context;
+    }
+    const paths = (sent) => sent.map(([method, path]) => method + ' ' + path);
+
+    it('lists the titles, says what happens and keeps them restricted by default', async () => {
+      const { page, sent, byId } = await refusedPage({});
+      assert.equal(page.open('group-titles-dialog'), true);
+      assert.equal(byId('group-titles-title').textContent, 'Delete Grove: 1 title would become public');
+      assert.match(byId('group-titles-text').textContent, /Only Grove restricts this title\. Without it, every Jellyfin user could see it\./);
+      assert.deepEqual([...page.document.querySelectorAll('#group-titles-list li')].map((entry) => entry.textContent), ['Zebra']);
+      assert.equal(byId('group-titles-keep').checked, true);
+      await page.accept('group-titles-dialog');
+      assert.deepEqual(paths(sent), ['DELETE /v1/groups/grove', 'DELETE /v1/groups/grove?titles=keep&confirmation=c1']);
+      assert.equal(page.toast(), 'Group deleted');
+    });
+
+    it('deletes nothing when cancelled', async () => {
+      const { page, sent } = await refusedPage({});
+      page.escape('group-titles-dialog');
+      await page.settle();
+      assert.deepEqual(paths(sent), ['DELETE /v1/groups/grove']);
+    });
+
+    it('releases only when chosen, and asks again, keeping by default, when the titles changed', async () => {
+      const { page, sent, byId } = await refusedPage({ 'DELETE /v1/groups/grove?titles=release&confirmation=c1': refused('group_titles_changed', ['Apple', 'Zebra'], 'c2') });
+      byId('group-titles-keep').checked = false;
+      byId('group-titles-release').checked = true;
+      await page.accept('group-titles-dialog');
+      assert.equal(page.open('group-titles-dialog'), true);
+      assert.match(byId('group-titles-text').textContent, /The list changed/);
+      assert.equal(page.document.querySelectorAll('#group-titles-list li').length, 2);
+      assert.equal(byId('group-titles-keep').checked, true);
+      await page.accept('group-titles-dialog');
+      assert.equal(paths(sent).at(-1), 'DELETE /v1/groups/grove?titles=keep&confirmation=c2');
+    });
+
+    it('shows a kept title in Grants and releases it from its Access dialog', async () => {
+      const kept = grant(GRANT_ID, { requests: {}, owners: [], keptRestricted: { groupId: 'old', groupName: 'Old house', at: '2026-01-02T00:00:00.000Z' } });
+      const { page, byId } = await grantsPage({ ['PUT /v1/grants/' + GRANT_ID + '/groups?dryRun=true']: { status: 200, body: { result: { plan: { ...PLAN(GRANT_ID), active: false } } } } }, [kept]);
+      assert.match(page.document.querySelector('#grants-list .grant-access').textContent, /Nobody but Jellyfin administrators.*kept restricted/);
+      cardButton(page, 'Zebra Film', 'Access').dispatchEvent(new page.window.Event('click'));
+      assert.equal(byId('access-kept').hidden, false);
+      assert.match(byId('access-kept').textContent, /Old house was deleted on 2026-01-02/);
+      byId('access-form').dispatchEvent(new page.window.Event('submit'));
+      await page.settle();
+      assert.match(byId('plan-question').textContent, /every Jellyfin user can see it/);
+      assert.equal(byId('plan-apply').textContent, 'Release to everyone');
+    });
   });
 
   describe('Move', () => {

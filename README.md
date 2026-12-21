@@ -256,6 +256,16 @@ trending and top rated rows can be short or empty on a cold country cache and
 fill in over later loads. No mobile or TV add-on update is needed (`apiVersion` 7).
 See the [4.8.0 notes](CHANGELOG.md#480---2026-12-16) for details.
 
+4.9.0 tightens what household hostnames relay and how titles stay restricted when
+groups or Jellyfin accounts are deleted. Before upgrading, check scripts that
+delete groups (they must handle a `409`), whether you want Jellyfin Enhanced's
+activity feed and active streams on household hostnames (they now need
+`HOUSEHOLD_PLUGIN_ROUTES`), and custom clients that use household hostnames. No
+environment setting has to change. State stays schema 9 with an optional
+`keptRestricted` map. Before rolling back to 4.8.0, give titles marked **kept
+restricted** in **Grants** a group or user. No mobile or TV add-on update is
+needed (`apiVersion` 7). See the [4.9.0 notes](CHANGELOG.md#490---2026-12-21) for details.
+
 ### Kids restrictions setup
 
 In **Kids mode…**, choose the household's kids profiles and bind a recent

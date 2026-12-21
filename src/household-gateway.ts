@@ -4,14 +4,16 @@ import http, { type IncomingHttpHeaders, type IncomingMessage, type RequestOptio
 import https from 'node:https';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { householdRouteAllowed, parseAdditionalPluginRoutes, historicallyRefusedPluginRoute } from './gateway-route-policy.js';
+import { JellyfinMessages, withoutManagedTags } from './managed-tags.js';
 import type { HouseholdAppHandler, JellyfinCaller } from './app-api.js';
 import { NEVER_STORE, type AppAssets } from './app-assets.js';
 import { ClientIpResolver, normaliseIp } from './client-ip.js';
 import { DEFAULT_WS_IDLE_TIMEOUT_MS, DEFAULT_WS_UPSTREAM_IDLE_TIMEOUT_MS, type LogLevel } from './config.js';
 import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-response.js';
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
-import { authorizationFields, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
+import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
 import { AttemptCounter } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
@@ -28,6 +30,22 @@ const AUTHENTICATE_BY_ID_ROUTE = /^\/users\/([^/]+)\/authenticate$/;
 const LOGOUT_PATH = '/sessions/logout';
 const FORGOT_PASSWORD_PATHS = new Set(['/users/forgotpassword', '/users/forgotpassword/pin']);
 const MAX_TRANSFORMED_JSON_BYTES = 2 * 1024 * 1024;
+/**
+ * The {@link jellyfinRoute}s Jellyfin answers with the tags in use in a library. 10.11 lists those of titles the caller is
+ * blocked from too (`/Items/Filters`); 12 does not, but lists JellyPass's own tags for the titles they may see. Anywhere
+ * else a tag comes only with its own item, which the caller can already see.
+ */
+const TAG_LIST_ROUTES = new Set(['/items/filters', '/items/filters2']);
+/** What the Jellyfin Enhanced plugin's script loads first (a {@link jellyfinRoute}). */
+const ENHANCED_BOOTSTRAP_ROUTE = '/jellyfinenhanced/bootstrap';
+/**
+ * What the profile picker is told of a user, who need not be signed in to ask: enough to show the profile, its picture
+ * and whether to ask for a password (the three HasPassword fields are required of 10.11's user object).
+ */
+const PUBLIC_USER_FIELDS = new Set([
+  'Id', 'Name', 'ServerId', 'ServerName', 'PrimaryImageTag', 'PrimaryImageAspectRatio',
+  'HasPassword', 'HasConfiguredPassword', 'HasConfiguredEasyPassword',
+]);
 const MAX_LOGIN_BODY_BYTES = 8 * 1024;
 const LOGIN_ATTEMPT_WINDOW_MS = 5 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 20;
@@ -58,10 +76,11 @@ const WEB_PAGE_ROUTES = new Set(['/web', '/web/index.html']);
 /** Largest Jellyfin web page the TV add-on is added to, in bytes; a larger one is relayed as it is. */
 const MAX_WEB_PAGE_BYTES = 1024 * 1024;
 /**
- * Request headers not sent to Jellyfin for its web page when the TV add-on is added to it: the page must come back
- * whole (no range), unencoded (so the tag can be added) and fresh (a 304 would leave the browser on a copy without it).
+ * Request headers not sent to Jellyfin for an answer that is changed before it is relayed (its web page when the TV
+ * add-on is added to it, or JSON): it must come back whole (no range), unencoded and fresh (a 304 would leave the client
+ * on a copy that was never changed).
  */
-const WEB_PAGE_DROPPED_REQUEST_HEADERS = ['accept-encoding', 'range', 'if-range', 'if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since'];
+const CHANGED_ANSWER_DROPPED_REQUEST_HEADERS = ['accept-encoding', 'range', 'if-range', 'if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since'];
 /** Jellyfin's answer headers that no longer describe the page once the tag is added to it. */
 const WEB_PAGE_DROPPED_RESPONSE_HEADERS = ['content-length', 'transfer-encoding', 'etag', 'last-modified', 'content-md5', 'digest', 'accept-ranges', 'cache-control', 'expires', 'pragma', 'age'];
 /** Largest Jellyfin answer read for the household app with the caller's own credentials, in bytes. */
@@ -343,6 +362,21 @@ export class HouseholdGateway {
       case 'proxy':
         break;
     }
+    if (request.method === 'GET' && isUserRoute(route as string)) {
+      await this.#proxyJson(request, response, 'invalid_jellyfin_user', (value) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('a user must be an object');
+        return withoutManagedTags(value);
+      }, { failClosed: true });
+      return;
+    }
+    if (request.method === 'GET' && TAG_LIST_ROUTES.has(route as string)) {
+      await this.#proxyJson(request, response, 'invalid_jellyfin_response', withoutManagedTags, { failClosed: true });
+      return;
+    }
+    if (request.method === 'GET' && route === ENHANCED_BOOTSTRAP_ROUTE) {
+      await this.#proxyJson(request, response, 'invalid_jellyfin_response', withoutActiveStreams, { failClosed: true });
+      return;
+    }
     await this.#proxy(request, response);
   }
 
@@ -350,9 +384,11 @@ export class HouseholdGateway {
    * What a household host does with a request, decided on its method, its {@link jellyfinRoute} and its query alone;
    * undefined when Jellyfin might route it otherwise. A route still percent-encoded once decoded (a name such as
    * `100%25 Real`) is decided as Jellyfin reads it, decoded once, unless decoding it further would change the decision:
-   * then it is undefined, as some other reader on the way (a proxy, a CDN) might decode it again.
+   * then it is undefined, as some other reader on the way (a proxy, a CDN) might decode it again. So it is for a query
+   * Jellyfin might read otherwise than the checks (see {@link ambiguousQuery}): the query relayed is the query checked.
    */
   #decide(method: string | undefined, route: string, query: URLSearchParams, tv: boolean): RouteDecision | undefined {
+    if (ambiguousQuery(query)) return undefined;
     const decision = this.#decideRoute(method, route, query, tv);
     if (!/%[0-9a-f]{2}/i.test(route)) return decision;
     // Unknown routes with another encoded interpretation are never forwarded or accepted as plugin overrides.
@@ -386,6 +422,8 @@ export class HouseholdGateway {
 
     if (isServerInternalStreamRoute(route)) return { kind: 'notFound' };
     if (!householdRouteAllowed(route, this.#additionalPluginRoutes, method ?? 'GET')) return { kind: 'unknownRoute' };
+    // Two users named in one parameter: one of them is not the caller.
+    if (conflictingValues(jellyfinQueryPairs(query), USER_ID_PARAMETERS, userIdKey)) return { kind: 'notFound' };
     const userIds = userScopedIds(route, query);
     if (userIds.length && (method === 'GET' || method === 'HEAD') && isUserImageRoute(route)) return { kind: 'userImage', userIds };
     const list = method === 'GET' ? userListOf(route) : undefined;
@@ -395,7 +433,8 @@ export class HouseholdGateway {
     return userIds.length || itemIds.length ? { kind: 'caller', userIds, itemIds } : { kind: 'proxy' };
   }
 
-  public handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, householdId: string): void {
+  /** Answers or relays a WebSocket upgrade. Throws, or rejects, only on an error of its own: the caller then closes `socket`. */
+  public handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, householdId: string): void | Promise<void> {
     const exchange = this.#exchange();
     // Node's HTTP server detaches its own socket error listener before emitting 'upgrade', so a client
     // reset (ECONNRESET/EPIPE) on an unguarded upgrade socket is an unhandled 'error' event that kills the process.
@@ -443,7 +482,7 @@ export class HouseholdGateway {
     // (on a bound device, the kids profiles' tokens alone). Shutdown closes an upgrade still being checked like any other.
     this.#webSockets.set(socket, () => socket.destroy());
     socket.once('close', () => this.#webSockets.delete(socket));
-    this.#scopeOf(request, requestUrl, householdId, householdMemberIds, false).then(async (scope) => ({
+    return this.#scopeOf(request, requestUrl, householdId, householdMemberIds, false).then(async (scope) => ({
       scope,
       member: await this.#tokenIsMember(credentials, [...scope.effectiveMemberIds]),
     })).then(({ scope, member }) => {
@@ -459,9 +498,15 @@ export class HouseholdGateway {
     });
   }
 
-  /** Relays a WebSocket upgrade the household host has checked to Jellyfin, and then its bytes both ways. */
+  /**
+   * Relays a WebSocket upgrade the household host has checked to Jellyfin, then the client's bytes as they are and
+   * Jellyfin's messages without the tags JellyPass manages (see {@link JellyfinMessages}).
+   */
   #relayUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, exchange: Exchange): void {
-    const upstream = this.#transport().request(this.#requestOptions(request));
+    // No extension is offered: Jellyfin uses none, and its messages could not be read if something before it compressed them.
+    const headers: IncomingHttpHeaders = { ...request.headers };
+    delete headers['sec-websocket-extensions'];
+    const upstream = this.#transport().request(this.#requestOptions(request, headers));
     let upgraded = false;
     this.#webSockets.set(socket, () => {
       exchange.clientGone();
@@ -490,13 +535,25 @@ export class HouseholdGateway {
         socket.destroy();
         return;
       }
+      if (upstreamResponse.headers['sec-websocket-extensions'] !== undefined) {
+        console.warn(JSON.stringify({ level: 'warn', message: 'household gateway websocket extension not offered' }));
+        upstreamSocket.destroy();
+        socket.end(`HTTP/1.1 502 Bad Gateway\r\n${neverStoreHeaders()}Connection: close\r\n\r\n`, () => socket.destroy());
+        return;
+      }
+      const messages = new JellyfinMessages();
+      messages.on('error', (error) => {
+        console.warn(JSON.stringify({ level: 'warn', message: 'household gateway websocket message cannot be read', error: error.message }));
+        socket.destroy();
+        upstreamSocket.destroy();
+      });
       const status = upstreamResponse.statusCode ?? 101;
       socket.write(`HTTP/1.1 ${status} ${upstreamResponse.statusMessage ?? 'Switching Protocols'}\r\n`);
       for (let index = 0; index < upstreamResponse.rawHeaders.length; index += 2) {
         socket.write(`${upstreamResponse.rawHeaders[index]}: ${upstreamResponse.rawHeaders[index + 1]}\r\n`);
       }
       socket.write('\r\n');
-      if (upstreamHead.length) socket.write(upstreamHead);
+      if (upstreamHead.length) messages.write(upstreamHead);
       if (head.length) upstreamSocket.write(head);
       // A peer that vanishes without FIN/RST (sleeping TV, dropped NAT mapping) never surfaces as an error on its own:
       // TCP keepalive lets the kernel notice a dead peer, and the idle timers close connections with no traffic at all
@@ -521,11 +578,12 @@ export class HouseholdGateway {
         clearTimeout(idleTimer);
         clearTimeout(upstreamIdleTimer);
       };
-      // The relay is a byte pipe that never parses frames, so it cannot inject a WebSocket close frame without risking
-      // one in the middle of a relayed frame. Shutdown instead sends FIN both ways and destroys whatever lingers.
+      // The client's frames are never parsed, so a WebSocket close frame sent to Jellyfin could land in the middle of one.
+      // Shutdown instead sends FIN both ways and destroys whatever lingers.
       this.#webSockets.set(socket, () => {
         clearTimers();
-        upstreamSocket.unpipe(socket);
+        upstreamSocket.unpipe(messages);
+        messages.unpipe(socket);
         socket.unpipe(upstreamSocket);
         socket.end();
         upstreamSocket.end();
@@ -536,13 +594,19 @@ export class HouseholdGateway {
       });
       socket.once('close', () => {
         clearTimers();
+        messages.destroy();
         upstreamSocket.destroy();
       });
       upstreamSocket.once('close', () => {
-        clearTimers();
-        socket.destroy();
+        const finish = () => {
+          clearTimers();
+          socket.destroy();
+        };
+        // Jellyfin's last messages may still be waiting for a slow client, which the idle timer keeps bounding.
+        if (upstreamSocket.readableEnded && !messages.readableEnded && !messages.destroyed) messages.once('end', finish);
+        else finish();
       });
-      upstreamSocket.pipe(socket).pipe(upstreamSocket);
+      upstreamSocket.pipe(messages).pipe(socket).pipe(upstreamSocket);
     });
     upstream.on('response', (upstreamResponse) => {
       upstreamResponse.resume();
@@ -720,9 +784,17 @@ export class HouseholdGateway {
     }
     const answer = await this.#authenticate(request, Buffer.from(JSON.stringify({ Username: member.Name, Pw: credentials.Pw })));
     if (answer?.status === 200) {
-      const signedIn = signedInUser(answer.body);
+      let body: unknown;
+      try {
+        body = JSON.parse(decodedBody(answer.headers, answer.body, MAX_LOGIN_RESPONSE_BYTES).toString('utf8'));
+      } catch {
+        body = undefined;
+      }
+      const signedIn = signedInUser(body);
       if (signedIn?.userId.toLowerCase() === member.Id.toLowerCase()) {
-        writeWhole(request, response, answer.status, answer.headers, answer.body);
+        const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
+        response.writeHead(200, sanitizedHeaders(answer.headers, encoded.length));
+        response.end(encoded);
         return;
       }
       if (signedIn) await this.#revoke(signedIn.token);
@@ -960,7 +1032,7 @@ export class HouseholdGateway {
    */
   async #proxyWebPage(request: IncomingMessage, response: ServerResponse, tv: TvAssets): Promise<void> {
     const headers: IncomingHttpHeaders = { ...request.headers };
-    for (const name of WEB_PAGE_DROPPED_REQUEST_HEADERS) delete headers[name];
+    for (const name of CHANGED_ANSWER_DROPPED_REQUEST_HEADERS) delete headers[name];
     headers['accept-encoding'] = 'identity';
     const head = request.method === 'HEAD';
     await new Promise<void>((resolve) => {
@@ -1027,7 +1099,8 @@ export class HouseholdGateway {
 
   /**
    * The household's profile picker: Jellyfin's own public list, narrowed to the household's members. Jellyfin leaves
-   * hidden (and disabled) users off it, and so does the picker; a hidden member signs in by name instead.
+   * hidden (and disabled) users off it, and so does the picker; a hidden member signs in by name instead. Jellyfin gives
+   * each user's whole object, policy included; only {@link PUBLIC_USER_FIELDS} are relayed.
    */
   async #proxyPublicUsers(request: IncomingMessage, response: ServerResponse, memberIds: string[]): Promise<void> {
     const allowed = new Set(memberIds.map((id) => id.toLowerCase()));
@@ -1037,7 +1110,7 @@ export class HouseholdGateway {
         Boolean(user) && typeof user === 'object' && !Array.isArray(user) &&
         typeof (user as Record<string, unknown>).Id === 'string' &&
         allowed.has(((user as Record<string, unknown>).Id as string).toLowerCase())
-      ).map((user) =>
+      ).map((user) => Object.fromEntries(Object.entries(user).filter(([name]) => PUBLIC_USER_FIELDS.has(name)))).map((user) =>
         // Jellyfin reports HasPassword=true even for empty passwords, which makes its web client
         // prompt for a password. Members marked passwordless in JellyPass sign in with one tap.
         this.#isPasswordless(user.Id as string) ? { ...user, HasPassword: false, HasConfiguredPassword: false } : user
@@ -1056,14 +1129,14 @@ export class HouseholdGateway {
   async #proxyUserList(request: IncomingMessage, response: ServerResponse, list: UserList, memberIds: string[]): Promise<void> {
     const member = (id: unknown) => typeof id === 'string' && isMemberId(memberIds, id);
     if (list === 'users') {
-      await this.#proxyJson(request, response, 'invalid_jellyfin_users', (value) => jsonObjects(value).filter((user) => member(user.Id)), { failClosed: true });
+      await this.#proxyJson(request, response, 'invalid_jellyfin_users', (value) => withoutManagedTags(jsonObjects(value).filter((user) => member(user.Id))), { failClosed: true });
       return;
     }
     if (list === 'sessions') {
-      await this.#proxyJson(request, response, 'invalid_jellyfin_sessions', (value) => jsonObjects(value).filter((session) =>
+      await this.#proxyJson(request, response, 'invalid_jellyfin_sessions', (value) => withoutManagedTags(jsonObjects(value).filter((session) =>
         member(session.UserId) && (session.AdditionalUsers === undefined || session.AdditionalUsers === null
           || (Array.isArray(session.AdditionalUsers) && session.AdditionalUsers.every((user) =>
-            Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId))))), { failClosed: true });
+            Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId)))))), { failClosed: true });
       return;
     }
     let ours: (group: unknown) => boolean;
@@ -1207,7 +1280,7 @@ export class HouseholdGateway {
     }
     const query = new URLSearchParams();
     for (const [name, value] of jellyfinQueryPairs(requestUrl.searchParams)) {
-      if (['apikey', 'api_key', 'access_token'].includes(name.toLowerCase()) && value) {
+      if (TOKEN_PARAMETERS.has(name.toLowerCase()) && value) {
         query.append(name, value);
       }
     }
@@ -1352,7 +1425,10 @@ export class HouseholdGateway {
     options: { failClosed?: boolean } = {},
   ): Promise<void> {
     await new Promise<void>((resolve) => {
-      const headers: IncomingHttpHeaders = { ...request.headers, 'accept-encoding': 'identity' };
+      const headers: IncomingHttpHeaders = { ...request.headers };
+      // Asked without the client's body, if it sent one, so without its length either.
+      for (const name of [...CHANGED_ANSWER_DROPPED_REQUEST_HEADERS, 'content-length', 'transfer-encoding', 'expect']) delete headers[name];
+      headers['accept-encoding'] = 'identity';
       const exchange = this.#exchange();
       const upstream = this.#transport().request(this.#requestOptions(request, headers), (upstreamResponse) => {
         const chunks: Buffer[] = [];
@@ -1374,7 +1450,6 @@ export class HouseholdGateway {
         });
         upstreamResponse.once('end', () => {
           if (response.headersSent) return resolve();
-          const body = Buffer.concat(chunks);
           if (upstreamResponse.statusCode !== 200 && options.failClosed) {
             const status = upstreamResponse.statusCode ?? 502;
             if (status === 401) writeJson(response, 401, NOT_A_MEMBER);
@@ -1382,6 +1457,13 @@ export class HouseholdGateway {
             else if (status >= 400 && status < 500) writeJson(response, status, { error: 'jellyfin_refused' });
             else if (status >= 500) writeJson(response, 502, { error: 'jellyfin_unavailable' });
             else writeJson(response, 502, { error: invalidResponseCode });
+            return resolve();
+          }
+          let body: Buffer;
+          try {
+            body = decodedBody(upstreamResponse.headers, Buffer.concat(chunks), MAX_TRANSFORMED_JSON_BYTES);
+          } catch {
+            writeJson(response, 502, { error: invalidResponseCode });
             return resolve();
           }
           if (upstreamResponse.statusCode !== 200) {
@@ -1628,6 +1710,10 @@ const USER_FIXED_ROUTES = new Set([
 ]);
 /** The query parameters Jellyfin 10.11 reads a user ID from (in any case). */
 const USER_ID_PARAMETERS = new Set(['userid', 'controllablebyuserid', 'controllinguserid']);
+/** The query parameters a token can come in (in any case). */
+const TOKEN_PARAMETERS = new Set(['apikey', 'api_key', 'access_token']);
+const ITEM_ID_PARAMETERS = new Set(['itemid']);
+const DEVICE_ID_PARAMETERS = new Set(['deviceid']);
 
 /**
  * Every user ID a request on a household host names, from its {@link jellyfinRoute} and query, each of which must be
@@ -1653,8 +1739,22 @@ function userScopedIds(route: string, query: URLSearchParams): string[] {
   const ids: string[] = [];
   if (root === 'users' && second !== undefined && !USER_FIXED_ROUTES.has(route)) ids.push(second);
   if (root === 'sessions' && third === 'user' && fourth !== undefined) ids.push(fourth);
+  // /JellyfinEnhanced/item-stats/{userId}/{itemId}, which the plugin answers an administrator for any user. The order is
+  // the plugin's in every release with the route, from 12.10.0.0 (89a3d972) to 12.19.0.0 (d069c382), where it is
+  // Controllers/JellyfinEnhancedController.cs:11290; were it ever the other way round, the item's ID would not be the
+  // caller's, so the request would be refused.
+  if (root === 'jellyfinenhanced' && second === 'item-stats' && third !== undefined) ids.push(third);
   for (const [name, value] of jellyfinQueryPairs(query)) if (value && USER_ID_PARAMETERS.has(name.toLowerCase())) ids.push(value);
   return [...new Set(ids)];
+}
+
+/**
+ * Whether a `GET` {@link jellyfinRoute} is answered with one user object: `/Users/Me` or `/Users/{userId}`. With the
+ * listings (see {@link userListOf}), the profile picker and sign-in, these are all the routes a household host relays
+ * that Jellyfin's API (10.11 and 12.4) answers with a user object or policy.
+ */
+function isUserRoute(route: string): boolean {
+  return route === '/users/me' || (/^\/users\/[^/]+$/.test(route) && !USER_FIXED_ROUTES.has(route));
 }
 
 /** Whether a {@link jellyfinRoute} is one of a user's pictures: `/Users/{userId}/Images/...` or `/UserImage`. */
@@ -1698,12 +1798,48 @@ function jsonObjects(value: unknown): Array<Record<string, unknown>> {
  */
 function jellyfinQueryPairs(query: URLSearchParams): Array<[string, string]> {
   const pairs = [...query];
-  const [only] = pairs;
-  if (pairs.length !== 1 || !only || only[1] || !only[0].includes('=')) return pairs;
-  return [...pairs, ...only[0].split('&').map((pair): [string, string] => {
+  return pairs.length === 1 ? [...pairs, ...encodedPairs(pairs)] : pairs;
+}
+
+/** The pairs encoded whole in keys that have no value (`itemId%3D...`), as Jellyfin splits one. */
+function encodedPairs(pairs: ReadonlyArray<[string, string]>): Array<[string, string]> {
+  return pairs.flatMap(([name, value]) => (value || !name.includes('=') ? [] : name.split('&').map((pair): [string, string] => {
     const equals = pair.indexOf('=');
     return equals < 0 ? [pair, ''] : [pair.slice(0, equals), pair.slice(equals + 1)];
-  })];
+  })));
+}
+
+/**
+ * Whether one of `names` is given values that differ once read as `normalise` reads them, its key compared decoded and
+ * in any case, as Jellyfin compares it.
+ */
+function conflictingValues(pairs: ReadonlyArray<[string, string]>, names: ReadonlySet<string>, normalise: (value: string) => string): boolean {
+  const values = new Map<string, string>();
+  for (const [key, value] of pairs) {
+    const name = key.toLowerCase();
+    if (!names.has(name)) continue;
+    const normalised = normalise(value);
+    if ((values.get(name) ?? normalised) !== normalised) return true;
+    values.set(name, normalised);
+  }
+  return false;
+}
+
+/**
+ * Whether Jellyfin might read a query otherwise than the checks here: an item, token or device parameter given two
+ * different values (a user parameter's are refused in HouseholdGateway.#decideRoute), or a parameter the checks read
+ * encoded whole in a key that is not the query's only pair, which Jellyfin decodes or not by how many distinct keys it
+ * counts. In Jellyfin's API (10.11 and 12.4) none of these takes a list, so no client repeats one to mean two
+ * values; every other key (`fields`, `includeItemTypes`, `ids`, ...) may be repeated, as Jellyfin web repeats them.
+ */
+function ambiguousQuery(query: URLSearchParams): boolean {
+  const pairs = [...query];
+  const checked = (name: string) => [USER_ID_PARAMETERS, TOKEN_PARAMETERS, ITEM_ID_PARAMETERS, DEVICE_ID_PARAMETERS].some((names) => names.has(name.toLowerCase()));
+  if (pairs.length > 1 && encodedPairs(pairs).some(([name]) => checked(name))) return true;
+  const read = jellyfinQueryPairs(query);
+  return conflictingValues(read, ITEM_ID_PARAMETERS, userIdKey)
+    || conflictingValues(read, TOKEN_PARAMETERS, (value) => value)
+    || conflictingValues(read, DEVICE_ID_PARAMETERS, deviceKey);
 }
 
 /**
@@ -1824,17 +1960,18 @@ function hasEmptyPathSegment(target: string): boolean {
  * may match a path Jellyfin itself does not route (`//Users//Public`, say), never the other way round.
  *
  * Undefined for a target Jellyfin might read otherwise than this, which is refused rather than proxied: one that is not
- * a path (`*`, an absolute URL); one with a backslash, a fragment or a character outside printable ASCII; invalid
- * percent-encoding; an encoded slash or backslash, which Jellyfin keeps inside its segment; a `.` or `..` segment,
+ * a path (`*`, an absolute URL); one with a `#` anywhere, its query included (it ends the query for a URL parser, but not
+ * for Jellyfin); one whose path has a backslash or a character outside printable ASCII; invalid percent-encoding; an
+ * encoded slash or backslash, which Jellyfin keeps inside its segment; a `.` or `..` segment,
  * encoded or not, which Jellyfin resolves; a control character; and a legacy prefix after another. What is still
  * percent-encoded once decoded (`%2541` is `%41`) is kept as Jellyfin keeps it: whether decoding it again would change
  * what the gateway does is HouseholdGateway.#decide's to ask (see {@link furtherDecodedRoute}).
  */
 function jellyfinRoute(target: string): string | undefined {
-  if (!target.startsWith('/')) return undefined;
+  if (!target.startsWith('/') || target.includes('#')) return undefined;
   const queryAt = target.indexOf('?');
   const path = queryAt < 0 ? target : target.slice(0, queryAt);
-  if (/[^\x21-\x7e]|[\\#]/.test(path)) return undefined;
+  if (/[^\x21-\x7e]|\\/.test(path)) return undefined;
   const segments: string[] = [];
   for (const raw of path.split('/')) {
     if (!raw) continue;
@@ -1931,7 +2068,6 @@ function authorizationToken(header: string): string | undefined {
   return token || undefined;
 }
 
-/** The user and token in a successful AuthenticateByName answer, or undefined if it has none. */
 /** A sign-in body Jellyfin takes: a name and a password, both strings. Anything else in it is dropped. */
 function loginCredentials(value: unknown): { Username: string; Pw: string } | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -1965,13 +2101,8 @@ function neverStoreHeaders(): string {
   return Object.entries(NEVER_STORE).map(([name, value]) => `${name}: ${value}\r\n`).join('');
 }
 
-function signedInUser(body: Buffer): { userId: string; token: string } | undefined {
-  let answer: unknown;
-  try {
-    answer = JSON.parse(body.toString('utf8')) as unknown;
-  } catch {
-    return undefined;
-  }
+/** The user and token in a successful AuthenticateByName answer, or undefined if it has none. */
+function signedInUser(answer: unknown): { userId: string; token: string } | undefined {
   if (!answer || typeof answer !== 'object') return undefined;
   const { User: user, AccessToken: token } = answer as Record<string, unknown>;
   const userId = user && typeof user === 'object' ? (user as Record<string, unknown>).Id : undefined;
@@ -1991,10 +2122,37 @@ function targetPath(target: URL, requestUrl: string): string {
   return `${base}${requestUrl.startsWith('/') ? requestUrl : `/${requestUrl}`}`;
 }
 
+/** Jellyfin's answer headers that describe the bytes it sent, not the JSON sent in their place. */
+const REWRITTEN_JSON_DROPPED_HEADERS = ['content-encoding', 'transfer-encoding', 'trailer', 'etag', 'last-modified', 'accept-ranges', 'content-range', 'content-md5', 'digest'];
+
+/**
+ * A body as it was before Jellyfin, or a proxy in front of it, encoded it (asked not to, it may still). Throws when it is
+ * not in the coding its headers name, when that is one JellyPass does not know, or past `limit` bytes.
+ */
+function decodedBody(headers: IncomingHttpHeaders, body: Buffer, limit: number): Buffer {
+  const coding = (headers['content-encoding'] ?? '').trim().toLowerCase();
+  if (body.length === 0 || coding === '' || coding === 'identity') return body;
+  if (coding === 'gzip' || coding === 'x-gzip') return gunzipSync(body, { maxOutputLength: limit });
+  if (coding === 'br') return brotliDecompressSync(body, { maxOutputLength: limit });
+  if (coding === 'deflate') return inflateSync(body, { maxOutputLength: limit });
+  throw new Error('unknown content coding');
+}
+
+/**
+ * Jellyfin Enhanced's startup answer without its copy of the plugin's active streams, which lists what every user is
+ * playing when a setting of the plugin's lets everyone see it. The plugin itself sends null there when the caller may
+ * not, and its script then asks the active streams route, which household hosts do not relay.
+ */
+function withoutActiveStreams(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('the startup answer must be an object');
+  return Object.fromEntries(Object.entries(value).map(([name, part]) => [name, name.toLowerCase() === 'prefetched' && part && typeof part === 'object'
+    ? Object.fromEntries(Object.entries(part).map(([key, entry]) => [key, key.toLowerCase() === 'activestreamsessions' ? null : entry]))
+    : part]));
+}
+
 function sanitizedHeaders(headers: IncomingHttpHeaders, contentLength: number): IncomingHttpHeaders {
   const result = { ...headers };
-  delete result['content-encoding'];
-  delete result['transfer-encoding'];
+  for (const name of REWRITTEN_JSON_DROPPED_HEADERS) delete result[name];
   result['content-type'] = 'application/json; charset=utf-8';
   result['content-length'] = String(contentLength);
   result['cache-control'] = 'no-store';

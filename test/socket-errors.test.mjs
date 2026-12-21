@@ -150,7 +150,7 @@ describe('socket error handling', { timeout: 10_000 }, () => {
   it('survives a client reset after a WebSocket upgrade', async () => {
     const { socket, response } = await upgrade(gatewayPort, '/socket');
     assert.match(response, /^HTTP\/1\.1 101/);
-    socket.write('ping');
+    socket.write(textFrame('"ping"'));
     await once(socket, 'data');
     const upstreamClosed = Promise.all([...upstreamUpgradeSockets].map((entry) => once(entry, 'close')));
     socket.resetAndDestroy();
@@ -319,6 +319,11 @@ describe('socket error handling', { timeout: 10_000 }, () => {
   });
 });
 
+/** A message as Jellyfin sends it, which the stand-in echoes: the gateway closes a connection that sends anything else. */
+function textFrame(text) {
+  return Buffer.concat([Buffer.from([0x81, Buffer.byteLength(text)]), Buffer.from(text)]);
+}
+
 function stubService() {
   return {
     getHouseholdAddresses: () => ({}),
@@ -335,8 +340,8 @@ async function assertStillServing(port) {
   assert.equal(JSON.parse(response.body).ServerName, 'Test Jellyfin');
   const { socket, response: upgradeResponse } = await upgrade(port, '/socket');
   assert.match(upgradeResponse, /^HTTP\/1\.1 101/);
-  socket.write('echo');
-  assert.equal((await once(socket, 'data'))[0].toString('utf8'), 'echo');
+  socket.write(textFrame('"echo"'));
+  assert.deepEqual((await once(socket, 'data'))[0], textFrame('"echo"'));
   socket.destroy();
 }
 

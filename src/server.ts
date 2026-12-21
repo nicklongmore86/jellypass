@@ -611,7 +611,13 @@ export function makeServers(
       }
       if (request.method === 'DELETE' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'groups') {
         requireJsonIfBody(request);
-        return json(response, 200, { status: 'deleted', result: await service.deleteGroup(validId(segments[2], 'groupId')) });
+        const groupId = validId(segments[2], 'groupId');
+        if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewDeleteGroup(groupId) });
+        const titles = url.searchParams.get('titles');
+        if (titles !== null && titles !== 'keep' && titles !== 'release') throw new Error('titles must be keep or release');
+        const confirmation = url.searchParams.get('confirmation');
+        const result = await service.deleteGroup(groupId, { ...(titles ? { titles } : {}), ...(confirmation ? { confirmation } : {}) });
+        return json(response, 200, { status: 'deleted', result });
       }
       return json(response, 404, { error: 'not_found' });
     } catch (error) {
@@ -619,10 +625,10 @@ export function makeServers(
     }
   });
   // The admin listener proxies nothing, so it upgrades nothing and opens no tunnel.
-  admin.on('upgrade', (request, socket) => {
+  admin.on('upgrade', contained((request, socket) => {
     if (!singleHost(request)) return invalidHostUpgrade(socket);
     socket.destroy();
-  });
+  }));
   refuseInvalidMethods(admin);
   admin.on('connect', (_request, socket) => socket.destroy());
 
@@ -662,40 +668,27 @@ export function makeServers(
   });
   refuseInvalidMethods(member);
   // Node emits CONNECT separately from ordinary requests; never open a household tunnel.
-  member.on('connect', (request, socket) => {
-    socket.on('error', () => socket.destroy());
+  member.on('connect', contained((request, socket) => {
     if (!addresses().resolve(request.headers.host)) { socket.destroy(); return; }
     refuseMethod(socket);
-  });
-  member.on('upgrade', (request, socket, head) => {
+  }));
+  member.on('upgrade', contained((request, socket, head) => {
     if (!singleHost(request)) return invalidHostUpgrade(socket);
     const household = addresses().resolve(request.headers.host);
     if (!household) {
       socket.destroy();
       return;
     }
-    const decided = (settled: HouseholdDecision) => {
+    const decided = (settled: HouseholdDecision): void | Promise<void> => {
       if (socket.destroyed) return;
-      if (settled === 'serve') {
-        householdGateway.handleUpgrade(request, socket, head, household.householdId);
-        return;
-      }
+      if (settled === 'serve') return householdGateway.handleUpgrade(request, socket, head, household.householdId);
       const { headers, body } = versionRefusal(settled);
       const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
       refuseSocket(socket, `HTTP/1.1 503 Service Unavailable\r\n${lines}Connection: close\r\n\r\n${body}`);
     };
-    if (!jellyfinVersion || jellyfinVersion.decision() === 'serve') {
-      decided('serve');
-      return;
-    }
-    // Waiting for the version: a client reset meanwhile must not be an unhandled 'error' event (see handleUpgrade).
-    const ignore = () => socket.destroy();
-    socket.on('error', ignore);
-    void jellyfinVersion.householdDecision().then((settled) => {
-      socket.off('error', ignore);
-      decided(settled);
-    });
-  });
+    if (!jellyfinVersion || jellyfinVersion.decision() === 'serve') return decided('serve');
+    return jellyfinVersion.householdDecision().then(decided);
+  }));
   return {
     admin: Object.assign(admin, { closeWebSockets: async () => 0 }),
     member: Object.assign(member, { closeWebSockets: () => householdGateway.closeWebSockets() }),
@@ -834,10 +827,10 @@ export function makeSetupServer(options: SetupServerOptions): JellyPassServer {
       answerError(response, error);
     }
   });
-  server.on('upgrade', (request, socket) => {
+  server.on('upgrade', contained((request, socket) => {
     if (!singleHost(request)) return invalidHostUpgrade(socket);
     socket.destroy();
-  });
+  }));
   refuseInvalidMethods(server);
   server.on('connect', (_request, socket) => socket.destroy());
   return Object.assign(server, { closeWebSockets: async () => 0 });
@@ -943,8 +936,33 @@ function refuseSocket(socket: Duplex, answer: string): void {
   socket.end(answer, destroy);
 }
 
-/** The admin API's (and the webhook's) answer to an error a handler threw. */
+/**
+ * A listener's 'upgrade' or 'connect' handler whose errors end that one connection, never the process: what it throws,
+ * or the promise it returns rejects with, is logged and its socket destroyed. The socket's own 'error' events (a client
+ * reset) are handled from the start, as Node detaches its listener before it emits either event.
+ */
+function contained(handler: (request: IncomingMessage, socket: Duplex, head: Buffer) => void | Promise<void>): (request: IncomingMessage, socket: Duplex, head: Buffer) => void {
+  return (request, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    const failed = (error: unknown) => {
+      console.error(JSON.stringify({ level: 'error', message: 'connection upgrade failed', detail: error instanceof Error ? error.message : String(error) }));
+      socket.destroy();
+    };
+    try {
+      handler(request, socket, head)?.catch(failed);
+    } catch (error) {
+      failed(error);
+    }
+  };
+}
+
+/** The admin API's (and the webhook's) answer to an error a handler threw; an answer already begun is cut short instead. */
 function answerError(response: ServerResponse, error: unknown): void {
+  if (response.headersSent) {
+    console.error(JSON.stringify({ level: 'error', message: error instanceof Error ? error.message : 'unknown error' }));
+    response.destroy();
+    return;
+  }
   if (error instanceof UserProvisioningError) {
     console.error(JSON.stringify({ level: 'error', message: error.message, userId: error.user.id }));
     return json(response, 502, {
@@ -959,7 +977,7 @@ function answerError(response: ServerResponse, error: unknown): void {
   if (error instanceof AdminSeerrError) return json(response, 502, { error: error.message });
   if (error instanceof SeerrPermissionsError) return json(response, error.status, { error: error.code, message: error.message, ...(error.seerrStatus !== undefined ? { seerrStatus: error.seerrStatus } : {}) });
   if (error instanceof PermissionsReadOnlyError) return json(response, 409, { error: error.message, code: error.code });
-  if (error instanceof ConflictError) return json(response, 409, { error: error.message, code: error.code });
+  if (error instanceof ConflictError) return json(response, 409, { ...error.details, error: error.message, code: error.code });
   if (error instanceof VersionConfirmationError) return json(response, 409, { error: error.message });
   if (error instanceof HouseholdAddressError) return json(response, error.code === 'address_conflict' ? 409 : 400, { error: error.message, code: error.code });
   const message = error instanceof Error ? error.message : 'unknown error';

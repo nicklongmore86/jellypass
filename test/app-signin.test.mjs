@@ -408,7 +408,8 @@ describe('household app sign-in through the gateway', { timeout: 30_000 }, () =>
     /**
      * A sign-out that Jellyfin answers but that ends no session the app knows: a throwaway session of the household's
      * member (Alice's on household A, Bob's on B), made at Jellyfin itself and first in the sign-out, as a household host
-     * relays only a member's sign-out, with `count` - 1 made-up tokens besides, in the headers and query parameters.
+     * relays only a member's sign-out, with up to `count` - 1 made-up tokens besides, in the headers and one in each token
+     * query parameter (a household host refuses a parameter given two different tokens).
      */
     let junkSerial = 0;
     const junkSignOut = async (app, host, count, headers = {}) => {
@@ -418,7 +419,7 @@ describe('household app sign-in through the gateway', { timeout: 30_000 }, () =>
       if (!throwaway.has(app)) throwaway.set(app, new Set());
       throwaway.get(app).add(AccessToken);
       const names = ['api_key', 'ApiKey', 'access_token'];
-      const query = Array.from({ length: Math.max(0, count - 3) }, (_, index) => `${names[index % names.length]}=${junk()}`).join('&');
+      const query = names.slice(0, Math.max(0, count - 3)).map((name) => `${name}=${junk()}`).join('&');
       return post(app.port, `/Sessions/Logout?${query}`, { Host: host, Authorization: `MediaBrowser Token="${AccessToken}"`, 'X-Emby-Authorization': `${WEB_AUTHORIZATION}, Token="${junk()}"`, 'X-Emby-Token': junk(), ...headers }, undefined);
     };
     /** Holds every sign-out at Jellyfin from now on, before it revokes anything, until `release`; `arrived(n)` once n are there. */
@@ -438,7 +439,7 @@ describe('household app sign-in through the gateway', { timeout: 30_000 }, () =>
 
     it('never checks another household\'s fresh session again for a flood of made-up sign-out tokens (Codex)', async (t) => {
       const app = await startApp(t, world({ passwords }));
-      // 21 sign-outs on household B, 500 made-up tokens each besides a throwaway session of Bob's.
+      // 21 sign-outs on household B, as many made-up tokens each as a sign-out may carry besides a throwaway session of Bob's.
       for (let round = 0; round < 21; round += 1) assert.equal((await junkSignOut(app, HOST_B, 500)).status, 204);
       const alice = as(HOST_A, await tokenOf(app, HOST_A, 'Alice', 'alice-pass'));
       const before = verifications(app);
@@ -447,7 +448,7 @@ describe('household app sign-in through the gateway', { timeout: 30_000 }, () =>
       assert.equal(verifications(app) - before, 1, 'the second call was answered from the cache');
     });
 
-    it('tracks a sign-out by the first value of each token query parameter only, however many it sends', async (t) => {
+    it('refuses a sign-out with two values of one token query parameter, without sending it or forgetting either token', async (t) => {
       const app = await startApp(t, world({ passwords }));
       const aliceToken = await tokenOf(app, HOST_A, 'Alice', 'alice-pass');
       const annToken = await tokenOf(app, HOST_A, 'Ann', 'ann-pass');
@@ -455,15 +456,12 @@ describe('household app sign-in through the gateway', { timeout: 30_000 }, () =>
       const ann = as(HOST_A, annToken);
       for (const headers of [alice, ann, alice, ann]) assert.equal((await me(app, headers)).status, 200);
       assert.equal(verifications(app), 2);
-      // Forwarded as sent; but Ann's token, a second api_key, is not one of the sign-out's tokens.
-      assert.equal((await post(app.port, `/Sessions/Logout?api_key=${aliceToken}&API_KEY=${annToken}`, { Host: HOST_A }, undefined)).status, 204);
-      assert.equal(app.jellyfin.logouts.length, 1);
-      assert.equal(app.jellyfin.logouts[0], aliceToken);
-      assert.equal((await me(app, alice)).text, UNAUTHORIZED);
-      // Once by the household host, whose the sign-out's tokens are, and once by the app, after.
-      assert.equal(verifications(app), 4);
-      assert.equal((await me(app, ann)).status, 200);
-      assert.equal(verifications(app), 4, 'Ann still answered from the cache');
+      // Which of the two Jellyfin would sign out is Jellyfin's to say.
+      const refused = await post(app.port, `/Sessions/Logout?api_key=${aliceToken}&API_KEY=${annToken}`, { Host: HOST_A }, undefined);
+      assert.deepEqual([refused.status, refused.text], [400, '{"error":"invalid_request"}']);
+      assert.deepEqual(app.jellyfin.logouts, []);
+      for (const headers of [alice, ann]) assert.equal((await me(app, headers)).status, 200);
+      assert.equal(verifications(app), 2, 'both still answered from the cache');
     });
 
     const from = (client, headers) => ({ ...headers, 'X-Forwarded-For': client });
@@ -1154,7 +1152,7 @@ describe('Jellyfin Enhanced Seerr, reviews and provider lookup routes on a house
     '/JellyfinEnhancedX/reviews/movie/603',
     '/JellyfinEnhanced/items',
     '/JellyfinEnhanced/items/by-providersx',
-    '/JellyfinEnhanced/item-stats/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef',
+    `/JellyfinEnhanced/item-stats/${ALICE}/0123456789abcdef0123456789abcdef`,
     '/JellyfinEnhanced/activity',
     '/JellyfinEnhanced/active-streams/sessions',
     '/JellyfinEnhanced/translate',
@@ -1238,9 +1236,8 @@ describe('Jellyfin Enhanced Seerr, reviews and provider lookup routes on a house
       '/JellyfinEnhanced/locales/en.json', '/JellyfinEnhanced/tag-styles', '/JellyfinEnhanced/tmdb/movie/603',
       '/JellyfinEnhanced/tmdb/search/movie', '/JellyfinEnhanced/tmdb/genre/movie/list', '/JellyfinEnhanced/tmdb/validate',
       '/JellyfinEnhanced/watch-providers', '/JellyfinEnhanced/anilist/reviews', '/JellyfinEnhanced/items',
-      '/JellyfinEnhanced/item-stats/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef',
-      '/JellyfinEnhanced/activity', '/JellyfinEnhanced/active-streams/sessions', '/JellyfinEnhanced/translate',
-      '/JellyfinEnhanced/translate/languages',
+      `/JellyfinEnhanced/item-stats/${ALICE}/0123456789abcdef0123456789abcdef`,
+      '/JellyfinEnhanced/translate', '/JellyfinEnhanced/translate/languages',
     ]);
     for (const path of NOT_SEERR) {
       for (const spelling of [path, path.toLowerCase(), `/emby${path}/`]) {

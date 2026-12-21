@@ -21,6 +21,64 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+## [4.9.0] - 2026-12-21
+
+This is a minor release that tightens what household hostnames relay and how
+titles stay restricted when groups or Jellyfin accounts are deleted. It refuses
+some requests that earlier releases accepted: check the first three points
+before upgrading. No environment setting has to change.
+
+- **Scripts that delete groups:** `DELETE /v1/groups/{groupId}` answers `409`
+  while some titles are restricted only by that group, until the caller says
+  whether to keep or release them. The admin page asks the same question.
+- **Jellyfin Enhanced's activity feed and active streams** are no longer
+  relayed on household hostnames by default. To offer them there, add their
+  paths to `HOUSEHOLD_PLUGIN_ROUTES`; otherwise turn them off in the plugin, or
+  it shows them as failed to load.
+- **Custom clients and scripts on household hostnames:** a request whose query
+  does not have one clear meaning is refused. Jellyfin's own clients are not
+  expected to send one.
+- **Upgrade:** state stays schema 9, with a new optional `keptRestricted` map.
+  No mobile or TV add-on update is needed; the household app API stays `v1`,
+  `apiVersion` 7.
+- **Rollback:** 4.8.0 preserves `keptRestricted` without acting on it. Before
+  rolling back, give titles marked **kept restricted** in **Grants** a group or
+  user, so that their access does not depend on it. Then set `JELLYPASS_IMAGE`
+  back to `ghcr.io/nicklongmore86/jellypass:4.8.0` and recreate the container.
+
+### Changed
+
+- **Deleting a group asks about the titles only it restricts.** The `409`
+  (`group_titles_unrestricted`) lists them with a `confirmation`; repeat the
+  request with `?titles=keep` or `?titles=release` and that `confirmation`.
+  Kept titles stay restricted to administrators until their access is changed.
+  If the titles have changed in between, the answer is `409`
+  `group_titles_changed` with the new list. `?dryRun=true` lists them without
+  deleting. Other groups are deleted at once, as before. `GET /v1/grants` gains
+  `keptRestricted`. See "Deleting a group" in docs/server-reference.md.
+- **Jellyfin Enhanced on household hostnames.** `/jellyfinenhanced/activity`
+  and `/jellyfinenhanced/active-streams/sessions` need
+  `HOUSEHOLD_PLUGIN_ROUTES`, the plugin's startup answer leaves the active
+  streams out, and item statistics are relayed for the caller only.
+- **Queries on household hostnames.** A request or WebSocket upgrade whose
+  query names an item, device, token or user ambiguously gets a fixed `400` or
+  `404`. Parameters Jellyfin takes lists of, such as `fields`, can still be
+  repeated. See docs/household-hosts.md.
+- **User objects on household hostnames** leave out the tags JellyPass manages,
+  as do tag lists and WebSocket messages; your own tags are kept. The profile
+  picker's `/Users/Public` has only the fields it shows. A WebSocket message
+  JellyPass cannot read closes that connection, and clients connect again.
+
+### Fixed
+
+- Titles stay protected for a household's remaining members when one member's
+  Jellyfin account has been deleted. The admin page names the missing accounts
+  on the group, its grants and change plans, and `GET /v1/grants` and plans list
+  them as `missingOwners`. An empty or unreadable Jellyfin user list counts as a
+  failed read, and the grant is retried.
+- An error while a WebSocket connection is set up is logged and closes that
+  connection.
+
 ## [4.8.0] - 2026-12-16
 
 This is a minor release adding the opt-in **household country filter** for
@@ -4229,7 +4287,8 @@ This release has three breaking changes. Read
 
 First versioned release.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.9.0...HEAD
+[4.9.0]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...v4.9.0
 [4.8.0]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/nicklongmore86/jellypass/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/nicklongmore86/jellypass/compare/v4.5.0...v4.6.0

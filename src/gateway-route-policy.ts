@@ -212,18 +212,16 @@ export const HOUSEHOLD_RELAY_ROUTES: readonly string[] = [
   "/items/{itemid}/themesongs",
   // Get theme videos for an item.
   "/items/{itemid}/themevideos",
-  // Existing plugin session endpoint.
-  "/jellyfinenhanced/active-streams/sessions",
-  // Existing plugin activity endpoint.
-  "/jellyfinenhanced/activity",
   // AniList reviews, not local user reviews.
   "/jellyfinenhanced/anilist/reviews",
-  // Plugin bootstrap.
+  // Plugin bootstrap. Relayed without its copy of the plugin's active streams (see withoutActiveStreams in
+  // household-gateway.ts), which has no entry here, nor has its activity feed: both tell of other households' users, as
+  // far as settings of the plugin's own allow.
   "/jellyfinenhanced/bootstrap",
   // Plugin client bundle.
   "/jellyfinenhanced/bundle.js",
-  // Existing plugin item statistics endpoint.
-  "/jellyfinenhanced/item-stats/{item}/{user}",
+  // Plugin item statistics, for the caller alone (see userScopedIds in household-gateway.ts).
+  "/jellyfinenhanced/item-stats/{user}/{item}",
   // Existing plugin item endpoint.
   "/jellyfinenhanced/items",
   // Plugin JavaScript assets.
