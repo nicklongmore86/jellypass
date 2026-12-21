@@ -211,11 +211,11 @@ as semantic-version tags. For predictable production upgrades, set
 `JELLYPASS_IMAGE` in `.env` to a versioned image such as:
 
 ```dotenv
-JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.8.0
+JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.9.0
 ```
 
-Each release is published as a semantic-version image tag, such as `4.8.0`,
-plus floating `4.8` and `4` tags that move to the newest release in that minor
+Each release is published as a semantic-version image tag, such as `4.9.0`,
+plus floating `4.9` and `4` tags that move to the newest release in that minor
 or major line; see [CHANGELOG.md](../CHANGELOG.md) for what each one contains. `latest` is rebuilt on
 every push to `main` and may include unreleased changes, so use it, or build
 from source, only to test ahead of a release.
@@ -1113,6 +1113,15 @@ keeps the setting (verified by the v4.7.0 store round-trip test). Filtered
 trending and top rated rows can be short or empty on a cold country cache and
 fill in over later loads. No mobile or TV add-on update is needed (`apiVersion` 7).
 See the [4.8.0 notes](../CHANGELOG.md#480---2026-12-16).
+4.9.0 tightens what household hostnames relay and how titles stay restricted when
+groups or Jellyfin accounts are deleted. Before upgrading, check scripts that
+delete groups (they must handle a `409`), whether you want Jellyfin Enhanced's
+activity feed and active streams on household hostnames (they now need
+`HOUSEHOLD_PLUGIN_ROUTES`), and custom clients that use household hostnames. No
+environment setting has to change. State stays schema 9 with an optional
+`keptRestricted` map. Before rolling back to 4.8.0, give titles marked **kept
+restricted** in **Grants** a group or user. No mobile or TV add-on update is
+needed (`apiVersion` 7). See the [4.9.0 notes](../CHANGELOG.md#490---2026-12-21).
 If you build from source with `compose.example.yaml`, its service is now named
 `jellypass` instead of `access-bridge`: run
 `docker compose -f compose.example.yaml up --build -d --remove-orphans` once

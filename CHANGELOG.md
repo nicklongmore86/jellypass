@@ -21,8 +21,12 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
-These changes refuse some requests that earlier releases accepted. Check the
-first three before upgrading; no environment setting has to change.
+## [4.9.0] - 2026-12-21
+
+This is a minor release that tightens what household hostnames relay and how
+titles stay restricted when groups or Jellyfin accounts are deleted. It refuses
+some requests that earlier releases accepted: check the first three points
+before upgrading. No environment setting has to change.
 
 - **Scripts that delete groups:** `DELETE /v1/groups/{groupId}` answers `409`
   while some titles are restricted only by that group, until the caller says
@@ -37,9 +41,10 @@ first three before upgrading; no environment setting has to change.
 - **Upgrade:** state stays schema 9, with a new optional `keptRestricted` map.
   No mobile or TV add-on update is needed; the household app API stays `v1`,
   `apiVersion` 7.
-- **Rollback:** earlier builds preserve `keptRestricted` without acting on it.
-  Before rolling back, give titles marked **kept restricted** in **Grants** a
-  group or user, so that their access does not depend on it.
+- **Rollback:** 4.8.0 preserves `keptRestricted` without acting on it. Before
+  rolling back, give titles marked **kept restricted** in **Grants** a group or
+  user, so that their access does not depend on it. Then set `JELLYPASS_IMAGE`
+  back to `ghcr.io/nicklongmore86/jellypass:4.8.0` and recreate the container.
 
 ### Changed
 
@@ -4282,7 +4287,8 @@ This release has three breaking changes. Read
 
 First versioned release.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.9.0...HEAD
+[4.9.0]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...v4.9.0
 [4.8.0]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/nicklongmore86/jellypass/compare/v4.6.0...v4.7.0
 [4.6.0]: https://github.com/nicklongmore86/jellypass/compare/v4.5.0...v4.6.0

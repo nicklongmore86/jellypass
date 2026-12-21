@@ -82,6 +82,22 @@ describe('CHANGELOG.md comparison links', () => {
 });
 
 describe('changelogSection with the real CHANGELOG.md', () => {
+  it('extracts 4.9.0 with what to check before upgrading and rollback guidance', () => {
+    const notes = changelogSection(CHANGELOG, 'v4.9.0');
+    assertSection(notes, {
+      version: '4.9.0', nextVersion: '4.8.0', subheadings: ['Changed', 'Fixed'],
+    });
+    const flat = notes.replace(/\s+/g, ' ');
+    for (const text of ['check the first three points before upgrading', 'No environment setting has to change',
+      'DELETE /v1/groups/{groupId}', '409', 'titles=keep', 'titles=release', 'confirmation',
+      'HOUSEHOLD_PLUGIN_ROUTES', 'schema 9', 'keptRestricted', 'missingOwners',
+      'No mobile or TV add-on update is needed', 'apiVersion',
+      '4.8.0 preserves `keptRestricted` without acting on it', 'Before rolling back']) {
+      assert.ok(flat.includes(text), `release notes include ${text}`);
+    }
+    assertNoServerDetails(notes);
+  });
+
   it('extracts 4.8.0 with opt-in, cold-cache and safe rollback guidance', () => {
     const notes = changelogSection(CHANGELOG, 'v4.8.0');
     assertSection(notes, {
