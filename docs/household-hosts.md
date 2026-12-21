@@ -143,7 +143,10 @@ routes, `/MediaSegments/{id}`, `/Shows/{id}/...`, and the `InstantMix` and
 `Similar` routes of an item, together with any `itemId` query parameter on
 them. Before any of them reaches Jellyfin, Jellyfin is asked, with the caller's
 own credentials, whether the caller may see the item; if not, the answer is a
-fixed `404` (`item_not_found`). Item images are the one exception: Jellyfin
+fixed `404` (`item_not_found`). One request has at most two items looked up,
+the path's and the query's, each once however it is spelled; one that names more
+is answered `404` without asking. Lists (`/Items?ids=...`) are not looked up, so
+they may be as long as Jellyfin takes. Item images are the one exception: Jellyfin
 serves them to anyone and clients load them without credentials. Jellyfin's
 live TV routes for its own transcoder (`/LiveTv/LiveRecordings/...`,
 `/LiveTv/LiveStreamFiles/...`) answer `404` on household hostnames.

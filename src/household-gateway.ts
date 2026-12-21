@@ -475,6 +475,7 @@ export class HouseholdGateway {
     const sessionIds = method === 'OPTIONS' ? [] : remoteSessionIds(route, query);
     if (sessionIds.length) return { kind: 'remoteControl', userIds, sessionIds };
     const itemIds = itemScopedIds(method, route, query);
+    if (itemIds.length > MAX_LOOKED_UP_ITEMS) return { kind: 'notFound' };
     return userIds.length || itemIds.length ? { kind: 'caller', userIds, itemIds } : { kind: 'proxy' };
   }
 
@@ -1792,7 +1793,21 @@ function itemScopedIds(method: string | undefined, route: string, query: URLSear
   if (itemId === undefined) return [];
   const ids = [itemId];
   for (const [name, value] of jellyfinQueryPairs(query)) if (name.toLowerCase() === 'itemid') ids.push(value);
-  return [...new Set(ids)];
+  return [...new Set(ids.map(itemIdKey))];
+}
+
+/**
+ * Most items one request has Jellyfin look up: the route's and the query's. No route of Jellyfin's API (10.11 and 12.4)
+ * takes more than one of each, Jellyfin web sends the same one in both, and lists of IDs (`ids`), however long, are not
+ * looked up here: Jellyfin answers those with what the caller may see.
+ */
+const MAX_LOOKED_UP_ITEMS = 2;
+
+/** An item ID as Jellyfin reads each spelling of a GUID (with or without dashes, braces or parentheses, in any case); any other value as it is. */
+function itemIdKey(value: string): string {
+  const match = /^(?:([0-9a-f]{32})|([({]?)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})([)}]?))$/i.exec(value);
+  if (!match || !['', '()', '{}'].includes(`${match[2] ?? ''}${match[4] ?? ''}`)) return value;
+  return (match[1] ?? (match[3] as string).replaceAll('-', '')).toLowerCase();
 }
 
 /**
