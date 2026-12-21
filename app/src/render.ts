@@ -91,11 +91,12 @@ export interface RateLimitedOutcome {
 
 /**
  * What a Get this or Cancel refused for too many tries says: the wait, rounded up to whole minutes, when the server said
- * how long ("Too many tries. Try again in 2 minutes."); `fallback` (the fixed words) when it did not.
+ * how long ("Too many tries. Try again in 2 minutes."), in whole hours past two hours; `fallback` (the fixed words) when it did not.
  */
 export function rateLimitedText(retryAfterSeconds: number | undefined, fallback: string): string {
   if (retryAfterSeconds === undefined || !Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) return fallback;
   const minutes = Math.ceil(retryAfterSeconds / 60);
+  if (minutes > 120) return `Too many tries. Try again in ${Math.ceil(minutes / 60)} hours.`;
   return `Too many tries. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
 }
 

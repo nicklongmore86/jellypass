@@ -3,6 +3,7 @@ import { NEVER_STORE } from './app-assets.js';
 import { DispatchQueueFullError, FairDispatcher } from './fair-dispatcher.js';
 import {
   DEFAULT_GET_THIS_LIMITS,
+  GetThisDailyLimitError,
   type GetThisLimits,
   type HouseholdRequests,
   type OwnView,
@@ -509,7 +510,7 @@ interface HouseholdCaches {
 }
 
 class AppAnswer extends Error {
-  /** For a `429` from the "Get this" budgets: whole seconds until the budget that refused the call starts again. */
+  /** For a `429` from the "Get this" limits: whole seconds until the one that refused the call takes another. */
   public readonly retryAfterSeconds: number | undefined;
 
   public constructor(public readonly outcome: Exclude<AppOutcome, 'ok'>, retryAfterSeconds?: number) {
@@ -548,8 +549,14 @@ class SkippedLookup extends Error {
   }
 }
 
-/** Which "Get this" budget refused a call, as the log names it. */
-type GetThisLimiter = 'user' | 'ip' | 'household';
+/** Which "Get this" budget refused a call, as the log names it (`daily`: the member's limit in 24 hours). */
+type GetThisLimiter = 'user' | 'ip' | 'household' | 'daily';
+
+/** The `429` for a call a "Get this" limit refused, logged once, naming that limit and nothing about the caller. */
+function getThisRefused(endpoint: 'get' | 'cancel', limiter: GetThisLimiter, limit: number, retryAfterSeconds: number): AppAnswer {
+  console.warn(JSON.stringify({ level: 'warn', message: 'household app get this limit reached', endpoint, limiter, limit, retryAfterSeconds }));
+  return new AppAnswer('rate_limited', retryAfterSeconds);
+}
 
 interface Route {
   endpoint: AppEndpoint;
@@ -1305,7 +1312,7 @@ export class HouseholdApp implements HouseholdAppHandler {
   /**
    * "Get this" (see {@link HouseholdRequests}). Only the call decides what happens before the answer: its input and the
    * caller's own submission budgets (per user, per client address and per household, counted for every valid call and
-   * never given back). Then the same `202` always follows, before anything is read about the caller's eligibility or
+   * never given back), then the caller's own daily limit (see HouseholdRequests.submit). Then the same `202` always follows, before anything is read about the caller's eligibility or
    * the title: both are decided in the background, and nothing the caller can call waits on them.
    */
   async #getThis(caller: JellyfinCaller, context: HouseholdAppRequest, request: IncomingMessage, mediaType: MediaType, input: string): Promise<unknown> {
@@ -1314,14 +1321,19 @@ export class HouseholdApp implements HouseholdAppHandler {
     const seasons = getThisSeasons(mediaType, await readBody(request));
     const callerId = normalizedUserId(caller.id);
     this.#spendGetThisBudgets('get', callerId, context);
-    await requests.submit({
-      householdId: context.householdId,
-      callerId,
-      mediaType,
-      tmdbId,
-      seasons,
-      ownView: () => this.#ownView(caller, context, mediaType, tmdbId),
-    });
+    try {
+      await requests.submit({
+        householdId: context.householdId,
+        callerId,
+        mediaType,
+        tmdbId,
+        seasons,
+        ownView: () => this.#ownView(caller, context, mediaType, tmdbId),
+      });
+    } catch (error) {
+      if (error instanceof GetThisDailyLimitError) throw getThisRefused('get', 'daily', error.limit, error.retryAfterSeconds);
+      throw error;
+    }
     return GET_THIS_ACCEPTED;
   }
 
@@ -1340,9 +1352,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     ];
     for (const [limiter, counter, key, limit] of budgets) {
       if (counter.increment(key) <= limit) continue;
-      const retryAfterSeconds = Math.max(1, Math.ceil(counter.resetsIn(key) / 1000));
-      console.warn(JSON.stringify({ level: 'warn', message: 'household app get this limit reached', endpoint, limiter, limit, retryAfterSeconds }));
-      throw new AppAnswer('rate_limited', retryAfterSeconds);
+      throw getThisRefused(endpoint, limiter, limit, Math.max(1, Math.ceil(counter.resetsIn(key) / 1000)));
     }
   }
 

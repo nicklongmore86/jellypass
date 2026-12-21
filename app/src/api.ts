@@ -25,8 +25,8 @@ export class ApiError extends Error {
   }
 }
 
-/** The longest wait taken at its word, in seconds (the server's longest window); a longer one is capped. */
-const MAX_RETRY_AFTER_SECONDS = 3600;
+/** The longest wait taken at its word, in seconds (a day: the server's longest limit); a longer one is capped. */
+const MAX_RETRY_AFTER_SECONDS = 86_400;
 
 /** A wait in whole seconds, from a `Retry-After` header (seconds) or the body's `retryAfterSeconds`; undefined if neither says one. */
 export function retryAfterOf(header: string | null, body: unknown): number | undefined {

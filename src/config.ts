@@ -3,7 +3,7 @@ import { publicProbeUrls } from './self-check.js';
 import { parseAdditionalPluginRoutes } from './gateway-route-policy.js';
 import { parseTrustedProxies } from './client-ip.js';
 import { isTmdbCredential } from './tmdb.js';
-import { DEFAULT_GET_THIS_LIMITS, type GetThisLimits } from './household-requests.js';
+import { DEFAULT_GET_THIS_DAILY_LIMIT, DEFAULT_GET_THIS_LIMITS, type GetThisLimits } from './household-requests.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 const LOG_LEVEL_ALIASES: Record<string, LogLevel> = {
@@ -33,6 +33,8 @@ const JELLYFIN_WEBSOCKET_LOST_TIMEOUT_MS = 60_000;
 const MAX_GET_THIS_LIMIT = 100_000;
 /** The longest GET_THIS_WINDOW_SECONDS taken: an hour, the longest wait the apps show as asked. */
 const MAX_GET_THIS_WINDOW_SECONDS = 3600;
+/** The highest GET_THIS_DAILY_LIMIT_PER_USER taken: well within the records kept for a household, which it is counted from. */
+const MAX_GET_THIS_DAILY_LIMIT = 1000;
 
 export interface Config {
   jellyfinPublicUrls: string[];
@@ -97,6 +99,8 @@ export interface Config {
    * GET_THIS_LIMIT_PER_IP (per client address), GET_THIS_LIMIT_PER_HOUSEHOLD, each in every GET_THIS_WINDOW_SECONDS.
    */
   getThisLimits: GetThisLimits;
+  /** GET_THIS_DAILY_LIMIT_PER_USER: the titles one member may ask for in any 24 hours (cancels do not count). */
+  getThisDailyLimit: number;
 }
 
 /**
@@ -234,6 +238,7 @@ function readConfig(): Config {
     trustedProxies,
     ...(jellyfinUntestedVersionOk ? { jellyfinUntestedVersionOk } : {}),
     getThisLimits,
+    getThisDailyLimit: positiveIntegerEnvironment('GET_THIS_DAILY_LIMIT_PER_USER', DEFAULT_GET_THIS_DAILY_LIMIT, MAX_GET_THIS_DAILY_LIMIT),
   };
 }
 

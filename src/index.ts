@@ -164,6 +164,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
     background,
     record: (result) => service.recordGetThis(result),
     recordBranch: (branch) => service.recordGetThisBranch(branch),
+    dailyLimitPerUser: config.getThisDailyLimit,
   }) : undefined;
   // Throws on an address map that conflicts with itself or with the legacy rule, so such a configuration never starts.
   // Kids mode; closed on shutdown, which aborts its lookup of Jellyfin's administrators under way.

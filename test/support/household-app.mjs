@@ -1060,7 +1060,8 @@ function sees(user, item) {
  * `requests: false` to serve no "Get this", `loginFailureDelayMs` for the least time a refused household sign-in
  * takes (default 0, so tests not about it never wait), `loginTimeoutMs` for how long a sign-in waits for Jellyfin,
  * `addresses` for the address map (household → `{ origin, aliases }`), `kids` for Kids mode, and `memberWebhook` for
- * LEGACY_WEBHOOK_ON_MEMBER_PORT, `tvEnvHouseholds` for TV_ADDON_HOUSEHOLDS, `getThisLimits` for the "Get this" budgets. The member listener is at `port`, the admin listener at `adminPort`.
+ * LEGACY_WEBHOOK_ON_MEMBER_PORT, `tvEnvHouseholds` for TV_ADDON_HOUSEHOLDS, `getThisLimits` for the "Get this" budgets, `getThisDailyLimit` for a
+ * member's cap in 24 hours. The member listener is at `port`, the admin listener at `adminPort`.
  */
 export async function startApp(t, state = world(), options = {}) {
   const seerr = options.seerr ? { ...options.seerr, close: async () => undefined } : await createFakeSeerr(state);
@@ -1129,6 +1130,7 @@ export async function startApp(t, state = world(), options = {}) {
     recordBranch: (branch) => service.recordGetThisBranch(branch),
     ...(options.now ? { now: options.now } : {}),
     recordDelayMs: options.recordDelayMs ?? 0,
+    ...(options.getThisDailyLimit !== undefined ? { dailyLimitPerUser: options.getThisDailyLimit } : {}),
   });
   // Kids mode (`kids: true`), managed through the admin listener's /v1/groups/{id}/kids.
   // `kids` may also be KidsAdmin's options (such as `administratorsTtlMs`).

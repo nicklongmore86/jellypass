@@ -378,6 +378,17 @@ and `GET_THIS_WINDOW_SECONDS` (see the
 header, the whole seconds until the limit that refused it starts again, and the
 apps say "Too many tries. Try again in N minutes." (rounded up).
 
+**Daily limit.** A member may also ask for at most 30 titles in any 24 hours
+(`GET_THIS_DAILY_LIMIT_PER_USER`), refused with the same `429` and the seconds
+until their next one. One call counts one, whatever seasons it asks for, and
+the same whether the title is requested in Seerr, already requested by someone
+else or already in Jellyfin, so the limit says nothing about other households.
+It is counted from the household's saved requests and holds across restarts. A
+call that leaves no request (not allowed to ask, already in the library or
+asked for, refused by Seerr, an error) does not count, nor does a request that
+failed or was declined. A cancelled request still counts, so asking and
+cancelling in turn is no way round it; cancelling itself is never refused by it.
+
 **All missing seasons and collections.** A series page has **Get all missing
 seasons**: one press sends the same single call as Select all then Get this,
 for every season the household neither has nor asked for (it counts 1). A

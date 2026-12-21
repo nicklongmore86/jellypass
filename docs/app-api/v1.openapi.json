@@ -1193,14 +1193,14 @@
         }
       },
       "RateLimited": {
-        "description": "429 too_many_requests. From the \"Get this\" submission budgets (POST /movie/{tmdbId}/get, /tv/{tmdbId}/get and /requests/{id}/cancel, which share them), it also says how long until the budget that refused the call starts again: the Retry-After header and retryAfterSeconds, the same whole seconds (added in apiVersion 5). Any other 429 carries neither: a client falls back to fixed wording.",
+        "description": "429 too_many_requests. From the \"Get this\" submission budgets (POST /movie/{tmdbId}/get, /tv/{tmdbId}/get and /requests/{id}/cancel, which share them), it also says how long until the budget that refused the call starts again: the Retry-After header and retryAfterSeconds, the same whole seconds (added in apiVersion 5). The two POST .../get calls also have a daily limit per member (30 titles in any 24 hours by default), refused the same way, so a wait can be as long as a day. Any other 429 carries neither: a client falls back to fixed wording.",
         "headers": {
           "Retry-After": {
             "description": "Whole seconds until the \"Get this\" budget that refused the call starts again; only with retryAfterSeconds.",
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 3600
+              "maximum": 86400
             }
           }
         },
@@ -1345,7 +1345,7 @@
                 "description": "Whole seconds until the budget that refused the call starts again, as the Retry-After header says. Added in apiVersion 5.",
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 3600
+                "maximum": 86400
               }
             }
           }
