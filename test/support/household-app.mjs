@@ -1138,7 +1138,7 @@ export async function startApp(t, state = world(), options = {}) {
     ...(kids ? { kids } : {}),
     ...(options.trustedProxies ? { trustedProxies: options.trustedProxies } : {}),
     ...(options.memberWebhook ? { memberWebhook: true } : {}),
-    householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) },
+    householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...options.gateway, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) },
     ...(options.seerrPermissions === false ? {} : { seerrPermissions: new SeerrPermissions({ seerr: admin, users: () => service.listUsers() }) }),
     ...(options.requests === false ? {} : {
       titleHolds: requests,

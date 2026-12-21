@@ -9,7 +9,7 @@ import { AdminActionLimitError, AdminSeerrError, type AdminRequests } from './ad
 import { ADMIN_APP_JS, ADMIN_FAVICON_SVG, ADMIN_HTML, ADMIN_STYLES } from './admin-ui.js';
 import { APP_PERMISSIONS_POLICY, AppAssets, NEVER_STORE } from './app-assets.js';
 import { expiredSessionCookie, hasSessionCookie, isSameOriginRequest, isSecureRequest, sessionCookie, type WebAuth } from './auth.js';
-import { ClientIpResolver } from './client-ip.js';
+import { ClientIpResolver, clientNetwork } from './client-ip.js';
 import type { LogLevel } from './config.js';
 import { HouseholdAddresses, HouseholdAddressError, normalizeEntry } from './household-addresses.js';
 import { HouseholdGateway } from './household-gateway.js';
@@ -62,6 +62,9 @@ export interface ServerOptions {
     logLevel?: LogLevel;
     /** The least time a refused household sign-in takes, in milliseconds (default one second). */
     loginFailureDelayMs?: number;
+    /** The first and the longest wait added to sign-ins for a name that failed often elsewhere, in milliseconds (default 250 and 5000). */
+    loginNameDelayStepMs?: number;
+    loginNameDelayMaxMs?: number;
     /** How long a household sign-in waits for Jellyfin, in milliseconds (default 15 seconds). */
     loginTimeoutMs?: number;
     /** How long a sign-out through a household host may take at Jellyfin, in milliseconds (default 15 seconds). */
@@ -291,7 +294,7 @@ export function makeServers(
         }
         let login: { token: string; username: string } | null;
         try {
-          login = await webAuth.login(body.username, body.password, clientIp.resolve(request.socket.remoteAddress, request.headers['x-forwarded-for']));
+          login = await webAuth.login(body.username, body.password, clientNetwork(clientIp.resolve(request.socket.remoteAddress, request.headers['x-forwarded-for'])));
         } catch (error) {
           if (error instanceof Error && error.message === 'too_many_login_attempts') {
             return json(response, 429, { error: 'too_many_login_attempts' });

@@ -87,6 +87,14 @@ second after the attempt, so no answer tells a member's name from anyone
 else's. The exception is the sign-in rate limit: `429`
 (`too_many_login_attempts`) still answers at once. See [the household access design](household-access.md).
 
+The limit is 20 sign-ins in five minutes, right or wrong, from one client: an
+IPv4 address, or an IPv6 /64 (a home has at least one, and any device in it can
+take any address there). That is far more than a family signing in on every TV
+at once needs. Wrong passwords for one name from *other* clients never lock it
+out: past five in 15 minutes, sign-ins for that name on that household's address
+wait first, longer with each failure and at most five seconds, then the right
+password works as usual. A household's own mistypes never slow it down.
+
 Quick Connect is never offered on a household hostname, whatever Jellyfin's
 own setting: it signs in whoever authorizes the code, without the membership
 check above. `GET /QuickConnect/Enabled` answers `false`, and every other
