@@ -486,6 +486,51 @@ or `/manual` ends it: with groups or users the title is theirs, and with
 `{"groupIds": []}` and no request or manual user on it, it is released. A later
 request for the title gives its household access as usual.
 
+### Forgetting a person
+
+Deleting someone's account in Jellyfin leaves what JellyPass recorded about
+them: group membership, their requests and access on titles, "Get this"
+requests, hidden titles, Kids settings and sign-in marks, all under their
+Jellyfin user ID (JellyPass never stores names). To remove it:
+
+1. Delete the account in Jellyfin. While it exists, JellyPass refuses
+   (`409 person_account_exists`): the person's next request or household save
+   would only record them again.
+2. Delete the person in Seerr too, if they are to be gone from there. Seerr can
+   otherwise still send JellyPass their ID with a new request.
+3. In the admin site, **Groups → Deleted Jellyfin accounts** lists the accounts
+   Jellyfin no longer has that JellyPass still holds records of. Choose
+   **Forget…**.
+
+No private title becomes visible unless you choose that. Titles **only** that
+person was on are listed first, with the same choice as for
+[deleting a group](#deleting-a-group): **Keep them restricted** (the default) or
+**Release them to everyone**. Every other title keeps its remaining audience.
+What the person had asked for in Seerr and has not arrived yet is held for no
+household when it does (**Requests → Held titles**), except that a household
+following the title in the app still gets it. For that JellyPass reads the
+person's requests from Seerr first, and changes nothing if Seerr cannot be read.
+A household app request of theirs that is still being settled is waited for
+(`409 person_request_in_progress`; try again after a few minutes). A record that
+still decides something for others, such as the request a title was granted for,
+stays without saying whose it was.
+
+It cannot be undone, and it does not reach:
+
+- copies of the state file: your backups, `*.bak` files JellyPass wrote before
+  an upgrade, and volume snapshots;
+- logs already written (see [Log rotation](#log-rotation));
+- Jellyfin (playback history, activity log, devices) and Seerr (the user, their
+  requests, their notification settings);
+- free text an administrator typed, such as a group's name or the label of a
+  Kids device.
+
+Through the API, `GET /v1/people` lists them and `DELETE /v1/people/{userId}`
+forgets one. It answers `409 person_titles_unrestricted` (or
+`person_titles_changed`) with `titles` and a `confirmation`, repeated with
+`?titles=keep` or `?titles=release` and `&confirmation=...`, as for a group;
+`?dryRun=true` only lists. `404` means JellyPass holds nothing about the account.
+
 ### Request backfill
 
 The `MEDIA_AVAILABLE` webhook is the fast path, but some Seerr releases fail to
@@ -1414,7 +1459,9 @@ since JellyPass started).
 
 To clear the warning, **Edit** the group and save it, which leaves out the
 deleted accounts. Through the API, send `PUT /v1/groups/{groupId}` without them:
-an ID Jellyfin does not have is still refused there.
+an ID Jellyfin does not have is still refused there. That clears only the
+membership; to remove everything JellyPass holds about the person, see
+[Forgetting a person](#forgetting-a-person).
 
 A user list that fails to load, or comes back empty or unreadable, is never read
 as deleted accounts: nothing is written and the grant is retried.
@@ -1442,7 +1489,7 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `PUT` | `/v1/groups/{id}/origin-filter` | Set the household's country filter for Discover rows: `{"countries": ["US", "GB"]}` (ISO 3166-1 alpha-2 codes, at most 100, upper-cased and deduplicated) turns it on with those countries; `{"countries": []}` turns it off. Answers `{"status": "saved", "originCountries": [...]}`. Off by default. Applies to every Discover browse row, trending and top rated included; search, title pages, collections and "Get this" are never filtered. Admin authentication required. See [Country filter](app-design.md#country-filter-discover-rows). |
 | `PUT` | `/v1/jellyfin/version/confirmation` | Allow the untested version Jellyfin runs now: `{"version": "..."}`, exactly as `GET /v1/jellyfin/version` reports it (`409 jellyfin_version_changed` otherwise). |
 | `DELETE` | `/v1/jellyfin/version/confirmation` | Withdraw that confirmation. |
-| `GET` | `/v1/grants` | List grants and synchronization state, with `missingOwners` for owners Jellyfin no longer has and `keptRestricted` for a title kept restricted when its last group was deleted. |
+| `GET` | `/v1/grants` | List grants and synchronization state, with `missingOwners` for owners Jellyfin no longer has and `keptRestricted` for a title kept restricted when its last group was deleted or the last person on it forgotten (`groupId` is then empty). |
 | `GET` | `/v1/grants/{itemId}/plan` | Preview changes for one grant. |
 | `DELETE` | `/v1/grants/{itemId}/requests/{requestId}` | Revoke one request owner; supports `?dryRun=true`. |
 | `PUT` | `/v1/grants/{itemId}/groups` | Replace assigned groups; supports `?dryRun=true`. |
@@ -1461,6 +1508,8 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `DELETE` | `/v1/groups/{groupId}` | Delete a group and reconcile affected grants. `409` with the `titles` and a `confirmation` while only this group restricts some titles; repeat with `?titles=keep` or `?titles=release` and `&confirmation=...`. `?dryRun=true` lists them without deleting. See [Deleting a group](#deleting-a-group). |
 | `GET` | `/v1/users` | List Jellyfin users. |
 | `POST` | `/v1/users` | Create a non-administrator Jellyfin user and assign a group. |
+| `GET` | `/v1/people` | People JellyPass holds records of whose Jellyfin account is gone: `userId`, `groupIds`, and how many `titles` and household app `requests` name them. |
+| `DELETE` | `/v1/people/{userId}` | Forget one: remove those records. `409` while the Jellyfin account exists (`person_account_exists`), a request is being settled (`person_request_in_progress`), or titles only they are on are undecided; repeat with `?titles=keep` or `?titles=release` and `&confirmation=...`. `?dryRun=true` lists them without changing anything. See [Forgetting a person](#forgetting-a-person). |
 | `PUT` | `/v1/users/{userId}/sign-in` | Mark a non-administrator user passwordless (`{"passwordless": true}`) for one-tap household sign-in. |
 | `GET` | `/v1/seerr/permissions` | Seerr's request permissions for new users (`defaults`) and for every Jellyfin user (`users`: `jellyfinUserId`, `name`, `isJellyfinAdministrator`, `seerr`: `null` when not in Seerr, else `{id, canRequest, autoApprove: "on" \| "off" \| "partial_movie" \| "partial_tv", requestMovie, requestTv, implicit?, editable}`). See [Seerr request permissions](#seerr-request-permissions). |
 | `GET` | `/v1/seerr/permissions/defaults` | `{defaults}` alone. |

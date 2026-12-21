@@ -1432,6 +1432,65 @@ describe('admin UI grants and in-page confirmations', () => {
     assert.match(note('#plan-content'), /gone-id/);
   });
 
+  describe('forgetting a person whose Jellyfin account is gone', () => {
+    const PEOPLE = { 'GET /v1/people': { status: 200, body: { people: [{ userId: 'gone-id', groupIds: ['grove'], titles: 2, requests: 1 }] } } };
+    const refused = (code, confirmation) => ({ status: 409, body: { error: 'raw', code, titles: [{ itemId: 'zebra-id', name: 'Zebra' }], confirmation } });
+    const paths = (sent) => sent.map(([method, path]) => method + ' ' + path);
+    async function forgetting(answers) {
+      const context = await grantsPage({ ...PEOPLE, ...answers });
+      context.page.document.querySelector('#deleted-people-list button').dispatchEvent(new context.page.window.Event('click'));
+      await context.page.settle();
+      return context;
+    }
+
+    it('lists them with what is kept about them, and shows no list when there is nobody or no answer', async () => {
+      const { byId } = await grantsPage(PEOPLE);
+      assert.equal(byId('deleted-people').hidden, false);
+      assert.match(byId('deleted-people-list').textContent, /gone-id.*Grove · 2 titles · 1 household request/);
+      assert.equal((await grantsPage({ 'GET /v1/people': { status: 200, body: { people: [] } } })).byId('deleted-people').hidden, true);
+      const failed = await grantsPage({ 'GET /v1/people': { status: 502, body: { error: 'Jellyfin GET /Users returned 502' } } });
+      assert.equal(failed.byId('deleted-people').hidden, true);
+      assert.match(failed.byId('grants-list').textContent, /Zebra Film/);
+    });
+
+    it('says what stays elsewhere, and removes nothing until it is confirmed', async () => {
+      const { page, sent, byId } = await forgetting({});
+      assert.match(byId('confirm-detail').textContent, /backups.*logs.*Jellyfin.*Seerr/);
+      page.escape('confirm-dialog');
+      await page.settle();
+      assert.deepEqual(sent, []);
+    });
+
+    it('keeps the titles only they were on restricted by default, and asks again when those changed', async () => {
+      const { page, sent, byId } = await forgetting({
+        'DELETE /v1/people/gone-id': refused('person_titles_unrestricted', 'c1'),
+        'DELETE /v1/people/gone-id?titles=release&confirmation=c1': refused('person_titles_changed', 'c2'),
+      });
+      await page.accept('confirm-dialog');
+      assert.equal(byId('group-titles-title').textContent, 'Forget this person: 1 title would become public');
+      assert.match(byId('group-titles-text').textContent, /Only this person is on this title\./);
+      assert.equal(byId('group-titles-accept').textContent, 'Forget person');
+      assert.equal(byId('group-titles-keep').checked, true);
+      byId('group-titles-keep').checked = false;
+      byId('group-titles-release').checked = true;
+      await page.accept('group-titles-dialog');
+      assert.match(byId('group-titles-text').textContent, /The list changed/);
+      assert.equal(byId('group-titles-keep').checked, true);
+      await page.accept('group-titles-dialog');
+      assert.deepEqual(paths(sent), ['DELETE /v1/people/gone-id', 'DELETE /v1/people/gone-id?titles=release&confirmation=c1', 'DELETE /v1/people/gone-id?titles=keep&confirmation=c2']);
+      assert.equal(page.toast(), 'Person forgotten');
+    });
+
+    it('says why a title is still restricted, naming nobody', async () => {
+      const kept = grant(GRANT_ID, { requests: { 17: '' }, owners: [], keptRestricted: { groupId: '', groupName: 'a removed person', at: '2026-01-02T00:00:00.000Z' } });
+      const { page, byId } = await grantsPage({}, [kept]);
+      cardButton(page, 'Zebra Film', 'Access').dispatchEvent(new page.window.Event('click'));
+      assert.match(byId('access-kept').textContent, /^Kept restricted when a person was forgotten on 2026-01-02\./);
+      cardButton(page, 'Zebra Film', 'Request grants').dispatchEvent(new page.window.Event('click'));
+      assert.match(byId('requests-list').textContent, /Unknown requesterRequest 17Revoke/);
+    });
+  });
+
   it('deletes a group only after confirming in the page', async () => {
     const { page, sent, byId } = await grantsPage();
     const remove = () => [...page.document.querySelectorAll('#groups-list button')].find((entry) => entry.textContent === 'Delete').dispatchEvent(new page.window.Event('click'));

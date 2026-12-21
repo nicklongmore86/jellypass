@@ -257,12 +257,12 @@ export interface GrantState {
 }
 
 /**
- * A grant kept active with nobody on it: its last group was deleted and an administrator chose to keep the title
- * restricted, so it is blocked for every non-administrator. It lasts until an administrator sets the grant's groups or
+ * A grant kept active with nobody on it: its last group was deleted, or the last person on it forgotten, and an
+ * administrator chose to keep the title restricted, so it is blocked for every non-administrator. It lasts until an administrator sets the grant's groups or
  * manual users (none releases the title); nothing automatic ends it, and it follows the grant to another item.
  */
 export interface KeptRestricted {
-  /** The deleted group, for administrators to recognize. */
+  /** The deleted group, for administrators to recognize; '' when it was kept as a person was forgotten (who is not). */
   groupId: string;
   groupName: string;
   at: string;
@@ -346,7 +346,8 @@ export interface AppWithdrawal {
   requesterId?: string;
   /**
    * With `requester`, a genuine request whose requester's Jellyfin ID is not known (an administrator declined or
-   * cancelled the request of a Seerr user no Jellyfin user is linked to): it becomes a title hold all the same (see
+   * cancelled the request of a Seerr user no Jellyfin user is linked to, or the requester was forgotten, see
+   * AccessService.forgetPerson): it becomes a title hold all the same (see
    * GrantStore.becomesTitleHold), its grant recording the request with no requester (UNKNOWN_REQUESTER). A withdrawal
    * with `requesterId` becomes one with or without this.
    */
@@ -438,7 +439,7 @@ export interface AppRequestIntent {
 export interface AppRequestRecord {
   /** The household whose host the call was made on; never changed by membership. */
   householdId: string;
-  /** The member who asked, normalized (32 lowercase hex digits). */
+  /** The member who asked, normalized (32 lowercase hex digits); '' once they were forgotten (AccessService.forgetPerson). */
   jellyfinUserId: string;
   mediaType: 'movie' | 'tv';
   tmdbId: number;

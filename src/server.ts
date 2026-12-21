@@ -532,6 +532,15 @@ export function makeServers(
         const user = await service.setUserPasswordless(validId(segments[2], 'userId'), body.passwordless);
         return json(response, 200, { status: 'saved', user });
       }
+      if (request.method === 'GET' && url.pathname === '/v1/people') {
+        return json(response, 200, { people: await service.listDeletedPeople() });
+      }
+      if (request.method === 'DELETE' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'people') {
+        requireJsonIfBody(request);
+        const userId = validId(segments[2], 'userId');
+        if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewForgetPerson(userId) });
+        return json(response, 200, { status: 'forgotten', result: await service.forgetPerson(userId, titlesChoice(url)) });
+      }
       if (request.method === 'GET' && url.pathname === '/v1/requests/recent') {
         return json(response, 200, { requests: await service.listRecentRequests(RECENT_REQUESTS_LIMIT) });
       }
@@ -619,10 +628,7 @@ export function makeServers(
         requireJsonIfBody(request);
         const groupId = validId(segments[2], 'groupId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewDeleteGroup(groupId) });
-        const titles = url.searchParams.get('titles');
-        if (titles !== null && titles !== 'keep' && titles !== 'release') throw new Error('titles must be keep or release');
-        const confirmation = url.searchParams.get('confirmation');
-        const result = await service.deleteGroup(groupId, { ...(titles ? { titles } : {}), ...(confirmation ? { confirmation } : {}) });
+        const result = await service.deleteGroup(groupId, titlesChoice(url));
         return json(response, 200, { status: 'deleted', result });
       }
       return json(response, 404, { error: 'not_found' });
@@ -1078,6 +1084,14 @@ function optionalBoolean(value: unknown, name: string): boolean {
   if (value === undefined) return false;
   if (typeof value !== 'boolean') throw new Error(`${name} must be a boolean`);
   return value;
+}
+
+/** What an administrator decided about titles that would become public, and the confirmation it was decided on. */
+function titlesChoice(url: URL): { titles?: 'keep' | 'release'; confirmation?: string } {
+  const titles = url.searchParams.get('titles');
+  if (titles !== null && titles !== 'keep' && titles !== 'release') throw new Error('titles must be keep or release');
+  const confirmation = url.searchParams.get('confirmation');
+  return { ...(titles ? { titles } : {}), ...(confirmation ? { confirmation } : {}) };
 }
 
 function validId(value: string | undefined, name: string): string {

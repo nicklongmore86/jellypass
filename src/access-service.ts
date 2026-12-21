@@ -7,6 +7,7 @@ import type { HouseholdAddressEntry } from './household-addresses.js';
 import { JellyfinError, type JellyfinClient } from './jellyfin.js';
 import { Metrics } from './metrics.js';
 import { RECENT_REQUESTS_LIMIT, SeerrError, type SeerrClient } from './seerr.js';
+import type { ForgetPerson, PersonRecords } from './person-records.js';
 import { normalizeId, TV_ADDON_LOCKED, UNKNOWN_REQUESTER, type GrantMove, type GrantRemainder, type GrantStore, type HiddenTitle, type HideTitleResult } from './store.js';
 import type {
   AccessGroup,
@@ -38,6 +39,7 @@ const AVAILABLE_MEDIA_STATUSES = new Set([4, 5]);
 // Seerr (v3.5.0) request statuses: 2 = approved, 5 = completed. Pending (1), declined (3) and failed (4) requests are
 // listed too, and their media can be available through someone else's request.
 const GRANTABLE_REQUEST_STATUSES = new Set([2, 5]);
+const DECLINED_REQUEST_STATUS = 3;
 
 /** What a household app join did: see AccessService.joinHousehold. */
 export type HouseholdJoinResult = 'joined' | 'already' | 'refused' | 'ungranted' | 'error' | 'cancelled';
@@ -116,6 +118,9 @@ export interface GroupDeletion {
   /** Names this group and exactly these titles: a deletion decided on them must send it back. */
   confirmation: string;
 }
+
+/** The titles that only a person is on, which forgetting them would make public (see AccessService.forgetPerson). */
+export type PersonDeletion = Omit<GroupDeletion, 'groupId'>;
 
 export class UserProvisioningError extends Error {
   public constructor(
@@ -1449,7 +1454,16 @@ export class AccessService {
       if (!this.#requesterWithdrew(event.request.id)) throw new Error(`Seerr request ${event.request.id} is missing a Jellyfin user ID`);
       userId = UNKNOWN_REQUESTER;
     }
-    return { itemId, userId, ...(mediaType ? { mediaType } : {}) };
+    return { itemId, userId: this.#recordedRequester(event.request.id, userId), ...(mediaType ? { mediaType } : {}) };
+  }
+
+  /**
+   * Whom a grant records for a request: the requester Seerr names, but nobody for one withdrawn with no requester
+   * (AppWithdrawal `requesterId`): it gives them nothing, and they may have been forgotten since (see forgetPerson).
+   */
+  #recordedRequester(requestId: string, userId: string): string {
+    const withdrawal = this.#store.getAppWithdrawal(requestId);
+    return withdrawal?.requester && !withdrawal.requesterId ? UNKNOWN_REQUESTER : userId;
   }
 
   /**
@@ -1491,7 +1505,8 @@ export class AccessService {
             : await seerr.getRequest(requestId);
           throwIfAborted(signal);
           const itemId = requestItemId(request);
-          const userId = request.requestedBy?.jellyfinUserId || (withdrew ? UNKNOWN_REQUESTER : undefined);
+          const requester = request.requestedBy?.jellyfinUserId || (withdrew ? UNKNOWN_REQUESTER : undefined);
+          const userId = requester && this.#recordedRequester(requestId, requester);
           const existing = itemId ? this.#store.get(itemId) : undefined;
           if (!itemId || userId === undefined || (existing && (Object.keys(existing.requests).length === 0 || requestId in existing.requests))) {
             result.skipped += 1;
@@ -1802,14 +1817,9 @@ export class AccessService {
 
   #groupDeletion(groupId: string): GroupDeletion {
     const id = normalizeId(groupId);
-    const names = new Map(this.#store.getCatalog().items.map((item) => [normalizeId(item.id), item.name]));
-    const titles = this.#store.listItemsOnlyInGroup(id).map((itemId) => {
-      const name = names.get(itemId);
-      return { itemId, ...(name !== undefined ? { name } : {}) };
-    });
+    const titles = this.#titled(this.#store.listItemsOnlyInGroup(id));
     // The group's creation time too, so an answer about a deleted group is none about another made under its ID.
-    const seen = JSON.stringify([id, this.#store.getGroup(id)?.createdAt, titles.map((title) => title.itemId)]);
-    return { groupId: id, titles, confirmation: createHash('sha256').update(seen).digest('hex') };
+    return { groupId: id, titles, confirmation: confirmationOf([id, this.#store.getGroup(id)?.createdAt, titles.map((title) => title.itemId)]) };
   }
 
   /**
@@ -1840,6 +1850,110 @@ export class AccessService {
         keptRestricted: choice.titles === 'release' ? [] : itemIds,
         released: choice.titles === 'release' ? itemIds : [],
       };
+    });
+  }
+
+  /** The people JellyPass holds records of whose Jellyfin account is gone: who can be forgotten (see forgetPerson). */
+  public async listDeletedPeople(): Promise<PersonRecords[]> {
+    const listed = new Set((await this.#listedUsers()).map((user) => normalizedIdKey(user.Id)));
+    return this.#store.listPeople().filter((person) => !listed.has(normalizedIdKey(person.userId)));
+  }
+
+  /** What forgetting a person would leave public (see PersonDeletion), without changing anything. */
+  public previewForgetPerson(userId: string): Promise<PersonDeletion> {
+    return this.#exclusive(() => this.#personDeletion(userId));
+  }
+
+  /**
+   * Refuses a person who cannot be forgotten: one Jellyfin still has (their next sign-in, request or household save
+   * would only record them again), one JellyPass has no records of, and one whose "Get this" request is still being
+   * settled, as its intent says whose request it is.
+   */
+  async #personDeletion(userId: string): Promise<PersonDeletion> {
+    const key = normalizedIdKey(userId);
+    if ((await this.#listedUsers()).some((user) => normalizedIdKey(user.Id) === key)) {
+      throw new ConflictError('Jellyfin still has this account, so JellyPass would record it again; delete it in Jellyfin first', 'person_account_exists');
+    }
+    if (!this.#store.listPeople().some((person) => normalizedIdKey(person.userId) === key)) throw new Error('person not found: JellyPass holds no records of this account');
+    if (this.#store.listAppRequestIntents().some(([, intent]) => normalizedIdKey(intent.jellyfinUserId) === key)) {
+      throw new ConflictError('a request this person made is still being settled; try again in a few minutes', 'person_request_in_progress');
+    }
+    const titles = this.#titled(this.#store.listItemsOnlyForPerson(userId));
+    return { titles, confirmation: confirmationOf(['person', key, titles.map((title) => title.itemId)]) };
+  }
+
+  /**
+   * Forgets a person whose Jellyfin account is gone: removes them from every record JellyPass keeps (see
+   * forgetPersonIn). As for deleteGroup, titles only they are on need a decision (`keep` restricted for nobody, or
+   * `release`) shown to be made on exactly those titles, or it is refused, listing them, and nothing changes.
+   *
+   * What they requested in Seerr and JellyPass has not granted yet is held for no household should it still arrive (see
+   * AppWithdrawal; a household that followed the title joins it as usual): their account no longer says whose it is, so
+   * it would otherwise be left public. Seerr is read for it before anything changes, and not in the write queue.
+   */
+  public async forgetPerson(userId: string, choice: { titles?: 'keep' | 'release'; confirmation?: string } = {}): Promise<{ keptRestricted: string[]; released: string[] }> {
+    const decided = async () => {
+      const { titles, confirmation } = await this.#personDeletion(userId);
+      if (titles.length > 0 && (!choice.titles || choice.confirmation !== confirmation)) {
+        const changed = choice.titles !== undefined && choice.confirmation !== undefined;
+        throw new ConflictError(
+          changed
+            ? 'the titles only this person is on have changed since they were listed; nothing was removed, so review them again'
+            : `${titles.length} title(s) are restricted only for this person and would become visible to every user; nothing was removed, so choose whether to keep them restricted or release them`,
+          changed ? 'person_titles_changed' : 'person_titles_unrestricted',
+          { titles, confirmation },
+        );
+      }
+      return titles.map((title) => title.itemId);
+    };
+    await this.#exclusive(decided);
+    const key = normalizedIdKey(userId);
+    const requests = (await this.#seerr?.listRequestsSince(new Date(0)) ?? [])
+      .filter((request) => request.status !== DECLINED_REQUEST_STATUS && normalizedIdKey(request.requestedBy?.jellyfinUserId ?? '') === key);
+    return this.#exclusive(async () => {
+      const itemIds = await decided();
+      const released = await this.#store.forgetPerson(userId, { unrestricted: choice.titles ?? 'keep', ...await this.#outstandingRequests(requests) });
+      for (const [itemId, owners] of this.#missingOwners) {
+        const left = owners.filter((id) => normalizedIdKey(id) !== key);
+        if (left.length > 0) this.#missingOwners.set(itemId, left);
+        else this.#missingOwners.delete(itemId);
+      }
+      for (const kids of [this.#kidsMissingWarnings, this.#kidsMissingObservations]) for (const id of kids.keys()) if (normalizedIdKey(id) === key) kids.delete(id);
+      console.log(JSON.stringify({ level: 'info', message: 'person forgotten', keptRestricted: released.length > 0 ? 0 : itemIds.length, released: released.length }));
+      for (const grant of released) await this.#reconcileGrant(grant);
+      return choice.titles === 'release' ? { keptRestricted: [], released: itemIds } : { keptRestricted: itemIds, released: [] };
+    });
+  }
+
+  /** What to do with a forgotten person's Seerr requests that are not handled yet (see ForgetPerson); in the write queue. */
+  async #outstandingRequests(requests: SeerrRequest[]): Promise<Pick<ForgetPerson, 'withdraw' | 'covered'>> {
+    const withdraw: ForgetPerson['withdraw'] = [];
+    const covered: ForgetPerson['covered'] = [];
+    const tombstones = this.#store.listAppSafetyTombstones();
+    for (const request of requests) {
+      const requestId = String(request.id);
+      // Handled already, or its grant follows the join rules whoever made it.
+      if (this.#store.hasHandledRequest(requestId) || this.#grantsAsJoin(requestId) || tombstones.some((tombstone) => tombstone.requestIds.includes(requestId))) continue;
+      const facts = await this.#requestFacts(requestId, request);
+      if (!facts) throw new Error(`Seerr request ${requestId} could not be read`);
+      const title = { requestId, mediaType: facts.mediaType, tmdbId: facts.tmdbId };
+      if (tombstones.some((tombstone) => tombstone.jellyfinUserId !== undefined && Date.now() < Date.parse(tombstone.expiresAt) && covers(tombstone, requestId, facts))) {
+        covered.push(title);
+        continue;
+      }
+      // Available already: only the backfill could still grant it, so it is held no longer than a request that old would be.
+      const available = AVAILABLE_MEDIA_STATUSES.has(requestMediaStatus(request) ?? 0);
+      withdraw.push({ ...title, titleHold: !available && request.is4k !== true, createdAt: new Date(available && facts.createdAt !== undefined ? facts.createdAt : Date.now()).toISOString() });
+    }
+    return { withdraw, covered };
+  }
+
+  /** These items with their names, as the synchronized catalog has them. */
+  #titled(itemIds: string[]): GroupDeletion['titles'] {
+    const names = new Map(this.#store.getCatalog().items.map((item) => [normalizeId(item.id), item.name]));
+    return itemIds.map((itemId) => {
+      const name = names.get(itemId);
+      return { itemId, ...(name !== undefined ? { name } : {}) };
     });
   }
 
@@ -2370,6 +2484,10 @@ function isDue(grant: GrantRecord): boolean {
 // A 4K request never falls back to the HD item: it must not privatize an HD title that is public.
 function requestItemId(request: SeerrRequest): string | undefined {
   return request.is4k ? request.media?.jellyfinMediaId4k : request.media?.jellyfinMediaId;
+}
+
+function confirmationOf(seen: unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(seen)).digest('hex');
 }
 
 function requestMediaStatus(request: SeerrRequest): number | undefined {

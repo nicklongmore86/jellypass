@@ -76,6 +76,7 @@ export const ADMIN_HTML = `<!doctype html>
       <section id="groups-panel" class="tab-panel" hidden>
         <div class="section-tools"><div><h2>Households and access groups</h2><p>Group users for shared media access and household-specific Jellyfin login screens.</p></div><div class="actions"><button id="new-user" class="button quiet">Create Jellyfin user</button><button id="kids-policy-status" class="button quiet">Kids policy status</button><button id="new-group" class="button primary">New group</button></div></div>
         <div id="groups-list" class="group-grid"></div>
+        <section id="deleted-people" class="deleted-people" aria-labelledby="deleted-people-title" hidden><h3 id="deleted-people-title">Deleted Jellyfin accounts</h3><p>Accounts Jellyfin no longer has that JellyPass still keeps records of. Forgetting one removes those records.</p><div id="deleted-people-list" class="request-rows"></div></section>
       </section>
       <section id="users-panel" class="tab-panel" hidden>
         <div class="section-tools"><div><h2>Seerr request permissions</h2><p>Who may request in Seerr, and whose requests are approved at once without review. Changed in Seerr with JellyPass's Seerr API key.</p></div><button id="refresh-seerr-permissions" class="button quiet" type="button">Refresh</button></div>
@@ -105,7 +106,7 @@ export const ADMIN_HTML = `<!doctype html>
   <dialog id="request-action-dialog" aria-labelledby="request-action-title"><form id="request-action-form"><div class="dialog-head"><div><div class="eyebrow">Household request</div><h2 id="request-action-title">Confirm</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="request-action-text"></p><p id="request-action-warning" class="hint" hidden></p><label id="request-radarr-option" class="check" hidden><input id="request-radarr" type="checkbox"><span><strong>Also remove from Radarr</strong><small>Radarr stops downloading this movie and deletes any files it has for it.</small></span></label><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Keep it</button><button id="request-action-confirm" class="button primary" type="submit">Confirm</button></div></form></dialog>
   <dialog id="release-dialog" aria-labelledby="release-title"><form id="release-form"><div class="dialog-head"><div><div class="eyebrow">Held title</div><h2 id="release-title">Release</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="release-text" class="hint"></p><fieldset><legend>Households to give it to</legend><div id="release-options" class="check-list"></div></fieldset><p id="release-error" class="form-error" role="alert"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button primary" type="submit">Release</button></div></form></dialog>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title"><form id="confirm-form"><div class="dialog-head"><div><div id="confirm-eyebrow" class="eyebrow">Confirm</div><h2 id="confirm-title">Are you sure?</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="confirm-text"></p><p id="confirm-detail" class="hint" hidden></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button id="confirm-accept" class="button danger" type="submit">Confirm</button></div></form></dialog>
-  <dialog id="group-titles-dialog" aria-labelledby="group-titles-title"><form id="group-titles-form"><div class="dialog-head"><div><div class="eyebrow">Access group</div><h2 id="group-titles-title">Titles would become public</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="group-titles-text"></p><ul id="group-titles-list" class="group-titles-list"></ul><fieldset><legend>What happens to them</legend><div class="check-list"><label class="check"><input id="group-titles-keep" type="radio" name="group-titles-choice" value="keep" checked><span><strong>Keep them restricted</strong><small>Only Jellyfin administrators can watch them until you change their access in Grants.</small></span></label><label class="check"><input id="group-titles-release" type="radio" name="group-titles-choice" value="release"><span><strong>Release them to everyone</strong><small>JellyPass stops restricting them, so every Jellyfin user in every household can see them.</small></span></label></div></fieldset><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button class="button danger" type="submit">Delete group</button></div></form></dialog>
+  <dialog id="group-titles-dialog" aria-labelledby="group-titles-title"><form id="group-titles-form"><div class="dialog-head"><div><div id="group-titles-eyebrow" class="eyebrow">Access group</div><h2 id="group-titles-title">Titles would become public</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="group-titles-text"></p><ul id="group-titles-list" class="group-titles-list"></ul><fieldset><legend>What happens to them</legend><div class="check-list"><label class="check"><input id="group-titles-keep" type="radio" name="group-titles-choice" value="keep" checked><span><strong>Keep them restricted</strong><small>Only Jellyfin administrators can watch them until you change their access in Grants.</small></span></label><label class="check"><input id="group-titles-release" type="radio" name="group-titles-choice" value="release"><span><strong>Release them to everyone</strong><small>JellyPass stops restricting them, so every Jellyfin user in every household can see them.</small></span></label></div></fieldset><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button id="group-titles-accept" class="button danger" type="submit">Delete group</button></div></form></dialog>
   <dialog id="move-dialog" aria-labelledby="move-title"><form id="move-form"><div class="dialog-head"><div><div class="eyebrow">Maintenance</div><h2 id="move-title">Move grant</h2></div><button type="button" class="dialog-close icon button" aria-label="Close">×</button></div><p id="move-source" class="mono"></p><p class="hint">For a title Jellyfin re-imported under a new item ID. Only a grant whose item was deleted can be moved; its audience is merged with any grant already on the new item. You see the plan before anything changes.</p><label class="search move-search"><span aria-hidden="true">⌕</span><input id="move-search" type="search" placeholder="Search Jellyfin for the new item" autocomplete="off" aria-label="Search Jellyfin for the new item"></label><p id="move-status" class="hint" role="status" aria-live="polite"></p><fieldset><legend>Move to</legend><div id="move-results" class="move-results"></div></fieldset><p id="move-error" class="form-error" role="alert"></p><div class="dialog-actions"><button type="button" class="dialog-close button quiet">Cancel</button><button id="move-preview" class="button primary" type="submit" disabled>Preview move</button></div></form></dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/admin/app.js" defer></script>
@@ -166,6 +167,7 @@ body{background:radial-gradient(circle at 14% 4%,rgba(170,92,195,.2) 0,transpare
 .seerr-defaults{display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap;padding:20px 24px;margin:0 0 18px}.seerr-defaults h3{margin:0 0 4px;font-size:18px}.seerr-defaults p{margin:0;color:var(--muted);font-size:13px;max-width:560px}
 .seerr-switches{display:flex;flex-wrap:wrap;gap:10px 22px}.seerr-switches .check{min-width:0}.seerr-switches .check small{font:12px/1.4 Inter,ui-sans-serif,system-ui,sans-serif;white-space:normal;margin-top:2px}.seerr-switches .check.read-only{opacity:.8}
 .request-rows>.request-row.seerr-user{grid-template-columns:minmax(0,1fr) auto}.seerr-user .not-in-seerr{justify-self:end}
+.deleted-people{margin-top:26px}.deleted-people h3{margin:0 0 4px;font-size:18px}.deleted-people .request-row{grid-template-columns:minmax(0,1fr) auto}.deleted-people strong{overflow-wrap:anywhere}.deleted-people p{color:var(--muted);font-size:13px;margin:0 0 12px}
 .group-titles-list{max-height:220px;overflow:auto;margin:0 0 14px;padding-left:20px;overflow-wrap:anywhere}
 .link-button{background:none;border:0;padding:0;color:#70dfff;font:inherit;text-decoration:underline;cursor:pointer}
 .kids-tabs{display:flex;gap:22px;border-bottom:1px solid var(--line);margin-bottom:6px}.kids-tabs button{position:relative;border:0;background:transparent;color:var(--muted);padding:0 1px 12px;font-weight:750;cursor:pointer}.kids-tabs button.active{color:var(--text)}.kids-tabs button.active:after{content:"";position:absolute;height:2px;left:0;right:0;bottom:-1px;background:var(--cyan)}
@@ -176,7 +178,7 @@ body{background:radial-gradient(circle at 14% 4%,rgba(170,92,195,.2) 0,transpare
 export const ADMIN_APP_JS = `
 (() => {
   'use strict';
-  const state = { lastRemovedFormAt: null, jellyfinVersion: null, grants: [], groups: [], users: [], seerrImportAvailable: false, catalog: [], catalogSyncedAt: null, recentRequests: [], recentRequestsUnavailable: false, selectedItems: new Set(), catalogPage: 1, catalogPageSize: 25, activeTab: 'dashboard', appRequests: [], heldTitles: [], requestsLoaded: false, requestsUnavailable: '', requestsOff: false, pendingAction: null, pendingRelease: null, addressGroup: null, originGroup: null, originCountries: [], kidsGroup: null, kids: null, seerrPermissions: null, seerrPermissionsError: '', seerrPermissionsOff: false };
+  const state = { lastRemovedFormAt: null, deletedPeople: [], jellyfinVersion: null, grants: [], groups: [], users: [], seerrImportAvailable: false, catalog: [], catalogSyncedAt: null, recentRequests: [], recentRequestsUnavailable: false, selectedItems: new Set(), catalogPage: 1, catalogPageSize: 25, activeTab: 'dashboard', appRequests: [], heldTitles: [], requestsLoaded: false, requestsUnavailable: '', requestsOff: false, pendingAction: null, pendingRelease: null, addressGroup: null, originGroup: null, originCountries: [], kidsGroup: null, kids: null, seerrPermissions: null, seerrPermissionsError: '', seerrPermissionsOff: false };
   const byId = (id) => document.getElementById(id);
   // The country filter's picker starts with these when it is turned on (src/origin-filter.ts), and offers these codes.
   const DEFAULT_ORIGIN_COUNTRIES = ${JSON.stringify([...DEFAULT_ALLOWED_ORIGIN_COUNTRIES])};
@@ -348,10 +350,16 @@ export const ADMIN_APP_JS = `
       if (error.stale || error.status === 401) throw error;
       return null;
     });
-    const results = await Promise.all([api('/v1/grants'), api('/v1/groups'), api('/v1/users'), api('/v1/library'), recent, version, api('/v1/webhooks/status')]);
+    // Nor does the list of deleted accounts hold up the page: without an answer it is not shown.
+    const people = api('/v1/people').catch((error) => {
+      if (error.stale || error.status === 401) throw error;
+      return { people: [] };
+    });
+    const results = await Promise.all([api('/v1/grants'), api('/v1/groups'), api('/v1/users'), api('/v1/library'), recent, version, api('/v1/webhooks/status'), people]);
     assertSession(epoch);
     state.jellyfinVersion = results[5];
     state.lastRemovedFormAt = results[6].lastRemovedFormAt;
+    state.deletedPeople = results[7].people;
     state.grants = results[0].grants;
     state.groups = results[1].groups;
     state.users = results[2].users;
@@ -379,6 +387,7 @@ export const ADMIN_APP_JS = `
     byId('library-count').textContent = String(state.catalog.length);
     renderGrants();
     renderGroups();
+    renderDeletedPeople();
     renderCatalog();
     renderRecentRequests();
     renderJellyfinVersion();
@@ -651,6 +660,19 @@ export const ADMIN_APP_JS = `
   function missingMembers(group) {
     const known = new Set(state.users.map((user) => user.id.toLowerCase()));
     return known.size ? group.userIds.filter((id) => !known.has(id.toLowerCase())) : [];
+  }
+
+  // The accounts Jellyfin no longer has that JellyPass keeps records of (GET /v1/people). It never kept their names.
+  function renderDeletedPeople() {
+    const counted = (count, what) => count + ' ' + what + (count === 1 ? '' : 's');
+    byId('deleted-people').hidden = !state.deletedPeople.length;
+    byId('deleted-people-list').replaceChildren(...state.deletedPeople.map((person) => {
+      const forget = node('button', { class: 'button danger', type: 'button', text: 'Forget…' });
+      forget.setAttribute('aria-label', 'Forget ' + person.userId);
+      forget.addEventListener('click', () => forgetPerson(person));
+      const names = person.groupIds.map((id) => (state.groups.find((group) => group.id === id) || { name: id }).name);
+      return node('div', { class: 'request-row' }, [node('div', {}, [node('strong', { class: 'mono', text: person.userId }), node('small', { text: [names.join(', ') || 'In no group', counted(person.titles, 'title'), counted(person.requests, 'household request')].join(' · ') })]), forget]);
+    }));
   }
 
   function renderGroups() {
@@ -1395,6 +1417,7 @@ export const ADMIN_APP_JS = `
 
   // Why a title nobody is on stays restricted (GET /v1/grants keptRestricted).
   function keptText(grant) {
+    if (!grant.keptRestricted.groupId) return 'Kept restricted when a person was forgotten on ' + grant.keptRestricted.at.slice(0, 10) + '.';
     return 'Kept restricted when the group ' + grant.keptRestricted.groupName + ' was deleted on ' + grant.keptRestricted.at.slice(0, 10) + '.';
   }
 
@@ -1421,7 +1444,7 @@ export const ADMIN_APP_JS = `
     requests.forEach(([requestId, userId]) => {
       const revoke = node('button', { class: 'button danger', text: 'Revoke' });
       revoke.addEventListener('click', () => revokeRequest(grant, requestId, userId));
-      list.append(node('div', { class: 'request-row' }, [node('div', {}, [node('strong', { text: userName(userId) }), node('small', { text: 'Request ' + requestId + ' · ' + userId })]), revoke]));
+      list.append(node('div', { class: 'request-row' }, [node('div', {}, [node('strong', { text: userName(userId) }), node('small', { text: 'Request ' + requestId + (userId ? ' · ' + userId : '') })]), revoke]));
     });
     invalidatePreview('requests-dialog');
     byId('requests-dialog').showModal();
@@ -1744,33 +1767,48 @@ export const ADMIN_APP_JS = `
     const epoch = sessionEpoch;
     const confirmed = await confirmAction({ eyebrow: 'Access group', title: 'Delete ' + group.name + '?', text: 'It is removed from every title it gives access to, and those titles’ Jellyfin policies are reconciled. Its household addresses go with it. If it is all that restricts a title, you choose next what happens to that title.', confirm: 'Delete group' });
     if (!confirmed || epoch !== sessionEpoch) return;
+    await removeDeciding('/v1/groups/' + encodeURIComponent(group.id), 'Group deleted', { code: 'group_titles', eyebrow: 'Access group', title: 'Delete ' + group.name, only: 'Only ' + group.name + ' restricts', accept: 'Delete group' });
+  }
+
+  async function forgetPerson(person) {
+    const epoch = sessionEpoch;
+    const confirmed = await confirmAction({ eyebrow: 'Deleted Jellyfin account', title: 'Forget this person?', text: 'Everything JellyPass keeps about ' + person.userId + ' is removed: group membership, access and requests, hidden titles, Kids settings and sign-in marks. This cannot be undone. If they are all that restricts a title, you choose next what happens to that title.', detail: 'It does not reach copies elsewhere: backups of the state file, logs already written, and what Jellyfin and Seerr keep. Delete the person and their requests in Seerr there.', confirm: 'Forget person' });
+    if (!confirmed || epoch !== sessionEpoch) return;
+    await removeDeciding('/v1/people/' + encodeURIComponent(person.userId), 'Person forgotten', { code: 'person_titles', eyebrow: 'Deleted Jellyfin account', title: 'Forget this person', only: 'Only this person is on', accept: 'Forget person' });
+  }
+
+  // Sends a DELETE that is refused, changing nothing, while the titles it would make public are undecided, or are others
+  // than decided on (words.code + '_unrestricted' or '_changed'): then asks what happens to them, and sends that.
+  async function removeDeciding(path, done, words) {
+    const epoch = sessionEpoch;
     let choice = '';
     for (;;) {
-      // Refused, changing nothing, while titles only this group restricts are undecided, or are others than decided on.
       const refused = await busy(async (live) => {
         try {
-          await api('/v1/groups/' + encodeURIComponent(group.id) + choice, { method: 'DELETE' });
+          await api(path + choice, { method: 'DELETE' });
         } catch (error) {
-          if (error.stale || (error.code !== 'group_titles_unrestricted' && error.code !== 'group_titles_changed')) throw error;
+          if (error.stale || (error.code !== words.code + '_unrestricted' && error.code !== words.code + '_changed')) throw error;
           return error.body;
         }
         await load();
         live();
-        toast('Group deleted');
+        toast(done);
         return undefined;
       });
       if (!refused || epoch !== sessionEpoch) return;
-      const decided = await askGroupTitles(group, refused);
+      const decided = await askTitles(words, refused);
       if (!decided || epoch !== sessionEpoch) return;
       choice = '?titles=' + (byId('group-titles-release').checked ? 'release' : 'keep') + '&confirmation=' + encodeURIComponent(refused.confirmation);
     }
   }
 
-  // Lists the titles only this group restricts and asks what happens to them; keeping them restricted is preselected.
-  function askGroupTitles(group, refused) {
+  // Lists the titles that would become public and asks what happens to them; keeping them restricted is preselected.
+  function askTitles(words, refused) {
     const count = refused.titles.length;
-    byId('group-titles-title').textContent = 'Delete ' + group.name + ': ' + count + ' title' + (count === 1 ? '' : 's') + ' would become public';
-    byId('group-titles-text').textContent = (refused.code === 'group_titles_changed' ? 'The list changed while you were deciding. ' : '') + 'Only ' + group.name + ' restricts ' + (count === 1 ? 'this title' : 'these titles') + '. Without it, every Jellyfin user could see ' + (count === 1 ? 'it' : 'them') + '.';
+    byId('group-titles-eyebrow').textContent = words.eyebrow;
+    byId('group-titles-accept').textContent = words.accept;
+    byId('group-titles-title').textContent = words.title + ': ' + count + ' title' + (count === 1 ? '' : 's') + ' would become public';
+    byId('group-titles-text').textContent = (refused.code === words.code + '_changed' ? 'The list changed while you were deciding. ' : '') + words.only + ' ' + (count === 1 ? 'this title' : 'these titles') + '. Without ' + (words.code === 'person_titles' ? 'them' : 'it') + ', every Jellyfin user could see ' + (count === 1 ? 'it' : 'them') + '.';
     byId('group-titles-list').replaceChildren(...refused.titles.map((title) => node('li', title.name ? { text: title.name, title: title.itemId } : { class: 'mono', text: title.itemId })));
     byId('group-titles-release').checked = false;
     byId('group-titles-keep').checked = true;

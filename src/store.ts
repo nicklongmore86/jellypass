@@ -5,6 +5,7 @@ import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/prom
 import path from 'node:path';
 import type { HouseholdAddressEntry } from './household-addresses.js';
 import { normalizeOriginCountries, validOriginFilters } from './origin-filter.js';
+import { forgetPersonIn, itemsOnlyFor, peopleIn, type ForgetPerson, type PersonRecords } from './person-records.js';
 import type {
   AccessGroup,
   AccessRemovals,
@@ -594,11 +595,11 @@ export class GrantStore {
 
   /**
    * The users a grant gives access to: each request's requester (except a requester who withdrew the request, see
-   * AppWithdrawal), its manual users and the members of its groups.
+   * AppWithdrawal, or is not known: UNKNOWN_REQUESTER), its manual users and the members of its groups.
    */
   public resolveOwners(grant: Pick<GrantRecord, 'requests' | 'manualUserIds' | 'groupIds'>): string[] {
     const withdrawals = this.#state.appWithdrawals ?? {};
-    const requesters = Object.entries(grant.requests).filter(([requestId]) => !withdrawals[requestId]?.requester).map(([, userId]) => userId);
+    const requesters = Object.entries(grant.requests).filter(([requestId, userId]) => userId !== UNKNOWN_REQUESTER && !withdrawals[requestId]?.requester).map(([, userId]) => userId);
     const groupUsers = grant.groupIds.flatMap((id) => this.#state.groups[id]?.userIds ?? []);
     return [...new Set([...requesters, ...grant.manualUserIds, ...groupUsers].map(normalizeId))].sort();
   }
@@ -697,7 +698,7 @@ export class GrantStore {
     const revokedFrom = this.#state.revokedRequests?.[requestId] ?? [];
     this.#state.revokedRequests = { ...this.#state.revokedRequests, [requestId]: [...new Set([...revokedFrom, itemId])].sort() };
     // Revoking a user's request removes that user's access; a household join must not quietly restore it.
-    if (!Object.values(requests).includes(requester) && !previous.manualUserIds.includes(requester)) {
+    if (requester !== UNKNOWN_REQUESTER && !Object.values(requests).includes(requester) && !previous.manualUserIds.includes(requester)) {
       const removals = this.#state.removedAccess?.[itemId] ?? {};
       this.#setRemovals(itemId, { ...removals, userIds: [...(removals.userIds ?? []), requester] });
     }
@@ -891,6 +892,36 @@ export class GrantStore {
     }
     await this.#save();
     return results;
+  }
+
+  /** Everyone the state names by Jellyfin user ID, whether or not Jellyfin still has them (see peopleIn). */
+  public listPeople(): PersonRecords[] {
+    return peopleIn(this.#state);
+  }
+
+  /** The items whose grant is active only through this person (see itemsOnlyFor). */
+  public listItemsOnlyForPerson(userId: string): string[] {
+    return itemsOnlyFor(this.#state, userId);
+  }
+
+  /**
+   * Removes a person from every record (see forgetPersonIn), in one write. Resolves with the grants it left inactive
+   * (`release`), for the caller to reconcile.
+   */
+  public async forgetPerson(userId: string, change: ForgetPerson): Promise<GrantRecord[]> {
+    this.#assertOpen();
+    const released = this.#atomically(() => {
+      const inactive = forgetPersonIn(this.#state, userId, change);
+      for (const grant of inactive) grant.sync = pendingSync(grant.sync);
+      for (const grant of Object.values(this.#state.grants)) grant.owners = this.resolveOwners(grant);
+      this.#pruneHiddenTitles();
+      this.#pruneHouseholdKids();
+      this.#pruneWithdrawals();
+      return inactive.map(clone);
+    });
+    this.#appIndexCache = undefined;
+    await this.#save();
+    return released;
   }
 
   /**
