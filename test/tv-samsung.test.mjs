@@ -2,7 +2,8 @@
 // manifest, and the loader the app's build adds to its Jellyfin web (tv/samsung), built as it ships, run against fakes
 // and against the gateway.
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { createHash, webcrypto } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import vm from 'node:vm';
@@ -234,21 +235,30 @@ describe('Samsung app: the add-on\'s manifest', { timeout: 30_000 }, () => {
 
 const HOSTS = ['jelly-*.example.test', 'exact.example.org'];
 const NAME = 'jellypass-tv.0123456789ab.js';
+const SOURCE = '(() => { /* the add-on */ })();';
 const SAFE_INIT = { method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', headers: { Accept: 'application/json' } };
 let built;
 const loaderScript = async () => (built ??= await buildLoader({ hosts: HOSTS }));
 
 /**
  * The loader as built, run in its own VM context with a linkedom page, a clock the test moves (`advance`), and `fetch`
- * as `answer(url, init)` says (a Response, a promise of one, or a throw). `server(address)` sets what `ApiClient`
- * names (undefined: no ApiClient).
+ * as `answer(url, init)` says (a Response, a promise of one, or a throw), or `download` for the script itself, whose
+ * calls are in `downloads`. `server(address)` sets what `ApiClient` names (undefined: no ApiClient).
  */
-async function runLoader({ answer = () => jsonResponse({ script: NAME }), page = '<!DOCTYPE html><html><head></head><body></body></html>' } = {}) {
+async function runLoader({ answer = () => jsonResponse({ script: NAME }), download = (url) => scriptResponse(url), crypto = webcrypto, page = '<!DOCTYPE html><html><head></head><body></body></html>' } = {}) {
   const { document, Event } = parseHTML(page);
   let now = 0;
   let timers = [];
   const calls = [];
+  const downloads = [];
   let address;
+  // Hashing runs on a thread of its own, which the clock below waits for.
+  const hashing = new Set();
+  const digest = (algorithm, data) => {
+    const hash = crypto.subtle.digest(algorithm, data);
+    hashing.add(hash);
+    return hash.finally(() => hashing.delete(hash));
+  };
   const context = vm.createContext({
     document,
     URL,
@@ -257,21 +267,28 @@ async function runLoader({ answer = () => jsonResponse({ script: NAME }), page =
       timers.push({ at: now + ms, run });
       return timers.length;
     },
+    crypto: crypto?.subtle ? { subtle: { digest } } : crypto,
+    btoa,
     fetch: (url, init) => {
-      calls.push({ url, init: JSON.parse(JSON.stringify(init)) });
+      const script = !url.endsWith(MANIFEST);
+      (script ? downloads : calls).push({ url, init: JSON.parse(JSON.stringify(init)) });
       // As fetch does, a promise; a throw is passed on as it is, for the loader to survive one.
-      return Promise.resolve(answer(url, init));
+      return Promise.resolve((script ? download : answer)(url, init));
     },
   });
   context.window = context;
   const run = async () => vm.runInContext(await loaderScript(), context);
   const settle = async () => {
-    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    do {
+      await Promise.all(hashing);
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    } while (hashing.size);
   };
   const box = {
     document,
     Event,
     calls,
+    downloads,
     context,
     run,
     pending: () => timers.length,
@@ -294,7 +311,8 @@ async function runLoader({ answer = () => jsonResponse({ script: NAME }), page =
       now = until;
       await settle();
     },
-    scripts: () => [...document.querySelectorAll('script')].map((script) => script.getAttribute('src')),
+    /** The add-on's tags' addresses, without the query each download has of its own. */
+    scripts: () => [...document.querySelectorAll('script')].map((script) => script.getAttribute('src').replace(/\?app=[0-9a-z]+$/, '')),
     /** The browser's answer to the add-on's tag: `load` or `error`, fired on it. */
     finish: async (type) => {
       const script = document.querySelector('script[data-jellypass-tv]');
@@ -307,6 +325,8 @@ async function runLoader({ answer = () => jsonResponse({ script: NAME }), page =
   return box;
 }
 
+/** A script as fetch gives it, which `url` says where it came from in the end. */
+const scriptResponse = (url, body = SOURCE, status = 200) => Object.defineProperty(new Response(body, { status }), 'url', { value: url });
 const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 describe('Samsung app: the loader as built', () => {
@@ -469,6 +489,72 @@ describe('Samsung app: the loader as built', () => {
     assert.deepEqual(box.scripts(), [`https://${HOST_A}/jellypass/tv/${names[3]}`]);
   });
 
+  it('reads the script itself first, refusing a redirect, and gives the page a tag for exactly what it read', async () => {
+    const box = await runLoader();
+    box.server(`https://${HOST_A}`);
+    await box.advance(1000);
+    const { headers: _accept, ...init } = SAFE_INIT;
+    assert.deepEqual(box.downloads.map((call) => call.init), [{ ...init, headers: {} }]);
+    const script = box.document.querySelector('script[data-jellypass-tv]');
+    assert.equal(script.getAttribute('src'), box.downloads[0].url, 'the very address that was checked');
+    assert.match(box.downloads[0].url, new RegExp(`^https://${HOST_A}/jellypass/tv/${NAME}\\?app=[0-9a-z]+$`));
+    assert.equal(script.getAttribute('crossorigin'), 'anonymous');
+    assert.equal(script.getAttribute('integrity'), `sha256-${createHash('sha256').update(SOURCE).digest('base64')}`);
+    // A copy a CDN kept for a request with no Origin is never this one's.
+    const again = await runLoader();
+    again.server(`https://${HOST_A}`);
+    await again.advance(1000);
+    assert.notEqual(again.downloads[0].url, box.downloads[0].url);
+  });
+
+  it('adds nothing for a script that comes from anywhere else, or can\'t be read, and asks again later', async () => {
+    const failures = [
+      // What `redirect: 'error'` makes of a redirect.
+      () => Promise.reject(new TypeError('Failed to fetch')),
+      // A runtime that followed it all the same.
+      (url) => scriptResponse(url.replace(HOST_A, 'evil.example')),
+      (url) => scriptResponse(url.replace('/jellypass/tv/', '/elsewhere/')),
+      () => scriptResponse(''),
+      (url) => scriptResponse(url, 'gone', 404),
+      () => { throw new TypeError('blocked'); },
+      () => new Promise(() => {}),
+    ];
+    for (const download of failures) {
+      const box = await runLoader({ download });
+      box.server(`https://${HOST_A}`);
+      await box.advance(1000);
+      assert.deepEqual([box.calls.length, box.downloads.length, box.scripts()], [1, 1, []], String(download));
+      await box.advance(95_000);
+      assert.ok(box.calls.length >= 2, `${download} is not asked again`);
+      assert.deepEqual(box.scripts(), [], String(download));
+    }
+  });
+
+  it('still refuses a redirect where the browser can\'t hash the script, and loads it with no integrity', async () => {
+    for (const crypto of [null, {}]) {
+      const box = await runLoader({ crypto });
+      box.server(`https://${HOST_A}`);
+      await box.advance(1000);
+      const script = box.document.querySelector('script[data-jellypass-tv]');
+      assert.deepEqual([script.getAttribute('src'), script.hasAttribute('integrity'), script.getAttribute('crossorigin')], [box.downloads[0].url, false, 'anonymous']);
+      const elsewhere = await runLoader({ crypto, download: () => scriptResponse('https://evil.example/x.js') });
+      elsewhere.server(`https://${HOST_A}`);
+      await elsewhere.advance(1000);
+      assert.deepEqual(elsewhere.scripts(), []);
+    }
+  });
+
+  it('never loads for a server Jellyfin web left while the script was read', async () => {
+    let release;
+    const box = await runLoader({ download: (url) => new Promise((resolve) => { release = () => resolve(scriptResponse(url)); }) });
+    box.server(`https://${HOST_A}`);
+    await box.advance(1000);
+    box.server('https://jelly.example.test');
+    release();
+    await box.advance(1000);
+    assert.deepEqual(box.scripts(), []);
+  });
+
   it('asks a newly named server at once after a tag failed to load for another', async () => {
     const box = await runLoader();
     box.server(`https://${HOST_B}`);
@@ -509,15 +595,19 @@ describe('Samsung app: the loader as built', () => {
     // Access-Control-Allow-Origin is a network error to the page.
     const browserFetch = (origin) => async (url, init) => {
       const target = new URL(url);
-      const answer = await get(app.port, target.pathname, { Host: target.host, Origin: origin, ...init.headers });
+      const answer = await get(app.port, target.pathname + target.search, { Host: target.host, Origin: origin, ...init.headers });
       if (answer.headers['access-control-allow-origin'] !== origin) throw new TypeError('Failed to fetch');
-      return new Response(answer.body, { status: answer.status, headers: { 'Content-Type': answer.headers['content-type'] } });
+      const response = new Response(answer.body, { status: answer.status, headers: { 'Content-Type': answer.headers['content-type'] } });
+      return Object.defineProperty(response, 'url', { value: url });
     };
     for (const origin of APP_ORIGINS) {
-      const box = await runLoader({ answer: browserFetch(origin) });
+      const box = await runLoader({ answer: browserFetch(origin), download: browserFetch(origin) });
       box.server(`https://${HOST_A}`);
       await box.advance(1000);
+      // Reading the script goes over the test's own HTTP, which the fake clock does not wait for.
+      for (let tries = 0; !box.scripts().length && tries < 200; tries += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       assert.deepEqual(box.scripts(), [`https://${HOST_A}/jellypass/tv/${SCRIPT}`], origin);
+      assert.equal(box.document.querySelector('script').getAttribute('integrity'), `sha256-${createHash('sha256').update(readFileSync(path.join(DIST_TV, SCRIPT))).digest('base64')}`);
     }
     // Where the add-on is off the manifest isn't there (and isn't readable), so nothing is loaded.
     const box = await runLoader({ answer: browserFetch('null') });
