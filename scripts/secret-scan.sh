@@ -5,8 +5,11 @@
 #   bash scripts/secret-scan.sh origin/main    # and every commit since origin/main, so a secret added and then removed
 #                                              # is found too; older history is not looked at
 #
-# Prints where each finding is and which rule it broke, never the text it found. Exits 1 if there is any. The rules, and
-# the made-up values the tests are allowed, are in .gitleaks.toml.
+# A base that isn't here is fetched by its SHA (a force push leaves the old tip on no branch). If there is none to be had
+# (a branch's first push names only zeros), every commit in HEAD's history is read, which takes in whatever was pushed.
+#
+# Prints where each finding is and which rule it broke, never the text it found. Exits 1 if there is any, and 2 if the
+# scan could not be done. The rules, and the made-up values the tests are allowed, are in .gitleaks.toml.
 set -euo pipefail
 
 # The release and its archives' SHA-256. Update them together, from the release's checksums.txt
@@ -20,7 +23,6 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 cd "$(dirname "$0")/.."
-base="${1:-}"
 temp="$(mktemp -d)"
 trap 'rm -rf "$temp"' EXIT
 
@@ -37,7 +39,13 @@ scan() {
   local what="$1" status=0
   shift
   "$temp/gitleaks" "$@" --config .gitleaks.toml --ignore-gitleaks-allow --redact=100 --no-banner --log-level error \
-    --report-format json --report-path "$temp/report.json" --exit-code 10 || status=$?
+    --report-format json --report-path "$temp/report.json" --exit-code 10 2> "$temp/errors" || status=$?
+  # Gitleaks says "no leaks" and exits 0 when the `git log` it reads fails, having only logged the error.
+  if [ -s "$temp/errors" ]; then
+    cat "$temp/errors" >&2
+    echo "Gitleaks failed on $what (exit $status)." >&2
+    exit 2
+  fi
   case "$status" in
     0) echo "$what: no secrets found." ;;
     10)
@@ -49,12 +57,24 @@ scan() {
   esac
 }
 
-if [ -n "$base" ]; then
-  if git rev-parse --verify --quiet --end-of-options "${base}^{commit}" > /dev/null; then
-    scan "Commits since $(git rev-parse --short "$base")" git . --log-opts="$(git rev-parse "$base")..HEAD"
+find_base() { git rev-parse --verify --quiet --end-of-options "${base}^{commit}"; }
+
+# A base that is given but empty is one the caller doesn't know.
+if [ "$#" -gt 0 ]; then
+  base="$1"
+  if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+    echo "This clone has only part of the history: fetch all of it first." >&2
+    exit 2
+  fi
+  if ! find_base > /dev/null && [[ "$base" =~ ^[0-9a-f]{40,64}$ && ! "$base" =~ ^0+$ ]]; then
+    GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags --no-write-fetch-head origin "$base" 2> /dev/null || true
+  fi
+  # A merge is compared with each of its parents: by default `git log` shows nothing of what the merge itself changed.
+  if start="$(find_base)"; then
+    scan "Commits since ${start:0:12}" git . --log-opts="--diff-merges=separate ${start}..HEAD"
   else
-    # A push that made the branch, or replaced its history, names no commit to start from.
-    echo "No commit ${base} here: only the files are scanned."
+    echo "No base commit to be had: every commit in the history is read."
+    scan 'History' git . --log-opts='--diff-merges=separate HEAD'
   fi
 fi
 
