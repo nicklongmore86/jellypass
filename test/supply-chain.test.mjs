@@ -1,6 +1,9 @@
 // What the workflows and image builds run from outside the repository: pinned, so a moved tag can't change it.
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -51,4 +54,34 @@ test('Dependabot keeps the action and image pins current', () => {
   const config = read('.github/dependabot.yml');
   for (const ecosystem of ['github-actions', 'docker']) assert.match(config, new RegExp(`package-ecosystem: ${ecosystem}$`, 'm'));
   for (const path of DOCKERFILES) assert.match(config, new RegExp(`^ +- /${path.replace(/\/?Dockerfile$/, '')}$`, 'm'), path);
+});
+
+test('no workflow runs a script it downloads', () => {
+  for (const path of WORKFLOWS) assert.doesNotMatch(read(path), /\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b/, path);
+});
+
+// The step as GitHub runs it (bash -eo pipefail), with a curl that writes a file of our own.
+test('the screenshot job unpacks Maestro only if its checksum is the pinned one', (t) => {
+  const workflow = read('.github/workflows/mobile-screenshots.yaml');
+  assert.match(workflow, /^ {6}MAESTRO_VERSION: \d+\.\d+\.\d+\n {6}MAESTRO_SHA256: [0-9a-f]{64}$/m);
+  const script = /- name: Install Maestro\n(?: {8}.*\n)*? {8}run: \|\n((?: {10}.*\n)*)/.exec(workflow)?.[1].replace(/^ {10}/gm, '');
+  assert.ok(script);
+  const temp = mkdtempSync(join(tmpdir(), 'maestro-step-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const stubs = {
+    curl: 'while [ "$1" != -o ]; do shift; done; printf downloaded > "$2"',
+    unzip: 'echo unpacked >> "$RUNNER_TEMP/log"',
+    shasum: 'exec sha256sum -c -',
+  };
+  for (const [name, body] of Object.entries(stubs)) writeFileSync(join(temp, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const run = (sha256) => spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script], {
+    encoding: 'utf8',
+    env: { PATH: `${temp}:${process.env.PATH}`, RUNNER_TEMP: temp, GITHUB_PATH: join(temp, 'path'), MAESTRO_VERSION: '0.0.0', MAESTRO_SHA256: sha256 },
+  });
+  assert.notEqual(run('0'.repeat(64)).status, 0);
+  assert.equal(existsSync(join(temp, 'log')), false, 'a wrong file is never unpacked');
+  assert.equal(existsSync(join(temp, 'path')), false);
+  const good = run(createHash('sha256').update('downloaded').digest('hex'));
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(readFileSync(join(temp, 'path'), 'utf8'), `${temp}/maestro/bin\n`);
 });
