@@ -14,7 +14,7 @@ import { SeerrUserMap } from './seerr-users.js';
 import { HouseholdAddresses } from './household-addresses.js';
 import { HouseholdRequests } from './household-requests.js';
 import { BackgroundTasks, createShutdown } from './shutdown.js';
-import { mergedEnvironment, missingRequired, readAdminTokenFile, setInEnvironment, settingsPaths, SettingsStore, setupRequired } from './settings.js';
+import { keysAtStoredAddresses, mergedEnvironment, missingRequired, readAdminTokenFile, setInEnvironment, settingsPaths, SettingsStore, setupRequired } from './settings.js';
 import { SetupWizard } from './setup.js';
 import { GrantStore } from './store.js';
 import { TmdbClient, TmdbError } from './tmdb.js';
@@ -56,6 +56,9 @@ async function main(): Promise<void> {
           message: 'ADMIN_TOKEN is not set; the admin token is the one in the file adminTokenFile names. WEBHOOK_TOKEN no longer grants admin access: use that token, or set ADMIN_TOKEN',
           adminTokenFile: paths.adminTokenFile,
         }));
+      }
+      for (const { key, url } of keysAtStoredAddresses(environment, merged)) {
+        console.warn(JSON.stringify({ level: 'warn', message: `${key} from the environment is used with an address stored by the setup wizard; set ${url} in the environment too` }));
       }
       await run(loadConfig(merged), (apply) => new SetupWizard({ settings, environment, mode: 'running', adminTokenSource, apply }));
     }

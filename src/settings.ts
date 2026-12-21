@@ -85,6 +85,15 @@ export function mergedEnvironment(
   return merged;
 }
 
+/**
+ * The variables of keys the environment sets while their address is one the wizard stored, before it refused that pair:
+ * such an install keeps running, and is told to set the address in the environment too.
+ */
+export function keysAtStoredAddresses(environment: Record<string, string | undefined>, merged: Record<string, string | undefined>): Array<{ key: string; url: string }> {
+  return [{ key: 'JELLYFIN_API_KEY', url: 'JELLYFIN_URL' }, { key: 'SEERR_API_KEY', url: 'SEERR_URL' }]
+    .filter(({ key, url }) => setInEnvironment(environment, key) && !setInEnvironment(environment, url) && setInEnvironment(merged, url));
+}
+
 /** The required settings neither source gives. */
 export function missingRequired(merged: Record<string, string | undefined>): string[] {
   return REQUIRED_VARIABLES.filter((name) => !setInEnvironment(merged, name));

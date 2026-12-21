@@ -379,44 +379,42 @@ describe('setup wizard: steps', () => {
     assert.deepEqual(wizard.status().missing, []);
   });
 
-  it('with only JELLYFIN_API_KEY in the environment, checks that key at the address given and stores the address alone', async (t) => {
-    jellyfin.addKey('env-only-jellyfin-key-000000000000');
-    const { call, file, answers, logs } = await setupMode(t, { environment: { JELLYFIN_API_KEY: 'env-only-jellyfin-key-000000000000' } });
+  it('never sends JELLYFIN_API_KEY from the environment to an address given in the wizard', async (t) => {
+    const key = 'env-only-jellyfin-key-000000000000';
+    jellyfin.addKey(key);
+    const { call, answers, logs, settings } = await setupMode(t, { environment: { JELLYFIN_API_KEY: key } });
     assert.deepEqual((await call('/v1/setup', { method: 'GET' })).body.steps.jellyfin.fields, { url: false, apiKey: true });
-    const keys = jellyfin.keys.length;
-    const credentials = await call('/v1/setup/jellyfin', { body: { url: jellyfin.url, username: 'admin', password: SECRETS.adminPassword } });
-    assert.deepEqual([credentials.status, credentials.body.error, credentials.body.variables], [409, 'locked_by_environment', ['JELLYFIN_API_KEY']]);
-    const connected = await call('/v1/setup/jellyfin', { body: { url: jellyfin.url } });
-    assert.deepEqual([connected.status, connected.body.status, connected.body.url], [200, 'connected', jellyfin.url], JSON.stringify(connected.body));
-    assert.equal(jellyfin.keys.length, keys, 'no key is created');
-    assert.equal(jellyfin.requests.slice(-3).some((entry) => entry.path === '/Users/AuthenticateByName'), false);
-    const stored = JSON.parse(await readFile(file, 'utf8'));
-    assert.deepEqual([stored.jellyfinUrl, 'jellyfinApiKey' in stored], [jellyfin.url, false]);
-    const refused = await setupMode(t, { environment: { JELLYFIN_API_KEY: 'not-a-jellyfin-key' } });
-    assert.deepEqual((await refused.call('/v1/setup/jellyfin', { body: { url: jellyfin.url } })).body.error, 'jellyfin_key_refused');
-    assert.equal(refused.settings.current, undefined);
-    assertNoSecret(answers.join('\n') + logs.join('\n') + refused.answers.join('\n'), ['env-only-jellyfin-key-000000000000', 'not-a-jellyfin-key']);
+    const before = jellyfin.requests.length;
+    const refused = await call('/v1/setup/jellyfin', { body: { url: jellyfin.url } });
+    assert.deepEqual([refused.status, refused.body.error, refused.body.variables], [409, 'url_not_in_environment', ['JELLYFIN_URL']]);
+    assert.match(refused.body.message, /JELLYFIN_API_KEY.*JELLYFIN_URL/);
+    // Neither do credentials given with it change that.
+    assert.equal((await call('/v1/setup/jellyfin', { body: { url: jellyfin.url, username: 'admin', password: SECRETS.adminPassword } })).status, 409);
+    assert.equal(jellyfin.requests.length, before, 'nothing was sent to that address');
+    assert.equal(settings.current, undefined);
+    assertNoSecret(answers.join('\n') + logs.join('\n'), [key]);
   });
 
-  it('with only SEERR_URL or only SEERR_API_KEY in the environment, uses it and stores the other', async (t) => {
+  it('with only SEERR_URL in the environment, uses it and stores the key; with only SEERR_API_KEY, never sends it to an address given', async (t) => {
     const urlOnly = await setupMode(t, { environment: { SEERR_URL: seerr.url } });
     assert.deepEqual((await urlOnly.call('/v1/setup', { method: 'GET' })).body.steps.seerr.fields, { url: true, apiKey: false });
     assert.equal((await urlOnly.call('/v1/setup/seerr', { body: { url: 'http://elsewhere:5055', apiKey: SECRETS.seerrKey } })).body.error, 'locked_by_environment');
     const connected = await urlOnly.call('/v1/setup/seerr', { body: { apiKey: SECRETS.seerrKey } });
     assert.deepEqual([connected.status, connected.body.status], [200, 'connected'], JSON.stringify(connected.body));
-    let stored = JSON.parse(await readFile(urlOnly.file, 'utf8'));
+    const stored = JSON.parse(await readFile(urlOnly.file, 'utf8'));
     assert.deepEqual(['seerrUrl' in stored, stored.seerrApiKey], [false, SECRETS.seerrKey]);
     // The stored key is reused for the environment's address.
     assert.equal((await urlOnly.call('/v1/setup/seerr', { body: {} })).body.status, 'connected');
 
     const keyOnly = await setupMode(t, { environment: { SEERR_API_KEY: SECRETS.seerrKey } });
     assert.deepEqual((await keyOnly.call('/v1/setup', { method: 'GET' })).body.steps.seerr.fields, { url: false, apiKey: true });
-    assert.equal((await keyOnly.call('/v1/setup/seerr', { body: { url: seerr.url, apiKey: 'another-key' } })).body.error, 'locked_by_environment');
-    assert.equal((await keyOnly.call('/v1/setup/seerr', { body: { url: seerr.url } })).body.status, 'connected');
-    stored = JSON.parse(await readFile(keyOnly.file, 'utf8'));
-    assert.deepEqual([stored.seerrUrl, 'seerrApiKey' in stored], [seerr.url, false]);
-    // Seerr is now complete from both sources, so the webhook step can run (an earlier test left this Seerr's webhook calling another listener).
-    assert.equal((await keyOnly.call('/v1/setup/webhook', { body: await reviewedReplacement(keyOnly.call, keyOnly.base) })).body.status, 'configured');
+    const before = seerr.requests.length;
+    for (const body of [{ url: seerr.url }, { url: seerr.url, apiKey: 'another-key' }]) {
+      const refused = await keyOnly.call('/v1/setup/seerr', { body });
+      assert.deepEqual([refused.status, refused.body.error, refused.body.variables], [409, 'url_not_in_environment', ['SEERR_URL']]);
+    }
+    assert.equal(seerr.requests.length, before, 'nothing was sent to that address');
+    assert.equal(keyOnly.settings.current, undefined);
     const both = await setupMode(t, { environment: { SEERR_URL: seerr.url, SEERR_API_KEY: SECRETS.seerrKey } });
     assert.deepEqual((await both.call('/v1/setup/seerr', { body: {} })).body.variables, ['SEERR_URL', 'SEERR_API_KEY']);
     assertNoSecret(urlOnly.answers.join('\n') + keyOnly.answers.join('\n'));
@@ -858,8 +856,10 @@ describe('setup wizard page', () => {
     byId('setup-token').value = SECRETS.adminToken;
     await page.submit('setup-token-form');
     assert.deepEqual([byId('jellyfin-url').disabled, byId('jellyfin-url').value, byId('jellyfin-username').disabled, byId('jellyfin-password').disabled], [true, 'http://env-jellyfin:8096', false, false]);
+    assert.doesNotMatch(page.document.querySelector('[data-state="seerr"]').textContent, /Connected to/);
     assert.deepEqual([byId('seerr-url').disabled, byId('seerr-key').disabled], [false, true]);
     assert.match(page.document.querySelector('[data-state="jellyfin"]').textContent, /JELLYFIN_URL/);
+    assert.match(page.document.querySelector('[data-state="seerr"]').textContent, /SEERR_API_KEY only goes to an address from the environment: set SEERR_URL there too/);
     byId('jellyfin-username').value = 'admin';
     byId('jellyfin-password').value = SECRETS.adminPassword;
     await page.submit('jellyfin-form');
@@ -991,6 +991,19 @@ describe('setup mode and the configured start, as a process', () => {
       assert.doesNotMatch(child.output(), /server started|not configured yet/);
       assertNoSecret(child.output(), [same]);
     }
+  });
+
+  it('keeps an install running whose environment key was set up with a stored address, and says to set the address too', async (t) => {
+    const jellyfin = await createSetupJellyfin();
+    t.after(() => jellyfin.close());
+    const directory = await makeTempDir(t, 'jfa-setup-stored-address-');
+    const at = '2026-10-31T00:00:00.000Z';
+    await writeFile(path.join(directory, 'settings.json'), JSON.stringify({ version: 1, createdAt: at, setupCompletedAt: at, jellyfinUrl: jellyfin.url, webhookToken: 'synthetic-webhook-token' }), { mode: 0o600 });
+    const [adminPort] = await freePorts(1);
+    const child = startProcess(t, { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), ADMIN_TOKEN: SECRETS.adminToken, JELLYFIN_API_KEY: 'env-jellyfin-key', RECONCILE_INTERVAL_SECONDS: '0', CATALOG_SYNC_INTERVAL_SECONDS: '0' });
+    await child.waitFor(/"message":"server started"/);
+    assert.match(child.output(), /JELLYFIN_API_KEY from the environment is used with an address stored by the setup wizard; set JELLYFIN_URL/);
+    assertNoSecret(child.output(), ['env-jellyfin-key']);
   });
 
   it('refuses to start setup mode with an example or very short token in the environment', async (t) => {

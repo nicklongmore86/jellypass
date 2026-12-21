@@ -382,9 +382,12 @@ before, whatever the settings file holds.)
 
 A variable set in the environment locks that field only. With `JELLYFIN_URL`
 set, the Jellyfin step creates the key at that address and stores only the
-key; with `JELLYFIN_API_KEY` set, it checks that key at the address you give
-and stores only the address (no sign-in, no new key). `SEERR_URL` and
-`SEERR_API_KEY` work the same way for the Seerr step. A step whose every field
+key. With `JELLYFIN_API_KEY` set but not `JELLYFIN_URL`, the step is refused: a
+key from the environment is only ever sent to an address from the environment,
+so set both there. `SEERR_URL` and `SEERR_API_KEY` work the same way for the
+Seerr step. (An install set up earlier with such a key and an address stored by
+the wizard keeps running, and logs a warning at each start until the address is
+set in the environment too.) A step whose every field
 the environment sets is shown as locked. The steps:
 
 1. **Jellyfin**: its address and a Jellyfin administrator's name and password.
