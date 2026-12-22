@@ -252,6 +252,7 @@ describe('Play', () => {
 describe('Authorization headers', () => {
   it('sends the token alone for API calls', () => {
     expect(tokenAuthorization('0123abcd')).toBe('MediaBrowser Token="0123abcd"');
+    expect(tokenAuthorization('0123abcd', 'b5c1-device')).toBe('MediaBrowser Token="0123abcd", DeviceId="b5c1-device"');
   });
 
   it('names the client, device, device ID and version for sign-in, encoded, and needs all four', () => {

@@ -31,8 +31,10 @@ jobs:
       ADDRESS: ${{ secrets.MOBILE_SCREENSHOT_ADDRESS }}
       PROFILE: ${{ secrets.MOBILE_SCREENSHOT_PROFILE }}
       EXPO_NO_TELEMETRY: 1
-      # Maestro's install script reads this; pinned like the actions.
+      # Pinned like the actions: the release, and the SHA-256 of its maestro.zip. Update both together, from the
+      # release's checksums_sha256.txt (https://github.com/mobile-dev-inc/maestro/releases).
       MAESTRO_VERSION: 2.11.0
+      MAESTRO_SHA256: 5384593cb4e7a106489e75a821d157dd43f4e438df6bc308b72e82c685e1283a
       MAESTRO_CLI_NO_ANALYTICS: 1
       MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: true
       # Maestro's XCTest driver is built and started on each fresh simulator, which on a hosted runner takes longer
@@ -91,9 +93,15 @@ jobs:
           echo "APP=$app" >> "$GITHUB_ENV"
 
       - name: Install Maestro
+        # The release's own zip, checked before anything in it is unpacked or run. Maestro's install script does no more
+        # than this (and edits shell profiles), with no checksum.
         run: |
-          curl -fsSL https://get.maestro.mobile.dev | bash
-          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
+          zip="${RUNNER_TEMP}/maestro.zip"
+          curl -fsSL --retry 3 --proto '=https' -o "$zip" "https://github.com/mobile-dev-inc/maestro/releases/download/cli-${MAESTRO_VERSION}/maestro.zip"
+          echo "${MAESTRO_SHA256}  ${zip}" | shasum -a 256 -c -
+          unzip -q "$zip" -d "${RUNNER_TEMP}"
+          rm "$zip"
+          echo "${RUNNER_TEMP}/maestro/bin" >> "$GITHUB_PATH"
 
       # The iPhone with Apple's largest (6.9") screen, then the 13" iPad, newest model first.
       # A device's step stops after 45 minutes: Maestro can lose its simulator driver and then wait for ever.

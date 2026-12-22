@@ -67,7 +67,7 @@ import {
 } from './render.js';
 import { HiddenPager } from './hidden.js';
 import { icon } from './icons.js';
-import { clearSignIn, deviceId, jellyfinToken } from './session.js';
+import { clearSignIn, deviceId, jellyfinToken, knownDeviceIds } from './session.js';
 import { showSignIn } from './signin.js';
 import type { Card, Collection, CollectionFilm, DiscoverList, HiddenEntry, HiddenList, MediaType, Me, Network, Page, RequestEntry, Source, SourceKind, Sources } from './types.js';
 
@@ -157,13 +157,23 @@ const api: Api = createApi({
       return undefined;
     }
   },
+  deviceIds,
 });
 
 const signInApi: SignInApi = createSignInApi({
   fetch: (input, init) => window.fetch(input, init),
   deviceId: () => deviceId(localStorage),
+  deviceIds,
   deviceName: deviceName(typeof navigator === 'object' ? navigator.userAgent ?? '' : ''),
 });
+
+function deviceIds(): string[] {
+  try {
+    return knownDeviceIds(localStorage);
+  } catch {
+    return [];
+  }
+}
 
 /** A short name for Jellyfin's device list, from the browser's own description of the device. */
 function deviceName(userAgent: string): string {

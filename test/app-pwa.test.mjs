@@ -4553,10 +4553,10 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
       Id: 'server', ManualAddress: page.location.origin, LastConnectionMode: 2, DateLastAccessed: 'number', UserId: ALICE, AccessToken: token,
     });
     assert.ok(Math.abs(server.DateLastAccessed - Date.now()) < 60_000);
-    // The app then calls /me and the lists with that token, and with nothing else.
+    // The app then calls /me and the lists with that token and the device ID it signed in with, and with nothing else.
     const calls = page.requests.slice(requests + 1).filter((request) => request.url.startsWith('/jellypass/app/v1/'));
     assert.ok(calls.length >= 5);
-    for (const { init } of calls) assert.equal(init.headers.Authorization, `MediaBrowser Token="${token}"`);
+    for (const { init } of calls) assert.equal(init.headers.Authorization, `MediaBrowser Token="${token}", DeviceId="${deviceId}"`);
     // The password is never in a URL, the page, storage (beyond the credentials above) or another request body.
     for (const request of page.requests) assert.doesNotMatch(String(request.url), /alice-pass|signin-token/);
     assert.doesNotMatch(page.serialize(), /alice-pass|signin-token/);
@@ -4595,6 +4595,45 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     assert.equal(stored.Servers[0].UserId, ALICE);
     assert.equal(stored.Servers[0].AccessToken, app.jellyfin.signIns[0].token);
     assert.equal(stored.Servers[1].AccessToken, undefined);
+  });
+
+  it('names the browser by Jellyfin web\'s device ID as well, where Jellyfin web has one, on calls and sign-ins', async (t) => {
+    const app = await signInApp(t);
+    const web = 'TW96aWxsYS81LjA/fDE3+w11';
+    // Signed in by Jellyfin web: its device ID is the only one there is.
+    const page = await openApp(t, app, { store: new Map([['jellyfin_credentials', JSON.stringify({ Servers: [{ ManualAddress: `https://${HOST_A}`, AccessToken: TOKENS[ALICE], UserId: ALICE }] })], ['_deviceId2', web]]) });
+    await homeLoaded(page);
+    const calls = () => page.requests.filter((request) => request.url.startsWith('/jellypass/app/v1/'));
+    for (const { init } of calls()) {
+      assert.equal(init.headers.Authorization, `MediaBrowser Token="${TOKENS[ALICE]}", DeviceId="${encodeURIComponent(web)}"`);
+      assert.equal(init.headers['X-Emby-Device-Id'], undefined);
+    }
+    assert.equal(page.store.has('jellypass_device_id'), false, 'a call makes no device ID');
+    // Signed in by the app: its own first, and Jellyfin web's beside it.
+    page.store.set('jellyfin_credentials', '{}');
+    for (const listener of page.listeners.storage ?? []) listener({ key: 'jellyfin_credentials' });
+    await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+    click(page, profileButton(page, 'Alice'));
+    await page.until(() => page.main().querySelector('input[type="password"]'), 'the password step');
+    const before = page.requests.length;
+    enterPassword(page, 'alice-pass');
+    await page.until(() => page.requests.slice(before).some((request) => request.url === '/jellypass/app/v1/me'), 'signed in');
+    const own = page.store.get('jellypass_device_id');
+    const [login, ...after] = page.requests.slice(before);
+    assert.equal(login.url, '/Users/AuthenticateByName');
+    for (const { init } of [login, ...after.filter((request) => request.url.startsWith('/jellypass/app/v1/'))]) {
+      assert.ok(init.headers.Authorization.includes(`DeviceId="${own}"`));
+      assert.equal(init.headers['X-Emby-Device-Id'], encodeURIComponent(web));
+    }
+  });
+
+  it('never sends the household a sign-in saved for another server: it shows the picker, and leaves that sign-in alone', async (t) => {
+    const app = await signInApp(t);
+    const before = JSON.stringify({ Servers: [{ Id: 'elsewhere', ManualAddress: 'https://elsewhere.example.test', UserId: BOB, AccessToken: 'token-of-another-server' }] });
+    const page = await openApp(t, app, { store: new Map([['jellyfin_credentials', before]]) });
+    await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+    assert.doesNotMatch(JSON.stringify(page.requests), /token-of-another-server/);
+    assert.equal(page.store.get('jellyfin_credentials'), before);
   });
 
   it('signs in with one tap for a member marked passwordless, as Jellyfin web does', async (t) => {
@@ -4812,6 +4851,43 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     await homeLoaded(page);
     assert.equal(credentials(page).Servers[0].AccessToken, app.jellyfin.signIns[0].token);
     assert.equal(credentials(page).Servers.length, 1);
+  });
+
+  it('says why a grown-up is signed out on a device set up for kids, and lists only who can sign in there', async (t) => {
+    const app = await startApp(t, signInWorld(), { kids: true });
+    await app.store.setUserPasswordless(ANN, true);
+    const deviceIds = { jellypass_device_id: 'jellypass-00000000-0000-4000-8000-000000000001', _deviceId2: 'TW96aWxsYS81LjA/fDE3+w11' };
+    const open = (user) => openApp(t, app, { store: new Map([...Object.entries(deviceIds),
+      ['jellyfin_credentials', JSON.stringify({ Servers: [{ ManualAddress: `https://${HOST_A}`, AccessToken: TOKENS[user], UserId: user }] })]]) });
+    await homeLoaded(await open(ALICE));
+    await app.store.setHouseholdKids('grove', { profileIds: [ANN], enabled: true }, { kind: 'root' });
+    const names = (page) => [...page.main().querySelectorAll('.profile-name')].map((name) => name.textContent);
+    // Bound by either of the two IDs this browser has.
+    for (const deviceId of Object.values(deviceIds)) {
+      const id = `binding-${deviceId.length}`;
+      await app.store.addKidsDevice('grove', { id, deviceId, scope: 'kids', label: 'Kids tablet', client: '', deviceName: '', appVersion: '', method: 'recent_device', boundAt: new Date().toISOString(), boundBy: { kind: 'root' } });
+      const page = await open(ALICE);
+      await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+      assert.match(page.main().textContent, /Your sign-in has expired, or can't be used on this device\. A device set up for kids takes only kids profiles\./);
+      assert.deepEqual(names(page), ['Ann'], 'a grown-up is not offered a sign-in that would be refused');
+      // A kids profile's sign-in goes on working there.
+      const kids = await open(ANN);
+      await kids.until(() => kids.requests.some((request) => request.url.startsWith('/jellypass/app/v1/discover/')) && kids.main().querySelector('h1'), 'the app');
+      assert.notEqual(kids.main().querySelector('h1').textContent, 'Sign in');
+      await app.store.removeKidsDevice('grove', id, { kind: 'root' });
+    }
+    // Off the list, the same saved sign-in works again.
+    await homeLoaded(await open(ALICE));
+  });
+
+  it('says only that a sign-in has expired when its member can sign in there again', async (t) => {
+    const app = await signInApp(t);
+    for (const UserId of [ALICE, ALICE.toUpperCase()]) {
+      const page = await openApp(t, app, { store: new Map([['jellyfin_credentials', JSON.stringify({ Servers: [{ ManualAddress: `https://${HOST_A}`, AccessToken: 'token-revoked', UserId }] })]]) });
+      await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+      assert.match(page.main().textContent, /Your sign-in has expired\. Choose your profile to sign in again\./);
+      assert.doesNotMatch(page.main().textContent, /kids/);
+    }
   });
 
   it('signs out: revokes the token at Jellyfin, clears the stored sign-in and shows the picker again', async (t) => {

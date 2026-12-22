@@ -1,4 +1,5 @@
-FROM node:24-alpine AS build
+# The image by digest (its index: every platform), so a moved tag can't change a build. Dependabot updates both lines.
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS build
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json tsconfig.app.json tsconfig.tv.json ./
 RUN corepack enable && pnpm install --frozen-lockfile
@@ -8,7 +9,7 @@ COPY tv ./tv
 COPY scripts/build-app.mjs scripts/build-tv.mjs ./scripts/
 RUN pnpm build && rm -rf dist/app-js
 
-FROM node:24-alpine
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 ENV NODE_ENV=production
 # The member listener (household addresses) on PORT and the admin listener (admin site and API, metrics, the Seerr
 # webhook, health) on ADMIN_PORT. Inside the container both bind every interface; publish the admin port only to the

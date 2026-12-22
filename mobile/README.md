@@ -495,8 +495,9 @@ nothing) and `hidden-store.test.ts` (the store and the words).
 
 - **One address.** `parseHouseholdAddress` takes one HTTPS origin (see [Household addresses](#household-addresses))
   and nothing else, and every call is an absolute URL on it. There is no household list.
-- **Headers.** `Authorization: MediaBrowser Token="<token>"` and `Accept: application/json` (plus
-  `Content-Type` on a POST), `credentials: 'omit'`, and nothing else. No `cache` option, because React Native's
+- **Headers.** `Authorization: MediaBrowser Token="<token>", DeviceId="<the sign-in's>"` and `Accept: application/json`
+  (plus `Content-Type` on a POST), `credentials: 'omit'`, and nothing else. The device ID lets the server apply a
+  household's Kids mode to the device; the app itself has nothing for Kids mode. If it can't be read, the call goes without it. No `cache` option, because React Native's
   fetch adds `?_=<time>` to a GET sent with `no-store`; the API answers `no-store` itself.
   `signInAuthorization` builds the sign-in header (`Client`, `Device`, `DeviceId`, `Version`).
 - **Types** (`types.ts`) are written by hand from `docs/app-api/v1.openapi.json`, and decoding (`decode.ts`) is
@@ -711,8 +712,9 @@ exactly the five secrets.
 
 ### How the workflow talks to EAS and Apple
 
-EAS CLI is pinned (`EAS_CLI_VERSION`, 25.3.0; `eas.json` asks for at least that) and always runs with
-`--non-interactive`. It reads these environment variables
+EAS CLI is pinned with everything it depends on (25.3.0, in `.github/eas-cli/package-lock.json`; `eas.json` asks for at least that) and always runs with
+`--non-interactive`. To change its version, run `npm install --prefix .github/eas-cli --package-lock-only --ignore-scripts --save-exact eas-cli@<version>`
+at the repo root and raise `cli.version` in `eas.json` to match. It reads these environment variables
 ([Building on CI](https://docs.expo.dev/build/building-on-ci/)):
 
 | Variable | From | Used for |

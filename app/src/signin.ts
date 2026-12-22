@@ -1,6 +1,6 @@
 import { SignInError, type Profile, type SignInApi, type SignInErrorKind } from './api.js';
-import { nameForm, passwordForm, profilePicker, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT, signInUnavailable } from './render.js';
-import { storeSignIn } from './session.js';
+import { nameForm, passwordForm, profilePicker, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT, signInUnavailable, type SignInReason } from './render.js';
+import { signedInUser, storeSignIn } from './session.js';
 
 export interface SignInScreenOptions {
   doc: Document;
@@ -43,6 +43,8 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
   }
   if (!options.current()) return;
   announce('');
+  const held = expired ? userKey(signedInUser(options.storage, options.origin) ?? '') : '';
+  const reason: SignInReason = !expired ? 'none' : profiles.length && !profiles.some((profile) => userKey(profile.id) === held) ? 'unlisted' : 'expired';
   let submitting = false;
 
   /** Signs in; resolves to the failure to show, or undefined once the app has been told. */
@@ -66,7 +68,7 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
 
   function showPicker(): void {
     const picker = profilePicker(doc, profiles, {
-      expired,
+      reason,
       onName: () => showName(),
       onChoose: (profile, button) => {
         if (profile.hasPassword) return showPassword(profile);
@@ -125,7 +127,7 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
   /** `focusName` is false for the very first screen, so the page's own focus is kept. */
   function showName(focusName = true): void {
     const step = nameForm(doc, {
-      expired,
+      reason,
       ...(profiles.length ? { onBack: showPicker } : {}),
       onSubmit: (typed, password) => {
         const username = typed.trim();
@@ -162,4 +164,9 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
 
   if (profiles.length) showPicker();
   else showName(false);
+}
+
+/** A user ID as Jellyfin compares them: with or without hyphens, in any letter case. */
+function userKey(id: string): string {
+  return id.replace(/-/g, '').toLowerCase();
 }

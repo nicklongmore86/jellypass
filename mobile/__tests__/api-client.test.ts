@@ -74,6 +74,29 @@ describe('what the client sends', () => {
     ]);
   });
 
+  it('names the device beside the token when it knows it, and calls without it when it can\'t be read', async () => {
+    const sent: (string | undefined)[] = [];
+    for (const deviceId of [async () => 'b5c1-device', async () => Promise.reject(new Error('locked'))]) {
+      const api = createApiClient({ address: ADDRESS, token: () => TOKEN, deviceId, fetch: async (_url, init) => {
+        sent.push(init.headers.Authorization);
+        return answer(200, fixture('me'));
+      } });
+      await api.me();
+    }
+    expect(sent).toEqual([`MediaBrowser Token="${TOKEN}", DeviceId="b5c1-device"`, `MediaBrowser Token="${TOKEN}"`]);
+  });
+
+  it('sends nothing for a call abandoned while the device ID was read', async () => {
+    const fetch = jest.fn();
+    const abort = new AbortController();
+    const api = createApiClient({ address: ADDRESS, token: () => TOKEN, fetch, deviceId: async () => {
+      abort.abort();
+      return 'b5c1-device';
+    } });
+    await expect(api.me({ signal: abort.signal })).rejects.toThrow(expect.objectContaining({ name: 'AbortError' }));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('percent-encodes the token, so it can never end the header field early', async () => {
     const { api, calls } = clientWith(() => answer(200, fixture('me')), { token: 'a"b, c' });
     await api.me();

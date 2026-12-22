@@ -1733,7 +1733,15 @@ export function searchStatusText(count: number, query: string): string {
   return count === 0 ? `No results for “${query}”.` : '';
 }
 
-/** The sign-in screen's heading and intro; `expired` when a sign-in the app held was refused. */
+/**
+ * Why the app asks for a sign-in: `expired` when one it held was refused, or `unlisted` when that one's member is not on
+ * the picker either. Then it may be that this device was set up for kids (Kids mode), which the server doesn't say, or a
+ * member the picker never lists, so the words are true of both.
+ */
+export type SignInReason = 'none' | 'expired' | 'unlisted';
+const UNLISTED = "Your sign-in has expired, or can't be used on this device. A device set up for kids takes only kids profiles.";
+
+/** The sign-in screen's heading and intro. */
 function signInHeading(doc: Document, title: string, intro: string): Node[] {
   return [
     el(doc, 'h1', { class: 'screen-title', text: title, attrs: { tabindex: '-1' } }),
@@ -1757,7 +1765,7 @@ export function signInMessage(doc: Document, id: string): HTMLElement {
 export function profilePicker(
   doc: Document,
   profiles: Profile[],
-  options: { expired: boolean; onChoose: (profile: Profile, button: HTMLButtonElement) => void; onName: () => void },
+  options: { reason: SignInReason; onChoose: (profile: Profile, button: HTMLButtonElement) => void; onName: () => void },
 ): { root: HTMLElement; message: HTMLElement } {
   const message = signInMessage(doc, 'signin-message');
   const list = el(doc, 'ul', { class: 'profiles' });
@@ -1773,7 +1781,11 @@ export function profilePicker(
   const byName = el(doc, 'button', { class: 'button button-secondary', text: 'Sign in with a different name', attrs: { type: 'button' } });
   byName.addEventListener('click', options.onName);
   const root = el(doc, 'section', { class: 'signin', attrs: { 'data-screen': 'signin' } }, [
-    ...signInHeading(doc, 'Sign in', options.expired ? 'Your sign-in has expired. Choose your profile to sign in again.' : 'Choose your profile to sign in.'),
+    ...signInHeading(doc, 'Sign in', {
+      none: 'Choose your profile to sign in.',
+      expired: 'Your sign-in has expired. Choose your profile to sign in again.',
+      unlisted: `${UNLISTED} Choose a profile to sign in.`,
+    }[options.reason]),
     list,
     message,
     el(doc, 'div', { class: 'form-actions' }, [byName]),
@@ -1789,7 +1801,7 @@ export function profilePicker(
  */
 export function nameForm(
   doc: Document,
-  options: { expired: boolean; onSubmit: (username: string, password: string) => void; onBack?: () => void },
+  options: { reason: SignInReason; onSubmit: (username: string, password: string) => void; onBack?: () => void },
 ): { root: HTMLElement; form: HTMLFormElement; username: HTMLInputElement; input: HTMLInputElement; submit: HTMLButtonElement; message: HTMLElement } {
   const message = signInMessage(doc, 'signin-message');
   const username = el(doc, 'input', {
@@ -1824,7 +1836,11 @@ export function nameForm(
     options.onSubmit(username.value, password);
   });
   const root = el(doc, 'section', { class: 'signin', attrs: { 'data-screen': 'signin' } }, [
-    ...signInHeading(doc, 'Sign in', options.expired ? 'Your sign-in has expired. Enter your name and password to sign in again.' : 'Enter your Jellyfin name and password.'),
+    ...signInHeading(doc, 'Sign in', {
+      none: 'Enter your Jellyfin name and password.',
+      expired: 'Your sign-in has expired. Enter your name and password to sign in again.',
+      unlisted: `${UNLISTED} Enter a name and password to sign in.`,
+    }[options.reason]),
     form,
     jellyfinFallback(doc),
   ]);

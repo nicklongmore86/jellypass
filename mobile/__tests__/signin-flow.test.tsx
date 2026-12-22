@@ -49,6 +49,9 @@ function LinkProbe() {
   return null;
 }
 
+/** The device ID a sign-in made and kept, as the identity these tests sign in with has it. */
+const keepDeviceId = () => store.__items.set('jellypass.device-id', { value: IDENTITY.deviceId, options: undefined });
+
 async function start(routes: Routes, now = () => Date.parse('2026-10-26T12:00:00Z')) {
   const gateway = fakeGateway(routes);
   await render(
@@ -209,13 +212,16 @@ describe('the profile picker', () => {
   });
 
   it('signs a passwordless member in with one tap, keeps the sign-in and shows /me', async () => {
+    keepDeviceId();
     const gateway = await toPicker({ ...HOUSEHOLD, 'POST /Users/AuthenticateByName': () => signedInAnswer('Ana Lima', TOKEN) });
     await press('Ana Lima');
     await settle();
     const signIn = gateway.calls.find((call) => call.route === 'POST /Users/AuthenticateByName')!;
     expect(JSON.parse(signIn.init.body!)).toEqual({ Username: 'Ana Lima', Pw: '' });
     expect(storedSession()).toEqual({ address: ORIGIN, token: TOKEN, userId: 'u-ana lima', name: 'Ana Lima' });
-    expect(gateway.calls.at(-1)!.init.headers.Authorization).toBe(`MediaBrowser Token="${TOKEN}"`);
+    // The same device ID as the sign-in's, so the server can tell which device the token is used on.
+    expect(signIn.init.headers.Authorization).toContain(`DeviceId="${IDENTITY.deviceId}"`);
+    expect(gateway.calls.at(-1)!.init.headers.Authorization).toBe(`MediaBrowser Token="${TOKEN}", DeviceId="${IDENTITY.deviceId}"`);
     expect(shows('Synthetic Member · Synthetic Household')).toBe(true);
     expect(button('Sign out')).toBeTruthy();
   });
@@ -449,11 +455,41 @@ describe('a sign-in that finishes after the app moved on', () => {
 describe('at start', () => {
   it('checks a kept sign-in with GET /me and shows who and which household', async () => {
     keepSession(TOKEN, ORIGIN);
+    keepDeviceId();
     const gateway = await start(HOUSEHOLD);
     expect(gateway.calls.map((call) => [call.url, call.init.headers.Authorization])).toEqual([
-      [`${ORIGIN}/jellypass/app/v1/me`, `MediaBrowser Token="${TOKEN}"`],
+      [`${ORIGIN}/jellypass/app/v1/me`, `MediaBrowser Token="${TOKEN}", DeviceId="${IDENTITY.deviceId}"`],
     ]);
     expect(shows('Synthetic Member · Synthetic Household')).toBe(true);
+  });
+
+  it('works as before on a device whose ID cannot be read, and reads it again for the next call', async () => {
+    keepSession(TOKEN, ORIGIN);
+    keepDeviceId();
+    const gateway = fakeGateway({ ...HOUSEHOLD, 'GET /jellypass/app/v1/me': () => answer(gateway.calls.length === 1 ? 502 : 200, gateway.calls.length === 1 ? { error: 'unavailable' } : fixture('me')) });
+    // The sign-in is read first, then the device ID.
+    const stored = store.getItemAsync.getMockImplementation()!;
+    let locked = true;
+    store.getItemAsync.mockImplementation(async (key: string) => {
+      if (key === 'jellypass.device-id' && locked) throw new Error('keychain');
+      return stored(key);
+    });
+    await render(
+      <SafeAreaProvider initialMetrics={METRICS}>
+        <SessionProvider deps={{ fetch: gateway.fetch, identity: async () => IDENTITY }}>
+          <Root signedIn={(me) => <AccountScreen me={me} />} />
+        </SessionProvider>
+      </SafeAreaProvider>,
+    );
+    await settle();
+    locked = false;
+    await press('Try again');
+    await settle();
+    expect(gateway.calls.map((call) => call.init.headers.Authorization)).toEqual([
+      `MediaBrowser Token="${TOKEN}"`,
+      `MediaBrowser Token="${TOKEN}", DeviceId="${IDENTITY.deviceId}"`,
+    ]);
+    store.getItemAsync.mockImplementation(stored);
   });
 
   it('keeps a sign-in an older app version made on a jelly- address, and signs out there', async () => {

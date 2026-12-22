@@ -103,10 +103,16 @@ export function clearSessionIf(session: Pick<StoredSession, 'address' | 'token'>
   });
 }
 
+/** This install's device ID, if a sign-in has made one; nothing is made or written here. */
+export async function storedDeviceId(): Promise<string | undefined> {
+  const stored = await SecureStore.getItemAsync(DEVICE_ID_KEY, STORE_OPTIONS);
+  return stored && /^[A-Za-z0-9-]{8,64}$/.test(stored) ? stored : undefined;
+}
+
 /** This install's device ID, made the first time it is asked for. */
 export async function deviceId(makeId: () => string): Promise<string> {
-  const stored = await SecureStore.getItemAsync(DEVICE_ID_KEY, STORE_OPTIONS);
-  if (stored && /^[A-Za-z0-9-]{8,64}$/.test(stored)) return stored;
+  const stored = await storedDeviceId();
+  if (stored) return stored;
   const made = makeId();
   await SecureStore.setItemAsync(DEVICE_ID_KEY, made, STORE_OPTIONS);
   return made;

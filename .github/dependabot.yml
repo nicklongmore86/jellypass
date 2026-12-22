@@ -1,0 +1,32 @@
+# Keeps the pinned actions and base images current, quietly: at most one pull request a month for each, everything in
+# it together, and nothing released in the last week. Dependabot updates the SHA or digest and the version beside it.
+# npm packages are left to the maintainers.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ['*']
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /examples/proxy/caddy
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 1
+    groups:
+      images:
+        patterns: ['*']
+    ignore:
+      # A new Node.js major is a decision, not an update: the digest of the current one still follows its fixes.
+      - dependency-name: node
+        update-types: ['version-update:semver-major']

@@ -6,8 +6,13 @@
  */
 const CREDENTIALS_KEY = 'jellyfin_credentials';
 const DEVICE_ID_KEY = 'jellypass_device_id';
+/** Where Jellyfin web keeps its own device ID for this browser; only ever read here. */
+const JELLYFIN_WEB_DEVICE = '_deviceId2';
+/** The longest device ID passed on: Jellyfin web's is the browser's description and a time, in base64. */
+const MAX_DEVICE_ID_LENGTH = 1024;
 /** Jellyfin web's ConnectionMode.Manual: the server is reached at the address that was typed or, here, the page's own. */
 const CONNECTION_MODE_MANUAL = 2;
+const OWN_DEVICE_ID = /^[A-Za-z0-9-]{16,80}$/;
 const ADDRESS_KEYS = ['ManualAddress', 'LocalAddress', 'RemoteAddress'] as const;
 
 /** A sign-in as Jellyfin's AuthenticateByName reports it. */
@@ -18,14 +23,25 @@ export interface StoredSignIn {
   token: string;
 }
 
+/**
+ * The token of the sign-in saved for `origin`, if there is one. Another server's (Jellyfin web can hold several) is never
+ * used, not even when it is the only one: it would send that server's token to this household.
+ */
 export function jellyfinToken(storage: Pick<Storage, 'getItem'>, origin: string): string | undefined {
+  return savedSignIn(storage, origin)?.['AccessToken'] as string | undefined;
+}
+
+/** Whose sign-in {@link jellyfinToken} is: the member's Jellyfin user ID. */
+export function signedInUser(storage: Pick<Storage, 'getItem'>, origin: string): string | undefined {
+  const userId = savedSignIn(storage, origin)?.['UserId'];
+  return typeof userId === 'string' ? userId : undefined;
+}
+
+function savedSignIn(storage: Pick<Storage, 'getItem'>, origin: string): Record<string, unknown> | undefined {
   try {
-    const servers = readServers(storage).filter(
-      (server) => typeof server['AccessToken'] === 'string' && server['AccessToken'] !== '' && Boolean(server['UserId']),
+    return readServers(storage).find(
+      (server) => typeof server['AccessToken'] === 'string' && server['AccessToken'] !== '' && Boolean(server['UserId']) && matchesOrigin(server, origin),
     );
-    const matching = servers.filter((server) => matchesOrigin(server, origin));
-    const token = (matching[0] ?? servers[0])?.['AccessToken'];
-    return typeof token === 'string' ? token : undefined;
   } catch {
     return undefined;
   }
@@ -61,13 +77,21 @@ export function storeSignIn(storage: Pick<Storage, 'getItem' | 'setItem'>, origi
 }
 
 /**
- * Signs out the way Jellyfin web does: the user and token are taken out of the server entries and the entries stay.
- * Jellyfin web reads this same entry, so it is signed out too. Returns whether no sign-in is left.
+ * Signs out of the server at `origin` the way Jellyfin web does: the user and token are taken out of its entry, which
+ * stays. Jellyfin web reads this same entry, so it is signed out too. Returns whether no sign-in is left.
+ *
+ * Another server's entry keeps its sign-in: Jellyfin web's own sign-out empties them all because it signs out of them all,
+ * and this one revokes only this server's token. An entry is this server's if any of its addresses is `origin` (Jellyfin web
+ * opens it here by any of them, so its token would be back in use), or if it has the server ID or the token of one that is.
  */
 export function clearSignIn(storage: Pick<Storage, 'getItem' | 'setItem'>, origin: string): boolean {
   try {
     const file = readFile(storage);
-    const servers = recordsOf(file['Servers']).map((server) => {
+    const saved = recordsOf(file['Servers']);
+    const here = saved.filter((server) => ADDRESS_KEYS.some((key) => isAddressOf(server[key], origin)));
+    const shares = (server: Record<string, unknown>, key: 'Id' | 'AccessToken') => Boolean(server[key]) && here.some((other) => other[key] === server[key]);
+    const servers = saved.map((server) => {
+      if (!here.includes(server) && !shares(server, 'Id') && !shares(server, 'AccessToken')) return server;
       const { AccessToken: _token, UserId: _user, ...rest } = server;
       return rest;
     });
@@ -85,7 +109,7 @@ export function clearSignIn(storage: Pick<Storage, 'getItem' | 'setItem'>, origi
 export function deviceId(storage: Pick<Storage, 'getItem' | 'setItem'>, random: () => string = randomId): string {
   try {
     const stored = storage.getItem(DEVICE_ID_KEY);
-    if (stored && /^[A-Za-z0-9-]{16,80}$/.test(stored)) return stored;
+    if (stored && OWN_DEVICE_ID.test(stored)) return stored;
   } catch {
     // Unreadable storage: a fresh ID for this page is still a valid one.
   }
@@ -96,6 +120,21 @@ export function deviceId(storage: Pick<Storage, 'getItem' | 'setItem'>, random: 
     // Not kept: the next page makes another, which Jellyfin simply sees as another device.
   }
   return fresh;
+}
+
+/**
+ * The device IDs this browser has, for the server to know the device by: the app's own first, once a sign-in has made
+ * it, then Jellyfin web's. The token may be from either's sign-in, and a household can have bound either to Kids mode.
+ * Nothing is made or stored here, so a browser with neither sends none.
+ */
+export function knownDeviceIds(storage: Pick<Storage, 'getItem'>): string[] {
+  try {
+    const own = storage.getItem(DEVICE_ID_KEY);
+    const web = storage.getItem(JELLYFIN_WEB_DEVICE);
+    return [...(own && OWN_DEVICE_ID.test(own) ? [own] : []), ...(web && web.length <= MAX_DEVICE_ID_LENGTH ? [web] : [])];
+  } catch {
+    return [];
+  }
 }
 
 function randomId(): string {
@@ -121,12 +160,23 @@ function recordsOf(value: unknown): Array<Record<string, unknown>> {
   return Array.isArray(value) ? value.filter(isRecord) : [];
 }
 
+/**
+ * Whether `server` is the one at `origin`, by the address it is reached at: the first it has, in the order Jellyfin web
+ * uses them (its getServerAddress). Jellyfin web sets `ManualAddress` to the page's own address every time it opens, so
+ * a sign-in made here always has it. The other two are what the server says of itself, so where there is a manual
+ * address they decide nothing: another home's server can give the same private one.
+ */
 function matchesOrigin(server: Record<string, unknown>, origin: string): boolean {
-  const here = origin.toLowerCase();
-  return ADDRESS_KEYS.some((key) => {
-    const address = server[key];
-    return typeof address === 'string' && address.replace(/\/+$/, '').toLowerCase() === here;
-  });
+  return isAddressOf(ADDRESS_KEYS.map((key) => server[key]).find((value) => typeof value === 'string' && value !== ''), origin);
+}
+
+function isAddressOf(address: unknown, origin: string): boolean {
+  try {
+    // Parsed, so that letter case, a trailing slash or a default port is no difference; anything more is.
+    return new URL(address as string).href === new URL(origin).href;
+  } catch {
+    return false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

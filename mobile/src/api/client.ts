@@ -87,6 +87,8 @@ export interface ApiClientOptions {
   address: HouseholdAddress;
   /** The member's access token for this address, read for each call; none means `unauthorized` without a call. */
   token: () => string | undefined;
+  /** This install's device ID, sent with each call; a call goes without it when there is none or it can't be read. */
+  deviceId?: () => Promise<string | undefined>;
   fetch?: FetchLike;
   timeoutMs?: number;
   /** The clock for Retry-After dates. */
@@ -161,6 +163,14 @@ function abortError(signal: AbortSignal): Error {
   return error;
 }
 
+/** The device ID, or undefined when there is none, it can't be read or `signal` aborts first. */
+function readDeviceId(read: () => Promise<string | undefined>, signal: AbortSignal): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    signal.addEventListener('abort', () => resolve(undefined));
+    read().then(resolve, () => resolve(undefined));
+  });
+}
+
 export function createApiClient(options: ApiClientOptions): ApiClient {
   const { address } = options;
   const fetchAnswer: FetchLike = options.fetch ?? householdFetch;
@@ -188,13 +198,15 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     const lost = (): Error => (external?.aborted ? abortError(external) : new ApiError('network', { timedOut }));
 
     try {
+      const deviceId = options.deviceId && (await readDeviceId(options.deviceId, controller.signal));
+      if (controller.signal.aborted) throw lost();
       let response: ResponseLike;
       try {
         response = await fetchAnswer(`${base}${path}`, {
           method,
           headers: {
             Accept: 'application/json',
-            Authorization: tokenAuthorization(token),
+            Authorization: tokenAuthorization(token, deviceId),
             ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),

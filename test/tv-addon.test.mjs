@@ -484,6 +484,7 @@ async function openJellyfinWeb(t, app, { user = ALICE, host = HOST_A, serverAddr
       accessToken: () => session.token,
       serverAddress: () => session.serverAddress,
       getCurrentUserId: () => session.user,
+      deviceId: () => session.deviceId,
     },
     async fetch(url, init = {}) {
       requests.push({ url, init });
@@ -800,6 +801,26 @@ describe('TV add-on: the Search row', { timeout: 120_000 }, () => {
   it('is written in the budget file: one call per settled query, the app\'s search without /me', () => {
     assert.deepEqual(BUDGET.screens['tv-search-row'], { calls: 1, atOnce: ['GET /search?q={query}&page=1'] });
     assert.ok(BUDGET.screens.search.atOnce.includes('GET /search?q={query}&page=1'));
+  });
+
+  it('names the device in every call, by Jellyfin web\'s own ID for it, beside the token', async (t) => {
+    const app = await startApp(t, webWorld(), tvOn());
+    const page = await open(t, app);
+    for (const [deviceId, sent] of [['TW96aWxsYS81LjA/fDE3+w11', ', DeviceId="TW96aWxsYS81LjA%2FfDE3%2Bw11"'], ['another-tv', ', DeviceId="another-tv"'], ['', ''], [undefined, ''], [42, '']]) {
+      page.session.deviceId = deviceId;
+      page.advance(1000); // The Search row's calls are at least a second apart.
+      mount(page, '');
+      await page.settled();
+      const calls = page.requests.length;
+      type(page, `synthetic ${calls}`);
+      mount(page, `synthetic ${calls}`);
+      await settle(page);
+      assert.ok(page.requests.length > calls);
+      for (const { init } of page.requests.slice(calls)) {
+        // No header of its own: the household host lets the Samsung app send only these.
+        assert.deepEqual({ ...init.headers }, { Accept: 'application/json', Authorization: `MediaBrowser Token="${TOKENS[ALICE]}"${sent}` });
+      }
+    }
   });
 
   it('draws one Discover row below Jellyfin\'s results with only what can be had, in the add-on\'s own cards, in one call', async (t) => {

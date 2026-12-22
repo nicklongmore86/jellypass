@@ -127,10 +127,14 @@ describe('the mobile-release workflow', () => {
     expect([...new Set([...code.matchAll(/runs-on: (\S+)/g)].map((match) => match[1]))]).toEqual(['ubuntu-24.04']);
   });
 
-  it('pins EAS CLI to the version eas.json asks for at least', () => {
-    const pinned = /EAS_CLI_VERSION: (\d+\.\d+\.\d+)$/m.exec(code)?.[1];
-    expect(pinned).toBeDefined();
+  // The lockfile itself is checked with the other pins, in test/supply-chain.test.mjs at the repo root.
+  it('installs EAS CLI only from its lockfile, at the version eas.json asks for at least', () => {
+    const cli = JSON.parse(readFileSync(join(__dirname, '../../.github/eas-cli/package.json'), 'utf8')) as { dependencies: Record<string, string> };
+    const pinned = cli.dependencies['eas-cli'];
+    expect(pinned).toMatch(/^\d+\.\d+\.\d+$/);
     expect(easJson.cli.version).toBe(`>= ${pinned}`);
+    expect(code).toMatch(/^ +npm ci --prefix "\$\{RUNNER_TEMP\}\/eas-cli" --ignore-scripts /m);
+    expect(code).not.toMatch(/(?<!p)npm (?:install|i|exec)\b|\bnpx\b|pnpm (?:add|dlx)\b/);
   });
 
   it('hides EAS CLI\'s Expo Go advice from the CLI\'s own environment, not a build profile\'s', () => {
