@@ -57,6 +57,22 @@ describe('kids profiles in the household app', { timeout: 60_000 }, () => {
     assert.equal((await app.get(`${APP}/movie/${ADULT_ONLY}`)).status, 200);
   });
 
+  it('applies title limits to a kids profile on a device identified by the app', async (t) => {
+    const app = await start(t);
+    const deviceId = 'kids-browser-device';
+    await app.store.addKidsDevice('grove', {
+      id: 'kids-browser-binding', deviceId, scope: 'kids', label: 'Kids browser',
+      client: 'JellyPass', deviceName: 'Browser', appVersion: '1.0', method: 'recent_device',
+      boundAt: new Date().toISOString(), boundBy: { kind: 'root' },
+    });
+    const onDevice = (path, user) => app.get(`${APP}${path}`, { user, headers: { 'X-Emby-Device-Id': deviceId } });
+    assert.deepEqual((await onDevice('/me', ANN)).json().kids, { profile: true, device: true });
+    assert.equal((await onDevice(`/movie/${OWN_MOVIE}`, ANN)).status, 200);
+    const restricted = await onDevice(`/movie/${T_MOVIE}`, ANN);
+    assert.deepEqual([restricted.status, restricted.text], [404, NOT_FOUND]);
+    assert.equal((await onDevice(`/movie/${OWN_MOVIE}`, ALICE)).status, 401);
+  });
+
   it('open the titles they may see: a film, a series and its seasons', async (t) => {
     const app = await start(t);
     assert.equal((await app.get(`${APP}/movie/${OWN_MOVIE}`, { user: ANN })).json().state, 'in_library');
