@@ -21,6 +21,8 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+## [4.10.0] - 2026-12-22
+
 Before upgrading, make sure `JELLYFIN_URL` and `SEERR_URL` point to
 the final service addresses. Check that any API key set in the environment
 has its service URL set there too. Use separate, randomly generated values for
@@ -32,6 +34,15 @@ scripts, metrics and setup. The webhook token is for the Seerr webhook.
 
 The phone and Samsung app changes require new releases of those apps.
 The web app and TV add-on served by JellyPass update with the server.
+
+**Upgrade and rollback.** Back up the state and setup files before upgrading.
+State stays schema 9 and the household app API stays `v1`, `apiVersion` 7.
+The daily limit uses existing request records. 4.9.0 understands kept-restricted
+titles, but does not apply the new rule for outstanding requests when a person
+was forgotten without Seerr configured. Before rolling back after using
+**Forget a person**, review that person's outstanding Seerr requests and
+settle them while on 4.10.0 before resuming webhooks or backfill on 4.9.0.
+A rollback does not undo an operation that already forgot a person.
 
 ### Added
 
@@ -4338,7 +4349,8 @@ This release has three breaking changes. Read
 
 First versioned release.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.9.0...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.10.0...HEAD
+[4.10.0]: https://github.com/nicklongmore86/jellypass/compare/v4.9.0...v4.10.0
 [4.9.0]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...v4.9.0
 [4.8.0]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/nicklongmore86/jellypass/compare/v4.6.0...v4.7.0

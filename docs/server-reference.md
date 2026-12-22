@@ -229,11 +229,11 @@ as semantic-version tags. For predictable production upgrades, set
 `JELLYPASS_IMAGE` in `.env` to a versioned image such as:
 
 ```dotenv
-JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.9.0
+JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.10.0
 ```
 
-Each release is published as a semantic-version image tag, such as `4.9.0`,
-plus floating `4.9` and `4` tags that move to the newest release in that minor
+Each release is published as a semantic-version image tag, such as `4.10.0`,
+plus floating `4.10` and `4` tags that move to the newest release in that minor
 or major line; see [CHANGELOG.md](../CHANGELOG.md) for what each one contains. `latest` is rebuilt on
 every push to `main` and may include unreleased changes, so use it, or build
 from source, only to test ahead of a release.
@@ -1279,6 +1279,14 @@ environment setting has to change. State stays schema 9 with an optional
 `keptRestricted` map. Before rolling back to 4.8.0, give titles marked **kept
 restricted** in **Grants** a group or user. No mobile or TV add-on update is
 needed (`apiVersion` 7). See the [4.9.0 notes](../CHANGELOG.md#490---2026-12-21).
+
+4.10.0 refuses upstream redirects. Check the final Jellyfin and Seerr URLs
+and the admin and webhook tokens before upgrading. State stays schema 9.
+Review the rollback guidance if you use **Forget a person** and plan to
+return to 4.9.0. The server serves the updated web app and TV add-on.
+The phone and Samsung app changes require separate app releases. See the
+[4.10.0 notes](../CHANGELOG.md#4100---2026-12-22).
+
 If you build from source with `compose.example.yaml`, its service is now named
 `jellypass` instead of `access-bridge`: run
 `docker compose -f compose.example.yaml up --build -d --remove-orphans` once
