@@ -90,15 +90,15 @@ else's. The exception is the sign-in rate limit: `429`
 The limit is 20 sign-ins in five minutes, right or wrong, from one client: an
 IPv4 address, or an IPv6 /64 (a home has at least one, and any device in it can
 take any address there). That is far more than a family signing in on every TV
-at once needs. Wrong passwords for one name from *other* clients never lock it
-out: past five in 15 minutes, sign-ins for that name on that household's address
-wait first, longer with each failure and at most five seconds, then the right
-password works as usual. A household's own mistypes never slow it down, and
-nothing slows sign-ins from a network where one of its members signed in or used
-JellyPass in the last 30 days (the 64 most recent, forgotten when JellyPass
-restarts and learned again from the first TV that calls). At most 16 sign-ins
-wait for one name, and 256 in all; while those places are taken, a sign-in for
-such a name from any other network gets the same `429`, with `Retry-After`.
+at once needs. After five failures for one name from other networks in
+15 minutes, sign-ins for that name on the household address wait up to five
+seconds. Each household remembers up to 64 networks where Jellyfin accepted a
+member's sign-in or the gateway verified a member's token. The most
+recent networks are kept in memory for up to 30 days and cleared on restart.
+Any name from a remembered network skips the wait and remains subject to
+the per-network sign-in limit. At most 16 sign-ins wait for one name and 256
+in total across households. A request that needs a place when the queue is
+full gets `429` with `Retry-After`.
 
 Quick Connect is never offered on a household hostname, whatever Jellyfin's
 own setting: it signs in whoever authorizes the code, without the membership
