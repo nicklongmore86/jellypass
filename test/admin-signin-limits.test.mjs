@@ -210,6 +210,29 @@ describe('administrator sign-in waiting places', { timeout: 5000 }, () => {
     assert.equal(immediateCalls, 7);
   });
 
+  it('bounds the wait for one name and admits the next caller once a place is free', async () => {
+    const auth = new WebAuth({ authenticateAdministrator: async () => null },
+      { loginFailureDelayMs: 0, nameDelayStepMs: 250, nameDelayMaxMs: 250 });
+    for (let index = 0; index < 5; index += 1) await auth.login('Admin', 'wrong', '203.0.113.9');
+    const waiting = Array.from({ length: 16 }, (_, index) => {
+      const gone = new AbortController();
+      const attempt = auth.login('Admin', 'password', `198.51.100.${index + 1}`, gone.signal);
+      return { gone, attempt };
+    });
+    try {
+      await assert.rejects(auth.login('Admin', 'password', '192.0.2.10'), LIMITED);
+      waiting[0].gone.abort();
+      assert.equal(await waiting[0].attempt, null);
+      const gone = new AbortController();
+      const attempt = auth.login('Admin', 'password', '192.0.2.10', gone.signal);
+      gone.abort();
+      assert.equal(await attempt, null);
+    } finally {
+      for (const { gone } of waiting) gone.abort();
+      await Promise.all(waiting.map(({ attempt }) => attempt));
+    }
+  });
+
   it('retains an in-flight reservation when a client leaves', async () => {
     const jellyfin = heldJellyfin();
     const auth = new WebAuth(jellyfin, { loginFailureDelayMs: 0, nameDelayMaxMs: 0 });
