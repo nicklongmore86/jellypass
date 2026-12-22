@@ -577,6 +577,29 @@ describe('setup wizard: steps', () => {
     assert.ok(calls.every((pathname) => !pathname.startsWith('/final')));
   });
 
+  it('reports 300 and 304 without a Location as setup failures', async (t) => {
+    let status = 300;
+    const server = createHttpServer((request, response) => {
+      request.resume();
+      if (request.url === '/System/Info/Public' || request.url === '/api/v1/status') {
+        return response.end(JSON.stringify({ Id: 'synthetic', Version: '10.11.11', version: '3.5.1' }));
+      }
+      response.writeHead(status).end();
+    });
+    const url = await listen(server);
+    t.after(() => closeServer(server));
+    const { call } = await setupMode(t);
+    for (status of [300, 304]) {
+      for (const [service, body] of [
+        ['jellyfin', { url, username: 'admin', password: SECRETS.adminPassword }],
+        ['seerr', { url, apiKey: SECRETS.seerrKey }],
+      ]) {
+        const result = await call(`/v1/setup/${service}`, { body });
+        assert.deepEqual([result.status, result.body.error, result.body.serviceStatus], [502, `${service}_failed`, status]);
+      }
+    }
+  });
+
   it('refuses an answer larger than it reads, with or without a Content-Length', async (t) => {
     const big = 'x'.repeat(MAX_RESPONSE_BYTES + 1);
     const server = createHttpServer((request, response) => {

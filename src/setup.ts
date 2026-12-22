@@ -615,9 +615,14 @@ async function call(service: UpstreamService, url: string, init: RequestInit, { 
     throw new SetupError(502, `${service.toLowerCase()}_unreachable`, `Could not reach ${service} at ${new URL(url).origin} (${code}).`);
   }
   const refusal = redirectRefusal(service, response, url);
-  if (refusal || (response.status >= 300 && response.status < 400)) {
+  const otherRedirectStatus = response.status >= 300 && response.status < 400;
+  if (refusal || (otherRedirectStatus && response.headers.has('location'))) {
     if (!refusal) void response.body?.cancel().catch(() => undefined);
     throw new SetupError(502, `${service.toLowerCase()}_redirected`, refusal ?? `${service} answered ${response.status}.`);
+  }
+  if (otherRedirectStatus) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new SetupError(502, `${service.toLowerCase()}_failed`, `${service} answered ${response.status}.`, { serviceStatus: response.status });
   }
   const text = await limitedText(service, response);
   if (!response.ok && !allowFailure) {
