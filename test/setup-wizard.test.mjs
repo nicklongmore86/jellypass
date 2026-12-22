@@ -549,6 +549,34 @@ describe('setup wizard: steps', () => {
     assert.equal((await call('/v1/setup/webhook', { body: { jellypassUrl: base } })).status, 200);
   });
 
+  it('reports the final-address requirement for setup calls carrying a key or password', async (t) => {
+    const calls = [];
+    const server = createHttpServer((request, response) => {
+      calls.push(request.url);
+      request.resume();
+      if (request.url === '/System/Info/Public' || request.url === '/api/v1/status') {
+        return response.end(JSON.stringify({ Id: 'synthetic', Version: '10.11.11', version: '3.5.1' }));
+      }
+      response.writeHead(307, { Location: '/final/private?query=synthetic', 'Content-Length': MAX_RESPONSE_BYTES + 1 });
+      response.end();
+    });
+    const url = await listen(server);
+    t.after(() => closeServer(server));
+    const { call } = await setupMode(t);
+    for (const [service, body] of [
+      ['jellyfin', { url, username: 'admin', password: SECRETS.adminPassword }],
+      ['seerr', { url, apiKey: SECRETS.seerrKey }],
+    ]) {
+      const result = await call(`/v1/setup/${service}`, { body });
+      assert.deepEqual([result.status, result.body.error], [502, `${service}_redirected`]);
+      assert.match(JSON.stringify(result.body), /another path on the same address/);
+      assert.doesNotMatch(JSON.stringify(result.body), /final\/private|query=/);
+    }
+    assert.ok(calls.includes('/Users/AuthenticateByName'));
+    assert.ok(calls.some((pathname) => pathname.startsWith('/api/v1/') && pathname !== '/api/v1/status'));
+    assert.ok(calls.every((pathname) => !pathname.startsWith('/final')));
+  });
+
   it('refuses an answer larger than it reads, with or without a Content-Length', async (t) => {
     const big = 'x'.repeat(MAX_RESPONSE_BYTES + 1);
     const server = createHttpServer((request, response) => {

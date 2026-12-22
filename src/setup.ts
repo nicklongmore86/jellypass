@@ -3,6 +3,7 @@ import { parseTrustedProxies } from './client-ip.js';
 import { checkTokens, loadConfig, parseBackfillSince } from './config.js';
 import { generateSecret, mergedEnvironment, missingRequired, setInEnvironment, tokenFiles, type SettingsChange, type SettingsStore, type StoredSettings } from './settings.js';
 import { isTmdbCredential, TmdbClient, TmdbError } from './tmdb.js';
+import { redirectRefusal, type UpstreamService } from './upstream-redirect.js';
 import { JELLYPASS_VERSION } from './version.js';
 
 /**
@@ -605,7 +606,7 @@ interface CallResult {
  * One call the wizard makes. Redirects are refused, so a key is never sent on to another address; errors name the
  * service and the HTTP status only, never what the service answered (which may echo what it was sent).
  */
-async function call(service: string, url: string, init: RequestInit, { allowFailure = false } = {}): Promise<CallResult> {
+async function call(service: UpstreamService, url: string, init: RequestInit, { allowFailure = false } = {}): Promise<CallResult> {
   let response: Response;
   try {
     response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
@@ -613,10 +614,12 @@ async function call(service: string, url: string, init: RequestInit, { allowFail
     const code = (error as { cause?: { code?: string } }).cause?.code ?? (error as Error).name;
     throw new SetupError(502, `${service.toLowerCase()}_unreachable`, `Could not reach ${service} at ${new URL(url).origin} (${code}).`);
   }
-  const text = await limitedText(service, response);
-  if (response.status >= 300 && response.status < 400) {
-    throw new SetupError(502, `${service.toLowerCase()}_redirected`, `${service} answered with a redirect. Enter the address it redirects to.`);
+  const refusal = redirectRefusal(service, response, url);
+  if (refusal || (response.status >= 300 && response.status < 400)) {
+    if (!refusal) void response.body?.cancel().catch(() => undefined);
+    throw new SetupError(502, `${service.toLowerCase()}_redirected`, refusal ?? `${service} answered ${response.status}.`);
   }
+  const text = await limitedText(service, response);
   if (!response.ok && !allowFailure) {
     throw new SetupError(502, `${service.toLowerCase()}_failed`, `${service} answered ${response.status}.`, { serviceStatus: response.status });
   }
