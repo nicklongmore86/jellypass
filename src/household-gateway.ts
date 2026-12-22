@@ -11,6 +11,7 @@ import type { HouseholdAppHandler, JellyfinCaller } from './app-api.js';
 import { NEVER_STORE, type AppAssets } from './app-assets.js';
 import { ClientIpResolver, clientNetwork, normaliseIp } from './client-ip.js';
 import { DEFAULT_WS_IDLE_TIMEOUT_MS, DEFAULT_WS_UPSTREAM_IDLE_TIMEOUT_MS, type LogLevel } from './config.js';
+import { JellyfinError } from './jellyfin.js';
 import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-response.js';
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
 import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
@@ -1128,7 +1129,11 @@ export class HouseholdGateway {
       ]);
       return true;
     } catch (error) {
-      console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in refused: the member could not be blocked from other households\' titles', detail: error instanceof Error ? error.message : String(error) }));
+      console.warn(JSON.stringify({
+        level: 'warn',
+        message: 'household sign-in refused: the member could not be blocked from other households\' titles',
+        ...(error instanceof JellyfinError ? { status: error.status } : { name: error instanceof Error ? error.name : 'UnknownError' }),
+      }));
       return false;
     } finally {
       clearTimeout(timer);

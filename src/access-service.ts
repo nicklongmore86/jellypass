@@ -659,10 +659,12 @@ export class AccessService {
   async #blockUnseen(users: JellyfinUser[], options: { joining?: string; signal?: AbortSignal; repairKids?: boolean } = {}): Promise<void> {
     for (const user of users) {
       const blockedTags = this.#blockedTags(user, options.joining);
-      const kids = options.repairKids ? this.#kidsPolicyCorrection(user) : undefined;
-      if (blockedTags || kids) {
-        throwIfAborted(options.signal);
-        await this.#jellyfin.updatePolicy(user.Id, { ...(kids ?? user.Policy), ...(blockedTags ? { BlockedTags: blockedTags } : {}) });
+      const kids = options.repairKids && !user.Policy?.IsAdministrator ? this.#activeKidsPolicy(user.Id) : undefined;
+      if (blockedTags || kids) throwIfAborted(options.signal);
+      if (kids) {
+        if (await this.#repairKidsPolicy(user, kids.userId, kids.state, blockedTags)) this.#metrics.increment('jfa_policy_updates_total');
+      } else if (blockedTags) {
+        await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: blockedTags });
         this.#metrics.increment('jfa_policy_updates_total');
       }
       this.#met.add(normalizedIdKey(user.Id));
@@ -683,28 +685,18 @@ export class AccessService {
     const grants = this.#store.list();
     if (!this.#activeKidsPolicy(listed.Id) && this.#isSettled(listed as JellyfinUser, grants)) return;
     const current = await this.#jellyfin.getUser(listed.Id);
-    if (this.#isSettled(current, grants) && !this.#kidsPolicyCorrection(current)) return;
+    const kids = current.Policy?.IsAdministrator ? undefined : this.#activeKidsPolicy(current.Id);
+    if (this.#isSettled(current, grants) && (!kids || this.#kidsDrift(current, kids.state).loose.length === 0)) return;
     await this.#exclusive(async () => this.#blockUnseen([await this.#jellyfin.getUser(listed.Id)], { repairKids: true }));
   }
 
-  #activeKidsPolicy(userId: string): KidsProfilePolicyState | undefined {
+  #activeKidsPolicy(userId: string): { userId: string; state: KidsProfilePolicyState } | undefined {
     const key = normalizedIdKey(userId);
-    const saved = Object.entries(this.#store.getKidsPolicies()).find(([id]) => normalizedIdKey(id) === key)?.[1];
-    if (!saved?.appliedRevision) return undefined;
-    const kids = this.#store.getHouseholdKids(saved.householdId);
-    return kids?.enabled && kids.profileIds.some((id) => normalizedIdKey(id) === key) ? saved : undefined;
-  }
-
-  /** Preserve both the applied Kids limits and stricter settings already present in Jellyfin. */
-  #kidsPolicyCorrection(user: JellyfinUser) {
-    if (user.Policy?.IsAdministrator) return undefined;
-    const saved = this.#activeKidsPolicy(user.Id);
-    if (!saved) return undefined;
-    this.#refuseKidsPolicy(user.Policy);
-    const current = snapshot(user.Policy);
-    if (!validateManaged(current)) throw new Error('invalid Kids policy data from Jellyfin');
-    const { corrected, loose } = this.#correctKidsDrift(current, saved.applied);
-    return loose.length ? mergeManaged(user.Policy, corrected) : undefined;
+    const entry = Object.entries(this.#store.getKidsPolicies()).find(([id]) => normalizedIdKey(id) === key);
+    if (!entry?.[1].appliedRevision) return undefined;
+    const [storedId, state] = entry;
+    const kids = this.#store.getHouseholdKids(state.householdId);
+    return kids?.enabled && kids.profileIds.some((id) => normalizedIdKey(id) === key) ? { userId: storedId, state } : undefined;
   }
 
   /**
@@ -969,6 +961,41 @@ export class AccessService {
     }
     return { corrected, loose };
   }
+  #validatedKidsSnapshot(user: JellyfinUser): ManagedPolicy {
+    this.#refuseKidsPolicy(user.Policy);
+    const current = snapshot(user.Policy);
+    if (!validateManaged(current)) throw new Error('invalid Kids policy data from Jellyfin');
+    return current;
+  }
+
+  /** Determine the correction without widening a stricter setting already present in Jellyfin. */
+  #kidsDrift(user: JellyfinUser, state: KidsProfilePolicyState) {
+    const { corrected, loose } = this.#correctKidsDrift(this.#validatedKidsSnapshot(user), state.applied);
+    if (!validateManaged(corrected)) throw new Error('invalid Kids drift correction');
+    return { corrected, loose };
+  }
+
+  /** Repairs and records the current drift inside the policy write queue. */
+  async #repairKidsPolicy(user: JellyfinUser, userId: string, state: KidsProfilePolicyState, blockedTags?: string[]): Promise<boolean> {
+    const { corrected, loose } = this.#kidsDrift(user, state);
+    const changed = loose.length > 0 || blockedTags !== undefined;
+    if (changed) {
+      const policy = mergeManaged(user.Policy, corrected);
+      if (blockedTags) policy.BlockedTags = blockedTags;
+      await this.#jellyfin.updatePolicy(user.Id, policy);
+      if (loose.length) {
+        console.warn(JSON.stringify({ level: 'warn', message: 'Kids looser policy drift corrected', profile: deviceHash(userId), fields: loose.map(d => d.field) }));
+      }
+    }
+    const fields = differences(corrected, state.applied).map(d => d.field);
+    if (fields.length) {
+      const detectedAt = JSON.stringify(fields) === JSON.stringify(state.drift?.fields) ? state.drift!.detectedAt : new Date().toISOString();
+      state.drift = { fields, looser: false, detectedAt };
+    } else delete state.drift;
+    await this.#store.setKidsPolicy(userId, state);
+    return changed;
+  }
+
   public async reconcileKidsPolicies(groupId?: string, reapply = false) {
     const tick = reapply ? undefined : ++this.#kidsReconcileTick;
     const missing = new Set<string>();
@@ -978,25 +1005,15 @@ export class AccessService {
         await this.#exclusive(async () => {
           const state = this.#store.getKidsPolicies()[userId];
           if (!state) return;
-          const user = await this.#kidsPolicyUser(userId);
+          let user = await this.#kidsPolicyUser(userId);
           const kids = this.#store.getHouseholdKids(state.householdId);
           if (!state.appliedRevision || !kids?.enabled || !kids.profileIds.includes(userId)) return;
-          this.#refuseKidsPolicy(user.Policy);
-          let current = snapshot(user.Policy);
-          if (!validateManaged(current)) throw new Error('invalid Kids policy data from Jellyfin');
-          if (reapply) { await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, state.applied)); current = snapshot((await this.#kidsPolicyUser(userId)).Policy); }
-          const { corrected, loose } = this.#correctKidsDrift(current, state.applied);
-          if (loose.length) {
-            if (!validateManaged(corrected)) throw new Error('invalid Kids drift correction');
-            await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, corrected)); current = corrected;
-            console.warn(JSON.stringify({ level: 'warn', message: 'Kids looser policy drift corrected', profile: deviceHash(userId), fields: loose.map(d => d.field) }));
+          if (reapply) {
+            this.#validatedKidsSnapshot(user);
+            await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, state.applied));
+            user = await this.#kidsPolicyUser(userId);
           }
-          const fields = differences(current, state.applied).map(d => d.field);
-          if (fields.length) {
-            const sameFields = JSON.stringify(fields) === JSON.stringify(state.drift?.fields);
-            state.drift = { fields, looser: false, detectedAt: sameFields ? state.drift!.detectedAt : new Date().toISOString() };
-          } else delete state.drift;
-          await this.#store.setKidsPolicy(userId, state); // The store skips identical snapshots.
+          await this.#repairKidsPolicy(user, userId, state);
         });
       } catch (error) {
         if (error instanceof JellyfinError && error.status === 404) missing.add(userId);

@@ -93,14 +93,23 @@ describe('a new Jellyfin account', { timeout: 60_000 }, () => {
     await app.store.setHouseholdKids('grove', { profileIds: [LATE], enabled: true }, { kind: 'root' });
     await app.store.setKidsPolicy(LATE, {
       householdId: 'grove', appliedRevision: 1, appliedAt: new Date().toISOString(),
-      applied: { MaxParentalRating: 10, EnableAllFolders: false, EnabledFolders: ['shared'] },
+      applied: { MaxParentalRating: 10, EnableAllFolders: false, EnabledFolders: ['shared'], EnablePublicSharing: true },
       baseline: { EnableAllFolders: true },
     });
+    users[LATE].Policy.EnablePublicSharing = false;
+    users[LATE].Policy.EnabledFolders = ['shared'];
+    const warn = t.mock.method(console, 'warn', () => {});
     assert.equal((await signIn(app, 'Late', 'late-pass')).status, 200);
     assert.deepEqual(blocked(users[LATE]), THEIRS);
     assert.equal(users[LATE].Policy.MaxParentalRating, 10);
     assert.equal(users[LATE].Policy.EnableAllFolders, false);
+    assert.equal(users[LATE].Policy.EnablePublicSharing, false);
     assert.equal(users[LATE].Policy.MaxActiveSessions, 3);
+    assert.deepEqual(app.store.getKidsPolicies()[LATE].drift.fields, ['EnablePublicSharing']);
+    const correction = warn.mock.calls.map(({ arguments: [line] }) => JSON.parse(line))
+      .find((line) => line.message === 'Kids looser policy drift corrected');
+    assert.ok(correction.fields.includes('MaxParentalRating'));
+    assert.ok(!Object.values(correction).includes(LATE));
     assert.equal(policyWrites(app, LATE), 1);
   });
 
@@ -109,9 +118,15 @@ describe('a new Jellyfin account', { timeout: 60_000 }, () => {
     users[LATE] = newAccount();
     await app.store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN, LATE] });
     app.jellyfin.state.failPolicies = true;
+    const warn = t.mock.method(console, 'warn', () => {});
     const answer = await signIn(app, 'Late', 'late-pass');
     assert.deepEqual([answer.status, answer.text], [502, '{"error":"jellyfin_unavailable"}']);
     assert.equal(app.jellyfin.logouts.length, 1);
+    const refusal = warn.mock.calls.map(({ arguments: [line] }) => JSON.parse(line))
+      .find((line) => line.message.startsWith('household sign-in refused'));
+    assert.deepEqual(refusal, {
+      level: 'warn', message: "household sign-in refused: the member could not be blocked from other households' titles", status: 500,
+    });
     app.jellyfin.state.failPolicies = false;
     assert.equal((await signIn(app, 'Late', 'late-pass')).status, 200);
   });
