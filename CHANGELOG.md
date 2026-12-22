@@ -21,6 +21,55 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+Before upgrading, make sure `JELLYFIN_URL` and `SEERR_URL` point to
+the final service addresses. Check that any API key set in the environment
+has its service URL set there too. Use separate, randomly generated values for
+`ADMIN_TOKEN` and `WEBHOOK_TOKEN`. JellyPass checks the tokens it uses at
+startup, including tokens from the setup wizard and `admin-token` file.
+Example tokens and tokens shorter than 16 characters are refused. Installations
+without an `ADMIN_TOKEN` use the generated token in `admin-token` for admin
+scripts, metrics and setup. The webhook token is for the Seerr webhook.
+
+The phone and Samsung app changes require new releases of those apps.
+The web app and TV add-on served by JellyPass update with the server.
+
+### Added
+
+- **Forget a person** removes records that identify a deleted Jellyfin
+  account. If a title is restricted only for that person, administrators
+  choose whether to keep it restricted or release it.
+- CI scans changes for secrets. The workflows pin their actions and build
+  tools, and container builds pin their base images.
+
+### Changed
+
+- **Get this** allows each member 30 titles in a rolling 24-hour period by
+  default. Set `GET_THIS_DAILY_LIMIT_PER_USER` to change it. The apps receive
+  the time until another request can be submitted.
+- Kids profiles see their own requests. With Discover disabled for Kids
+  mode, title pages and collections show only titles visible to the profile
+  in Jellyfin. Updated clients send their device IDs so Kids mode applies on
+  bound devices. The web sign-in screen helps members choose a kids profile.
+- Household remote control is limited to sessions in the same household.
+  Household and administrator sign-in limits group IPv6 addresses by /64.
+  Sign-in waits have capacity limits, and returning administrators can skip
+  the wait from a recently successful network.
+- Jellyfin and Seerr calls carrying credentials refuse redirects. The setup
+  wizard reports when a service needs its final address.
+- Administrator sign-in logs keep the client address and outcome. Request and
+  upstream diagnostics record less about members and titles. The Compose
+  examples include log rotation defaults.
+- The web app uses the Jellyfin session for the current address and signs
+  out of that server. The Samsung loader checks the add-on source and runs
+  the script it verified.
+
+### Fixed
+
+- Household sign-in applies private title restrictions for new accounts and
+  restores applied Kids limits when needed. Returning members with current
+  restrictions can sign in while reconciliation is running.
+- Request processing avoids repeated Jellyfin item lookups.
+
 ## [4.9.0] - 2026-12-21
 
 This is a minor release that tightens what household hostnames relay and how
