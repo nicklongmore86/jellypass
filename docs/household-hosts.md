@@ -230,13 +230,13 @@ and nowhere else (on the administrator host they do not exist). The
 | `GET` | `/jellypass/app/v1/discover/network/{id}/films?page=N` | A page of the films the service streams **in the US**, from TMDB's where-to-watch data (JustWatch). |
 | `GET` | `/jellypass/app/v1/discover/network/{id}/all?page=N` | The service's series and films mixed (film, series, …): the "Popular on" rows of the web app's Discover page and the phone app's Home. |
 | `GET` | `/jellypass/app/v1/discover/studio/{id}?page=N` | A page of a listed studio's popular movies. |
-| `GET` | `/jellypass/app/v1/movie/{tmdbId}` | One movie; since `apiVersion` 6 with `collection` (`{"id", "name"}` or `null`), the film series it belongs to. |
+| `GET` | `/jellypass/app/v1/movie/{tmdbId}` | One movie (`404` for a kids profile that may not see it, as for a title that does not exist; the same for a series, a season and a collection); since `apiVersion` 6 with `collection` (`{"id", "name"}` or `null`), the film series it belongs to. |
 | `GET` | `/jellypass/app/v1/collection/{id}` | One collection (a film series, since `apiVersion` 6), reached from a film's page: its name, images and films, each a movie card with the household state, its `releaseDate` and whether it is `released`. Films are asked for one "Get this" at a time (`POST /movie/{tmdbId}/get`), each counted against the budgets. |
 | `GET` | `/jellypass/app/v1/tv/{tmdbId}` | One series, with its seasons. |
 | `GET` | `/jellypass/app/v1/tv/{tmdbId}/season/{n}` | One season, with its episodes. |
 | `POST` | `/jellypass/app/v1/movie/{tmdbId}/get` | ["Get this"](#get-this) for a movie (empty body or `{}`): always `202 {"status":"accepted"}`. |
 | `POST` | `/jellypass/app/v1/tv/{tmdbId}/get` | "Get this" for seasons of a series, `{"seasons": [1, 2]}` (1 to 100 seasons from 1 to 999): always `202 {"status":"accepted"}`. |
-| `GET` | `/jellypass/app/v1/requests` | The household's own titles from "Get this", with a coarse status: `{"results": [{"id", "mediaType", "tmdbId", "status", "seasons", "byYou", "cancellable", "requestedOn"}]}` (`requestedOn` is a day, `YYYY-MM-DD`). |
+| `GET` | `/jellypass/app/v1/requests` | The household's own titles from "Get this" (for a kids profile, only those it asked for itself), with a coarse status: `{"results": [{"id", "mediaType", "tmdbId", "status", "seasons", "byYou", "cancellable", "requestedOn"}]}` (`requestedOn` is a day, `YYYY-MM-DD`). |
 | `POST` | `/jellypass/app/v1/requests/{id}/cancel` | Cancels one of the caller's own requests (an `id` from `/requests`, empty body or `{}`): always `202 {"status":"accepted"}`, whatever becomes of it; see [Cancelling](app-design.md#cancelling-step-2c). |
 | `POST` | `/jellypass/app/v1/hidden/movie/{tmdbId}` | "Not interested" (since 4.0.0, `apiVersion` 3): hides a movie from the caller's own Discover lists, See all, service and studio pages, in this household only (empty body or `{}`). `200 {"hidden":true}` whether or not it was hidden already; `409 {"error":"hidden_limit_reached"}` for a new title once the caller hides 2,000. See [Hidden titles](app-design.md#hidden-titles-not-interested-400). |
 | `POST` | `/jellypass/app/v1/hidden/tv/{tmdbId}` | The same for a series (the whole series; seasons are not hidden one by one). |
@@ -402,6 +402,17 @@ and `GET_THIS_WINDOW_SECONDS` (see the
 `429 {"error":"too_many_requests","retryAfterSeconds":N}` with a `Retry-After: N`
 header, the whole seconds until the limit that refused it starts again, and the
 apps say "Too many tries. Try again in N minutes." (rounded up).
+
+**Daily limit.** A member may also ask for at most 30 titles in any 24 hours
+(`GET_THIS_DAILY_LIMIT_PER_USER`), refused with the same `429` and the seconds
+until their next one. One call counts one, whatever seasons it asks for, and
+the same whether the title is requested in Seerr, already requested by someone
+else or already in Jellyfin, so the limit says nothing about other households.
+It is counted from the household's saved requests and holds across restarts. A
+call that leaves no request (not allowed to ask, already in the library or
+asked for, refused by Seerr, an error) does not count, nor does a request that
+failed or was declined. A cancelled request still counts, so asking and
+cancelling in turn is no way round it; cancelling itself is never refused by it.
 
 **All missing seasons and collections.** A series page has **Get all missing
 seasons**: one press sends the same single call as Select all then Get this,

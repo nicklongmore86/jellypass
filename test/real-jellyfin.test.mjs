@@ -137,7 +137,7 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
 
   it('creates JellyPass\'s own API key in the setup wizard with an administrator\'s sign-in, and keeps it on a re-run', async () => {
     const settings = await SettingsStore.load(path.join(await makeTempDir(null, 'jfa-real-setup-'), 'settings.json'));
-    const wizard = new SetupWizard({ settings, environment: {}, mode: 'setup', adminTokenSource: 'file', apply: () => {}, log: () => {} });
+    const wizard = new SetupWizard({ settings, environment: {}, mode: 'setup', adminTokenSource: 'file', adminToken: 'real-setup-admin-token-0123456789', apply: () => {}, log: () => {} });
     await assert.rejects(wizard.jellyfin({ url: baseUrl, username: 'admin', password: 'wrong-password' }), (error) => error.code === 'jellyfin_sign_in_refused');
     await assert.rejects(wizard.jellyfin({ url: baseUrl, username: 'Alice', password: '' }), (error) => error.code === 'jellyfin_not_administrator');
     const created = await wizard.jellyfin({ url: baseUrl, username: 'admin', password: 'test-password' });

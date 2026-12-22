@@ -3,7 +3,7 @@ import { publicProbeUrls } from './self-check.js';
 import { parseAdditionalPluginRoutes } from './gateway-route-policy.js';
 import { parseTrustedProxies } from './client-ip.js';
 import { isTmdbCredential } from './tmdb.js';
-import { DEFAULT_GET_THIS_LIMITS, type GetThisLimits } from './household-requests.js';
+import { DEFAULT_GET_THIS_DAILY_LIMIT, DEFAULT_GET_THIS_LIMITS, type GetThisLimits } from './household-requests.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 const LOG_LEVEL_ALIASES: Record<string, LogLevel> = {
@@ -33,6 +33,8 @@ const JELLYFIN_WEBSOCKET_LOST_TIMEOUT_MS = 60_000;
 const MAX_GET_THIS_LIMIT = 100_000;
 /** The longest GET_THIS_WINDOW_SECONDS taken: an hour, the longest wait the apps show as asked. */
 const MAX_GET_THIS_WINDOW_SECONDS = 3600;
+/** The highest GET_THIS_DAILY_LIMIT_PER_USER taken: well within the records kept for a household, which it is counted from. */
+const MAX_GET_THIS_DAILY_LIMIT = 1000;
 
 export interface Config {
   jellyfinPublicUrls: string[];
@@ -97,6 +99,8 @@ export interface Config {
    * GET_THIS_LIMIT_PER_IP (per client address), GET_THIS_LIMIT_PER_HOUSEHOLD, each in every GET_THIS_WINDOW_SECONDS.
    */
   getThisLimits: GetThisLimits;
+  /** GET_THIS_DAILY_LIMIT_PER_USER: the titles one member may ask for in any 24 hours (cancels do not count). */
+  getThisDailyLimit: number;
 }
 
 /**
@@ -135,6 +139,8 @@ function readConfig(): Config {
   }
 
   const webhookToken = required('WEBHOOK_TOKEN');
+  const adminToken = required('ADMIN_TOKEN');
+  checkTokens(env);
   const seerrUrl = env.SEERR_URL?.trim().replace(/\/+$/, '');
   const seerrApiKey = env.SEERR_API_KEY?.trim();
   if (!!seerrUrl !== !!seerrApiKey) {
@@ -200,13 +206,6 @@ function readConfig(): Config {
     perHousehold: positiveIntegerEnvironment('GET_THIS_LIMIT_PER_HOUSEHOLD', DEFAULT_GET_THIS_LIMITS.perHousehold, MAX_GET_THIS_LIMIT),
     windowMs: positiveIntegerEnvironment('GET_THIS_WINDOW_SECONDS', DEFAULT_GET_THIS_LIMITS.windowMs / 1000, MAX_GET_THIS_WINDOW_SECONDS) * 1000,
   };
-  const adminToken = env.ADMIN_TOKEN?.trim();
-  if (!adminToken) {
-    console.warn(JSON.stringify({
-      level: 'warn',
-      message: 'ADMIN_TOKEN is not set; falling back to WEBHOOK_TOKEN, which also grants full admin API access',
-    }));
-  }
   return {
     jellyfinPublicUrls: publicProbeUrls(env.JELLYFIN_PUBLIC_URLS),
     ...(env.SEERR_PUBLIC_URL ? { seerrPublicUrl: publicProbeUrls(env.SEERR_PUBLIC_URL)[0] } : {}),
@@ -216,7 +215,7 @@ function readConfig(): Config {
     adminHost,
     adminPort,
     webhookToken,
-    adminToken: adminToken || webhookToken,
+    adminToken,
     jellyfinUrl: required('JELLYFIN_URL').replace(/\/+$/, ''),
     jellyfinApiKey: required('JELLYFIN_API_KEY'),
     ...(seerrUrl && seerrApiKey ? { seerrUrl, seerrApiKey } : {}),
@@ -239,7 +238,52 @@ function readConfig(): Config {
     trustedProxies,
     ...(jellyfinUntestedVersionOk ? { jellyfinUntestedVersionOk } : {}),
     getThisLimits,
+    getThisDailyLimit: positiveIntegerEnvironment('GET_THIS_DAILY_LIMIT_PER_USER', DEFAULT_GET_THIS_DAILY_LIMIT, MAX_GET_THIS_DAILY_LIMIT),
   };
+}
+
+/** The values .env.example and the documentation show for the tokens, which are public. */
+const EXAMPLE_TOKENS: ReadonlySet<string> = new Set([
+  'replace-with-a-long-random-secret', 'replace-with-a-different-long-random-secret',
+  'long-random-secret', 'different-long-random-secret', 'your_webhook_token', 'your_admin_token',
+]);
+/** The shortest token accepted; the documented command (openssl rand -hex 32) makes 64 characters, the wizard 43. */
+const MIN_TOKEN_LENGTH = 16;
+
+/** The files the tokens came from, for those the environment does not set (see tokenFiles in settings.ts). */
+export interface TokenFiles {
+  adminTokenFile?: string;
+  settingsFile?: string;
+}
+
+/**
+ * Throws if the admin or the webhook token JellyPass would use (ADMIN_TOKEN and WEBHOOK_TOKEN in `merged`, wherever they
+ * came from) is an example value or a very short one, or both are the same. Seerr holds the webhook token, so one value
+ * for both would let whoever reads Seerr's settings administer JellyPass. The message names the variable or the file to
+ * change, never the value.
+ *
+ * Every start runs it, in setup mode and configured alike, before anything listens (index.ts), and so does the setup
+ * wizard before it finishes.
+ */
+export function checkTokens(merged: Record<string, string | undefined>, files: TokenFiles = {}): void {
+  const admin = {
+    token: merged.ADMIN_TOKEN?.trim(),
+    name: files.adminTokenFile ? `the admin token in the file ${files.adminTokenFile}` : 'ADMIN_TOKEN',
+    fix: files.adminTokenFile ? 'delete that file and start JellyPass again to make a new one' : undefined,
+  };
+  const webhook = {
+    token: merged.WEBHOOK_TOKEN?.trim(),
+    name: files.settingsFile ? `the webhook token (webhookToken in ${files.settingsFile})` : 'WEBHOOK_TOKEN',
+    fix: files.settingsFile ? 'remove webhookToken from that file, start JellyPass again and finish the setup wizard to make a new one' : undefined,
+  };
+  for (const { token, name, fix } of [admin, webhook]) {
+    if (!token) continue;
+    if (EXAMPLE_TOKENS.has(token.toLowerCase())) throw new Error(`${name} is still the example value from the documentation: ${fix ?? 'set it to a random value of your own (openssl rand -hex 32)'}`);
+    if (token.length < MIN_TOKEN_LENGTH) throw new Error(`${name} is too short: ${fix ?? `set it to a random value of at least ${MIN_TOKEN_LENGTH} characters (openssl rand -hex 32)`}`);
+  }
+  if (admin.token && admin.token === webhook.token) {
+    throw new Error(`${admin.name} and ${webhook.name} must be different: ${admin.fix ?? 'set ADMIN_TOKEN to a new random value (openssl rand -hex 32)'}`);
+  }
 }
 
 /**

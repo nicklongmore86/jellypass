@@ -2845,6 +2845,9 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
           [limited({ 'retry-after': '125' }, { error: 'too_many_requests', retryAfterSeconds: 125 }), 'Too many tries. Try again in 3 minutes.'],
           [limited({}, { error: 'too_many_requests', retryAfterSeconds: 60 }), 'Too many tries. Try again in 1 minute.'],
           [limited({ 'retry-after': '1' }, { error: 'too_many_requests' }), 'Too many tries. Try again in 1 minute.'],
+          [limited({ 'retry-after': '7200' }, { error: 'too_many_requests', retryAfterSeconds: 7200 }), 'Too many tries. Try again in 120 minutes.'],
+          [limited({ 'retry-after': '79201' }, { error: 'too_many_requests', retryAfterSeconds: 79201 }), 'Too many tries. Try again in 23 hours.'],
+          [limited({ 'retry-after': '999999' }, { error: 'too_many_requests' }), 'Too many tries. Try again in 24 hours.'],
           [limited({}, { error: 'too_many_requests' }), 'Too many tries, try again in a few minutes.'],
           [limited({}, { error: 'too_many_requests', retryAfterSeconds: 'soon' }), 'Too many tries, try again in a few minutes.'],
         ];

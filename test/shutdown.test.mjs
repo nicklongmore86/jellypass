@@ -360,8 +360,8 @@ describe('SIGTERM to the JellyPass process', { timeout: STARTUP_TIMEOUT_MS + 15_
     await seed.upsertGroup({ id: 'grove', name: 'Grove', userIds: ['alice-id'] });
     await seed.close();
     const { child, port, adminPort, output, exited } = await startJellyPass({
-      WEBHOOK_TOKEN: 'webhook-secret',
-      ADMIN_TOKEN: 'admin-secret',
+      WEBHOOK_TOKEN: 'synthetic-webhook-token',
+      ADMIN_TOKEN: 'synthetic-admin-token',
       JELLYFIN_URL: jellyfin.url,
       JELLYFIN_API_KEY: 'test-key',
       STATE_FILE: stateFile,

@@ -52,6 +52,7 @@ async function setupMode(t, { environment = {}, mode = 'setup' } = {}) {
     environment,
     mode,
     adminTokenSource: 'file',
+    adminToken: SECRETS.adminToken,
     apply: () => applied.push(Date.now()),
     tmdbBaseUrl: tmdb.url,
     log: (message, fields) => logs.push(JSON.stringify({ message, ...fields })),
@@ -81,22 +82,22 @@ async function reviewedReplacement(call, base) {
 
 describe('setup settings: stored settings under the environment', () => {
   it('lets every variable the environment sets win, and never lets a stored choice override HOUSEHOLD_DOMAIN', () => {
-    const stored = { version: 1, createdAt: '2026-10-31T00:00:00.000Z', jellyfinUrl: 'http://stored:8096', jellyfinApiKey: 'stored-key', webhookToken: 'stored-token', householdGatewayEnabled: false, trustedProxies: '10.0.0.1' };
-    const merged = mergedEnvironment({ JELLYFIN_URL: 'http://env:8096', HOUSEHOLD_DOMAIN: 'example.com', TRUSTED_PROXIES: ' ' }, stored, 'file-token');
+    const stored = { version: 1, createdAt: '2026-10-31T00:00:00.000Z', jellyfinUrl: 'http://stored:8096', jellyfinApiKey: 'stored-key', webhookToken: 'stored-webhook-token', householdGatewayEnabled: false, trustedProxies: '10.0.0.1' };
+    const merged = mergedEnvironment({ JELLYFIN_URL: 'http://env:8096', HOUSEHOLD_DOMAIN: 'example.com', TRUSTED_PROXIES: ' ' }, stored, 'synthetic-file-token');
     assert.equal(merged.JELLYFIN_URL, 'http://env:8096');
     assert.equal(merged.JELLYFIN_API_KEY, 'stored-key');
-    assert.equal(merged.WEBHOOK_TOKEN, 'stored-token');
+    assert.equal(merged.WEBHOOK_TOKEN, 'stored-webhook-token');
     assert.equal(merged.HOUSEHOLD_GATEWAY_ENABLED, undefined);
     // A blank variable is not set, as loadConfig reads it.
     assert.equal(merged.TRUSTED_PROXIES, '10.0.0.1');
-    assert.equal(merged.ADMIN_TOKEN, 'file-token');
-    assert.equal(mergedEnvironment({ ADMIN_TOKEN: 'env-admin' }, stored, 'file-token').ADMIN_TOKEN, 'env-admin');
+    assert.equal(merged.ADMIN_TOKEN, 'synthetic-file-token');
+    assert.equal(mergedEnvironment({ ADMIN_TOKEN: 'env-admin' }, stored, 'synthetic-file-token').ADMIN_TOKEN, 'env-admin');
     assert.deepEqual(missingRequired(mergedEnvironment({}, undefined)), ['JELLYFIN_URL', 'JELLYFIN_API_KEY', 'WEBHOOK_TOKEN']);
     assert.deepEqual(missingRequired(merged), []);
     const config = loadConfig({ ...merged, HOUSEHOLD_DOMAIN: '' });
     assert.equal(config.jellyfinUrl, 'http://env:8096');
     assert.equal(config.jellyfinApiKey, 'stored-key');
-    assert.equal(config.adminToken, 'file-token');
+    assert.equal(config.adminToken, 'synthetic-file-token');
     assert.equal(config.householdGatewayEnabled, false);
   });
 
@@ -330,7 +331,7 @@ describe('setup wizard: steps', () => {
     // Left half done: a new wizard over the same file (JellyPass restarted) picks up where it stopped.
     const settings = await SettingsStore.load(first.file);
     const applied = [];
-    const second = new SetupWizard({ settings, environment: {}, mode: 'setup', adminTokenSource: 'file', apply: () => applied.push(1) });
+    const second = new SetupWizard({ settings, environment: {}, mode: 'setup', adminTokenSource: 'file', adminToken: SECRETS.adminToken, apply: () => applied.push(1) });
     assert.deepEqual(second.status().missing, ['webhook token']);
     assert.equal(second.status().steps.jellyfin.apiKey, 'set');
     await second.secrets({});
@@ -379,44 +380,42 @@ describe('setup wizard: steps', () => {
     assert.deepEqual(wizard.status().missing, []);
   });
 
-  it('with only JELLYFIN_API_KEY in the environment, checks that key at the address given and stores the address alone', async (t) => {
-    jellyfin.addKey('env-only-jellyfin-key-000000000000');
-    const { call, file, answers, logs } = await setupMode(t, { environment: { JELLYFIN_API_KEY: 'env-only-jellyfin-key-000000000000' } });
+  it('never sends JELLYFIN_API_KEY from the environment to an address given in the wizard', async (t) => {
+    const key = 'env-only-jellyfin-key-000000000000';
+    jellyfin.addKey(key);
+    const { call, answers, logs, settings } = await setupMode(t, { environment: { JELLYFIN_API_KEY: key } });
     assert.deepEqual((await call('/v1/setup', { method: 'GET' })).body.steps.jellyfin.fields, { url: false, apiKey: true });
-    const keys = jellyfin.keys.length;
-    const credentials = await call('/v1/setup/jellyfin', { body: { url: jellyfin.url, username: 'admin', password: SECRETS.adminPassword } });
-    assert.deepEqual([credentials.status, credentials.body.error, credentials.body.variables], [409, 'locked_by_environment', ['JELLYFIN_API_KEY']]);
-    const connected = await call('/v1/setup/jellyfin', { body: { url: jellyfin.url } });
-    assert.deepEqual([connected.status, connected.body.status, connected.body.url], [200, 'connected', jellyfin.url], JSON.stringify(connected.body));
-    assert.equal(jellyfin.keys.length, keys, 'no key is created');
-    assert.equal(jellyfin.requests.slice(-3).some((entry) => entry.path === '/Users/AuthenticateByName'), false);
-    const stored = JSON.parse(await readFile(file, 'utf8'));
-    assert.deepEqual([stored.jellyfinUrl, 'jellyfinApiKey' in stored], [jellyfin.url, false]);
-    const refused = await setupMode(t, { environment: { JELLYFIN_API_KEY: 'not-a-jellyfin-key' } });
-    assert.deepEqual((await refused.call('/v1/setup/jellyfin', { body: { url: jellyfin.url } })).body.error, 'jellyfin_key_refused');
-    assert.equal(refused.settings.current, undefined);
-    assertNoSecret(answers.join('\n') + logs.join('\n') + refused.answers.join('\n'), ['env-only-jellyfin-key-000000000000', 'not-a-jellyfin-key']);
+    const before = jellyfin.requests.length;
+    const refused = await call('/v1/setup/jellyfin', { body: { url: jellyfin.url } });
+    assert.deepEqual([refused.status, refused.body.error, refused.body.variables], [409, 'url_not_in_environment', ['JELLYFIN_URL']]);
+    assert.match(refused.body.message, /JELLYFIN_API_KEY.*JELLYFIN_URL/);
+    // Neither do credentials given with it change that.
+    assert.equal((await call('/v1/setup/jellyfin', { body: { url: jellyfin.url, username: 'admin', password: SECRETS.adminPassword } })).status, 409);
+    assert.equal(jellyfin.requests.length, before, 'nothing was sent to that address');
+    assert.equal(settings.current, undefined);
+    assertNoSecret(answers.join('\n') + logs.join('\n'), [key]);
   });
 
-  it('with only SEERR_URL or only SEERR_API_KEY in the environment, uses it and stores the other', async (t) => {
+  it('with only SEERR_URL in the environment, uses it and stores the key; with only SEERR_API_KEY, never sends it to an address given', async (t) => {
     const urlOnly = await setupMode(t, { environment: { SEERR_URL: seerr.url } });
     assert.deepEqual((await urlOnly.call('/v1/setup', { method: 'GET' })).body.steps.seerr.fields, { url: true, apiKey: false });
     assert.equal((await urlOnly.call('/v1/setup/seerr', { body: { url: 'http://elsewhere:5055', apiKey: SECRETS.seerrKey } })).body.error, 'locked_by_environment');
     const connected = await urlOnly.call('/v1/setup/seerr', { body: { apiKey: SECRETS.seerrKey } });
     assert.deepEqual([connected.status, connected.body.status], [200, 'connected'], JSON.stringify(connected.body));
-    let stored = JSON.parse(await readFile(urlOnly.file, 'utf8'));
+    const stored = JSON.parse(await readFile(urlOnly.file, 'utf8'));
     assert.deepEqual(['seerrUrl' in stored, stored.seerrApiKey], [false, SECRETS.seerrKey]);
     // The stored key is reused for the environment's address.
     assert.equal((await urlOnly.call('/v1/setup/seerr', { body: {} })).body.status, 'connected');
 
     const keyOnly = await setupMode(t, { environment: { SEERR_API_KEY: SECRETS.seerrKey } });
     assert.deepEqual((await keyOnly.call('/v1/setup', { method: 'GET' })).body.steps.seerr.fields, { url: false, apiKey: true });
-    assert.equal((await keyOnly.call('/v1/setup/seerr', { body: { url: seerr.url, apiKey: 'another-key' } })).body.error, 'locked_by_environment');
-    assert.equal((await keyOnly.call('/v1/setup/seerr', { body: { url: seerr.url } })).body.status, 'connected');
-    stored = JSON.parse(await readFile(keyOnly.file, 'utf8'));
-    assert.deepEqual([stored.seerrUrl, 'seerrApiKey' in stored], [seerr.url, false]);
-    // Seerr is now complete from both sources, so the webhook step can run (an earlier test left this Seerr's webhook calling another listener).
-    assert.equal((await keyOnly.call('/v1/setup/webhook', { body: await reviewedReplacement(keyOnly.call, keyOnly.base) })).body.status, 'configured');
+    const before = seerr.requests.length;
+    for (const body of [{ url: seerr.url }, { url: seerr.url, apiKey: 'another-key' }]) {
+      const refused = await keyOnly.call('/v1/setup/seerr', { body });
+      assert.deepEqual([refused.status, refused.body.error, refused.body.variables], [409, 'url_not_in_environment', ['SEERR_URL']]);
+    }
+    assert.equal(seerr.requests.length, before, 'nothing was sent to that address');
+    assert.equal(keyOnly.settings.current, undefined);
     const both = await setupMode(t, { environment: { SEERR_URL: seerr.url, SEERR_API_KEY: SECRETS.seerrKey } });
     assert.deepEqual((await both.call('/v1/setup/seerr', { body: {} })).body.variables, ['SEERR_URL', 'SEERR_API_KEY']);
     assertNoSecret(urlOnly.answers.join('\n') + keyOnly.answers.join('\n'));
@@ -604,6 +603,30 @@ describe('setup wizard: finishing', () => {
     assert.equal(applied.length, 1);
   });
 
+  it('does not finish with a webhook token that is the admin token, or an example value, and says which to change', async (t) => {
+    for (const mode of ['setup', 'running']) {
+      const { settings, wizard, applied, file } = await setupMode(t, { mode });
+      await wizard.jellyfin({ url: jellyfin.url, username: 'admin', password: SECRETS.adminPassword });
+      const refused = async (pattern, value) => assert.rejects(wizard.finish({}), (error) => {
+        assert.deepEqual([error.status, error.code], [409, 'configuration_invalid']);
+        assert.match(error.message, pattern);
+        assertNoSecret(error.message, [value]);
+        return true;
+      });
+      await settings.update(() => ({ webhookToken: SECRETS.adminToken }));
+      await refused(/admin token in the file .*admin-token.* must be different/, SECRETS.adminToken);
+      await settings.update(() => ({ webhookToken: 'replace-with-a-long-random-secret' }));
+      await refused(/webhook token .*webhookToken in .*settings\.json.* example value/, 'replace-with-a-long-random-secret');
+      assert.equal(JSON.parse(await readFile(file, 'utf8')).setupCompletedAt, undefined);
+      assert.equal(applied.length, 0);
+      // Dropped and made again by the wizard, it finishes.
+      await settings.update(() => ({ webhookToken: undefined }));
+      await wizard.secrets({});
+      assert.deepEqual(await wizard.finish({}), { status: 'restarting' });
+      await waitUntil(() => applied.length === 1);
+    }
+  });
+
   it('starts JellyPass only once the wizard is finished, unless the environment alone is complete', () => {
     const complete = { JELLYFIN_URL: 'http://jellyfin:8096', JELLYFIN_API_KEY: 'key', WEBHOOK_TOKEN: 'token' };
     const stored = { version: 1, createdAt: '2026-10-31T00:00:00.000Z', jellyfinUrl: 'http://jellyfin:8096', jellyfinApiKey: 'key', webhookToken: 'token' };
@@ -628,7 +651,7 @@ describe('setup wizard on a running JellyPass', () => {
     await store.setHouseholdAddresses('grove', { origin: 'https://media.example.com', aliases: [] });
     const settings = await SettingsStore.load(path.join(directory, 'settings.json'));
     const applied = [];
-    const setup = new SetupWizard({ settings, environment: { JELLYFIN_URL: jellyfin.url, JELLYFIN_API_KEY: 'k', WEBHOOK_TOKEN: 'w' }, mode: 'running', adminTokenSource: 'environment', apply: () => applied.push(1) });
+    const setup = new SetupWizard({ settings, environment: { JELLYFIN_URL: jellyfin.url, JELLYFIN_API_KEY: 'k', WEBHOOK_TOKEN: 'w' }, mode: 'running', adminTokenSource: 'environment', adminToken: SECRETS.adminToken, apply: () => applied.push(1) });
     const servers = makeServers(new AccessService(new JellyfinClient(jellyfin.url, 'k'), store), { webhook: 'webhook-secret', admin: SECRETS.adminToken }, undefined, {
       setup,
       trustedProxies: ['127.0.0.1'],
@@ -858,8 +881,10 @@ describe('setup wizard page', () => {
     byId('setup-token').value = SECRETS.adminToken;
     await page.submit('setup-token-form');
     assert.deepEqual([byId('jellyfin-url').disabled, byId('jellyfin-url').value, byId('jellyfin-username').disabled, byId('jellyfin-password').disabled], [true, 'http://env-jellyfin:8096', false, false]);
+    assert.doesNotMatch(page.document.querySelector('[data-state="seerr"]').textContent, /Connected to/);
     assert.deepEqual([byId('seerr-url').disabled, byId('seerr-key').disabled], [false, true]);
     assert.match(page.document.querySelector('[data-state="jellyfin"]').textContent, /JELLYFIN_URL/);
+    assert.match(page.document.querySelector('[data-state="seerr"]').textContent, /SEERR_API_KEY only goes to an address from the environment: set SEERR_URL there too/);
     byId('jellyfin-username').value = 'admin';
     byId('jellyfin-password').value = SECRETS.adminPassword;
     await page.submit('jellyfin-form');
@@ -946,6 +971,127 @@ describe('setup mode and the configured start, as a process', () => {
     await assert.rejects(stat(path.join(directory, 'admin-token')), { code: 'ENOENT' });
   });
 
+  it('gives an install without ADMIN_TOKEN an admin token of its own in a 0600 file, never the webhook token', async (t) => {
+    const jellyfin = await createSetupJellyfin();
+    t.after(() => jellyfin.close());
+    const directory = await makeTempDir(t, 'jfa-setup-no-admin-token-');
+    const file = path.join(directory, 'admin-token');
+    const webhookToken = 'env-webhook-token-0000000000000000';
+    const [adminPort] = await freePorts(1);
+    const environment = {
+      STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), JELLYFIN_URL: jellyfin.url, JELLYFIN_API_KEY: 'env-jellyfin-key',
+      WEBHOOK_TOKEN: webhookToken, RECONCILE_INTERVAL_SECONDS: '0', CATALOG_SYNC_INTERVAL_SECONDS: '0',
+    };
+    const status = async (token, pathname = '/v1/groups') => (await fetch(`http://127.0.0.1:${adminPort}${pathname}`, { headers: { Authorization: `Bearer ${token}` } })).status;
+    const child = startProcess(t, environment);
+    await child.waitFor(/"message":"server started"/);
+    for (const pathname of ['/v1/groups', '/v1/setup', '/metrics']) assert.equal(await status(webhookToken, pathname), 401, pathname);
+    const token = (await readFile(file, 'utf8')).trim();
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal(await status(token), 200);
+    // The webhook itself is as it was, and the log says where the admin token is, never what it is.
+    const hook = await fetch(`http://127.0.0.1:${adminPort}/webhooks/seerr`, { method: 'POST', headers: { Authorization: `Bearer ${webhookToken}` }, body: JSON.stringify({ notificationType: 'TEST_NOTIFICATION', event: '', media: {}, request: { id: '', requestedBy: { jellyfinUserId: '', username: '' } } }) });
+    assert.equal(hook.status, 202);
+    const warning = child.output().split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((entry) => /ADMIN_TOKEN is not set/.test(entry.message));
+    assert.deepEqual([warning.level, warning.adminTokenFile], ['warn', file]);
+    assert.match(warning.message, /WEBHOOK_TOKEN no longer/);
+    assertNoSecret(child.output(), [token, webhookToken]);
+    // The same token after a restart.
+    await child.stop();
+    const restarted = startProcess(t, environment);
+    await restarted.waitFor(/"message":"server started"/);
+    assert.equal(await status(token), 200);
+  });
+
+  it('refuses to start, in setup mode too, with one value for both tokens, naming them and never the value', async (t) => {
+    const directory = await makeTempDir(t, 'jfa-setup-same-token-');
+    const [adminPort] = await freePorts(1);
+    const same = 'one-value-for-both-0000000000000000';
+    const base = { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), ADMIN_TOKEN: same, WEBHOOK_TOKEN: same };
+    for (const environment of [base, { ...base, JELLYFIN_URL: 'http://127.0.0.1:9', JELLYFIN_API_KEY: 'k' }]) {
+      const child = startProcess(t, environment);
+      await child.waitFor(/ADMIN_TOKEN and WEBHOOK_TOKEN must be different/);
+      await child.stop();
+      assert.doesNotMatch(child.output(), /server started|not configured yet/);
+      assertNoSecret(child.output(), [same]);
+    }
+  });
+
+  it('checks the admin token it uses, the file\'s too, against the webhook token it uses, stored or not, in every start mode', async (t) => {
+    const at = '2026-10-31T00:00:00.000Z';
+    const same = 'one-value-for-both-0000000000000000';
+    const example = 'replace-with-a-long-random-secret';
+    const complete = { version: 1, createdAt: at, jellyfinUrl: 'http://127.0.0.1:9', jellyfinApiKey: 'stored-key' };
+    const [setup, unfinished, finished] = ['setup mode', 'setup mode, not finished', 'running'];
+    const cases = [
+      // The webhook token from the environment, the admin token from the file.
+      { mode: setup, file: same, environment: { WEBHOOK_TOKEN: same }, says: /admin token in the file \S*admin-token and WEBHOOK_TOKEN must be different: delete that file/ },
+      { mode: finished, file: same, environment: { WEBHOOK_TOKEN: same, JELLYFIN_URL: 'http://127.0.0.1:9', JELLYFIN_API_KEY: 'k' }, says: /admin token in the file \S*admin-token and WEBHOOK_TOKEN must be different: delete that file/ },
+      // The webhook token from the settings file.
+      { mode: setup, file: same, settings: { version: 1, createdAt: at, webhookToken: same }, says: /admin token in the file \S*admin-token and the webhook token \(webhookToken in \S*settings\.json\) must be different: delete that file/ },
+      { mode: unfinished, file: same, settings: { ...complete, webhookToken: same }, says: /admin token in the file .* must be different/ },
+      { mode: finished, file: same, settings: { ...complete, setupCompletedAt: at, webhookToken: same }, says: /admin token in the file .* must be different/ },
+      { mode: unfinished, environment: { ADMIN_TOKEN: same }, settings: { ...complete, webhookToken: same }, says: /ADMIN_TOKEN and the webhook token \(webhookToken in \S*settings\.json\) must be different: set ADMIN_TOKEN/ },
+      // Example and short values, wherever they come from.
+      { mode: setup, file: 'replace-with-a-different-long-random-secret', says: /admin token in the file \S*admin-token is still the example value.*delete that file/ },
+      { mode: unfinished, settings: { ...complete, webhookToken: example }, says: /webhook token \(webhookToken in \S*settings\.json\) is still the example value.*remove webhookToken/ },
+      { mode: setup, settings: { version: 1, createdAt: at, webhookToken: 'zq7-zq7' }, says: /webhook token \(webhookToken in \S*settings\.json\) is too short.*remove webhookToken/ },
+    ];
+    const ports = await freePorts(cases.length);
+    await Promise.all(cases.map(async ({ mode, file, settings, environment = {}, says }, index) => {
+      const directory = await makeTempDir(t, 'jfa-setup-resolved-token-');
+      if (file) await writeFile(path.join(directory, 'admin-token'), `${file}\n`, { mode: 0o600 });
+      if (settings) await writeFile(path.join(directory, 'settings.json'), JSON.stringify(settings), { mode: 0o600 });
+      const child = startProcess(t, { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(ports[index]), RECONCILE_INTERVAL_SECONDS: '0', CATALOG_SYNC_INTERVAL_SECONDS: '0', ...environment });
+      await waitUntil(() => child.exited() || /server started|setup is not finished yet|not configured yet/.test(child.output()), 15_000);
+      assert.match(child.output(), says, `${index} (${mode})`);
+      assert.equal(child.exited(), true, `${index} (${mode})`);
+      assertNoSecret(child.output(), [same, example, 'different-long-random-secret', 'zq7-zq7']);
+    }));
+  });
+
+  it('starts again once the admin token file that held the webhook token is deleted, and never takes the webhook token in setup mode', async (t) => {
+    const directory = await makeTempDir(t, 'jfa-setup-replaced-token-');
+    const webhookToken = 'one-value-for-both-0000000000000000';
+    const file = path.join(directory, 'admin-token');
+    await writeFile(file, `${webhookToken}\n`, { mode: 0o600 });
+    const [adminPort] = await freePorts(1);
+    const environment = { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), WEBHOOK_TOKEN: webhookToken };
+    const refused = startProcess(t, environment);
+    await waitUntil(() => refused.exited() || /not configured yet/.test(refused.output()), 15_000);
+    assert.equal(refused.exited(), true);
+    await rm(file);
+    const child = startProcess(t, environment);
+    await child.waitFor(/not configured yet/);
+    const status = async (token) => (await fetch(`http://127.0.0.1:${adminPort}/v1/setup`, { headers: { Authorization: `Bearer ${token}` } })).status;
+    assert.deepEqual([await status(webhookToken), await status((await readFile(file, 'utf8')).trim())], [401, 200]);
+  });
+
+  it('keeps an install running whose environment key was set up with a stored address, and says to set the address too', async (t) => {
+    const jellyfin = await createSetupJellyfin();
+    t.after(() => jellyfin.close());
+    const directory = await makeTempDir(t, 'jfa-setup-stored-address-');
+    const at = '2026-10-31T00:00:00.000Z';
+    await writeFile(path.join(directory, 'settings.json'), JSON.stringify({ version: 1, createdAt: at, setupCompletedAt: at, jellyfinUrl: jellyfin.url, webhookToken: 'synthetic-webhook-token' }), { mode: 0o600 });
+    const [adminPort] = await freePorts(1);
+    const child = startProcess(t, { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), ADMIN_TOKEN: SECRETS.adminToken, JELLYFIN_API_KEY: 'env-jellyfin-key', RECONCILE_INTERVAL_SECONDS: '0', CATALOG_SYNC_INTERVAL_SECONDS: '0' });
+    await child.waitFor(/"message":"server started"/);
+    assert.match(child.output(), /JELLYFIN_API_KEY from the environment is used with an address stored by the setup wizard; set JELLYFIN_URL/);
+    assertNoSecret(child.output(), ['env-jellyfin-key']);
+  });
+
+  it('refuses to start setup mode with an example or very short token in the environment', async (t) => {
+    const directory = await makeTempDir(t, 'jfa-setup-weak-token-');
+    const [adminPort] = await freePorts(1);
+    for (const [name, value] of [['ADMIN_TOKEN', 'replace-with-a-different-long-random-secret'], ['ADMIN_TOKEN', 'zq7'], ['WEBHOOK_TOKEN', 'replace-with-a-long-random-secret']]) {
+      const child = startProcess(t, { STATE_FILE: path.join(directory, 'grants.json'), ADMIN_PORT: String(adminPort), [name]: value });
+      await child.waitFor(new RegExp(`${name} is (still the example value|too short)`));
+      await child.stop();
+      assertNoSecret(child.output(), [value]);
+    }
+  });
+
   it('lets the environment win over a stored setting at startup', async (t) => {
     const jellyfin = await createSetupJellyfin();
     t.after(() => jellyfin.close());
@@ -1027,6 +1173,7 @@ function startProcess(t, environment) {
   });
   return {
     output: () => output,
+    exited: () => child.exitCode !== null,
     /** Stops it now (SIGTERM) and waits for it to exit; the test's own cleanup is then a no-op. */
     stop: async () => {
       child.kill('SIGTERM');

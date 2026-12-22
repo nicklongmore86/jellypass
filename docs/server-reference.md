@@ -265,7 +265,7 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `JELLYFIN_URL` | Yes | — | Base URL reachable from JellyPass, without a trailing slash. The address Jellyfin itself answers on: JellyPass does not follow a redirect (see [Redirects](#redirects)). |
 | `JELLYFIN_API_KEY` | Yes | — | Jellyfin administrator API key used for catalog, tag, and policy operations. |
 | `WEBHOOK_TOKEN` | Yes | — | Secret accepted by `/webhooks/seerr`. Use a long random value. |
-| `ADMIN_TOKEN` | Recommended | the setup token in `admin-token`, else `WEBHOOK_TOKEN` | Separate bearer token for administrative APIs, metrics and the setup wizard. Without it, setup mode writes a random setup token to `admin-token` and that token is the admin token from then on. |
+| `ADMIN_TOKEN` | Recommended | the token in `admin-token` | Separate bearer token for administrative APIs, metrics and the setup wizard. Must differ from `WEBHOOK_TOKEN`. Without it, JellyPass writes a random token to `admin-token` and that token is the admin token from then on. |
 | `SEERR_URL` | Conditional | — | Seerr base URL reachable from JellyPass. Configure with `SEERR_API_KEY`. Not one that redirects (see [Redirects](#redirects)). |
 | `SEERR_API_KEY` | Conditional | — | Seerr API key. Configure with `SEERR_URL`. |
 | `TMDB_API_KEY` | Conditional | — | TMDB API key (v3, 32 hexadecimal characters) or API read access token (v4) the [household app API](household-hosts.md#household-app-api) reads search, discover and title details with, straight from TMDB. Required when `HOUSEHOLD_APP_ENABLED` is true. Get one from your TMDB account's API settings. Startup stops if it is malformed or TMDB refuses it; it is never logged. See [docs/app-design.md](app-design.md#catalogue-source). |
@@ -291,6 +291,7 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `GET_THIS_LIMIT_PER_IP` | No | `60` | The same, per client address (from `TRUSTED_PROXIES`), whoever signed in: a household's devices usually share one public address. Whole number from `1` to `100000`. |
 | `GET_THIS_LIMIT_PER_HOUSEHOLD` | No | `60` | The same, per household, from any address. Whole number from `1` to `100000`. |
 | `GET_THIS_WINDOW_SECONDS` | No | `600` | The fixed window of the three "Get this" limits, in seconds; each window starts with the first call it counts. Whole number from `1` to `3600`. Other app limits (general API budgets, sign-in, TMDB) are not affected. |
+| `GET_THIS_DAILY_LIMIT_PER_USER` | No | `30` | Titles one member may ask for with "Get this" in any 24 hours (rolling, not a calendar day), across all their devices and households, on top of the limits above. One press counts one, however many seasons it asks for; each film of a collection counts one. It is counted from the saved requests, so it holds across restarts. A request that failed, was declined or was never made does not count; one the member cancelled does. A refused call answers the same `429`, with the seconds until the next one can be made. Whole number from `1` to `1000`; anything else stops startup. |
 | `REQUEST_BACKFILL_SINCE` | No | — | `YYYY-MM-DD` (UTC midnight) or an ISO 8601 date-time with `Z` or an offset, such as `2026-10-15T08:00:00+02:00`. Impossible dates are rejected. Requests created before it are never imported by the backfill. |
 | `REQUEST_BACKFILL_ENABLED` | No | `true` when `REQUEST_BACKFILL_SINCE` is set, otherwise `false` | Grants available Seerr requests that the webhook missed. Requires Seerr configuration and `REQUEST_BACKFILL_SINCE`. |
 | `WS_IDLE_TIMEOUT_MS` | No | `300000` | Closes a proxied household WebSocket after this many milliseconds with no bytes in either direction; `0` disables. Jellyfin drops sockets after 60 s without a client KeepAlive (clients send one every 30 s), so values at or below `60000` log a startup warning. Maximum `86400000`. |
@@ -301,9 +302,23 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `JELLYPASS_IMAGE` | Compose only | `ghcr.io/nicklongmore86/jellypass:latest` | Container tag used by `compose.yaml`. |
 | `JELLYPASS_ENV_FILE` | Compose only | `.env` | Alternate environment-file path used by either Compose file. |
 
-`SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` falls back
-to `WEBHOOK_TOKEN` for backward compatibility, but using different values limits
-the impact of a leaked webhook URL or notification configuration.
+`SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` and
+`WEBHOOK_TOKEN` must be different: Seerr holds the webhook token, so JellyPass
+does not start with one value for both. Neither does it start with a token that
+is an example value from this documentation or shorter than 16 characters. This
+goes for the tokens it actually uses, in setup mode too: also the one in
+`admin-token` and the webhook token the setup wizard stored in `settings.json`.
+The error names the variable or the file to change. Make each with
+`openssl rand -hex 32`. After changing `WEBHOOK_TOKEN`, update the
+authorization header of Seerr's webhook too.
+
+**Upgrading an install that never set `ADMIN_TOKEN`:** the webhook token used to
+be the admin token too; it no longer is. At its first start JellyPass writes a
+random admin token to `admin-token` (next to `settings.json`, by default in the
+state file's directory) and logs a warning naming the file. Scripts, `/metrics`
+scrapers and the setup wizard need that token, or an `ADMIN_TOKEN` you set;
+until then they get `401`. The Seerr webhook and signing in to the admin site
+with a Jellyfin administrator account work as before.
 
 ### Redirects
 
@@ -336,14 +351,14 @@ it is the bearer token for the admin API, `/metrics` and the wizard for as long
 as JellyPass runs, so keep `admin-token` as private as `settings.json`. To
 rotate it, either:
 
-- stop JellyPass, delete `admin-token`, and start it again: an install the
-  wizard configured writes a new random token to the file at startup (read it
-  as above; the old one stops working), or
+- stop JellyPass, delete `admin-token`, and start it again: it writes a new
+  random token to the file at startup (read it as above; the old one stops
+  working), or
 - set `ADMIN_TOKEN` in the environment (`openssl rand -hex 32`), which wins
   over the file from the next start; delete `admin-token` afterwards.
 
-An install whose environment sets every required variable never gets the file
-and keeps its admin token (`ADMIN_TOKEN`, else `WEBHOOK_TOKEN`) as before.
+An install configured only by environment variables gets the file in the same
+way when it does not set `ADMIN_TOKEN`.
 
 While the required settings are missing, or the wizard has stored some of them
 but has not been finished, JellyPass runs in **setup mode**: the
@@ -404,9 +419,12 @@ before, whatever the settings file holds.)
 
 A variable set in the environment locks that field only. With `JELLYFIN_URL`
 set, the Jellyfin step creates the key at that address and stores only the
-key; with `JELLYFIN_API_KEY` set, it checks that key at the address you give
-and stores only the address (no sign-in, no new key). `SEERR_URL` and
-`SEERR_API_KEY` work the same way for the Seerr step. A step whose every field
+key. With `JELLYFIN_API_KEY` set but not `JELLYFIN_URL`, the step is refused: a
+key from the environment is only ever sent to an address from the environment,
+so set both there. `SEERR_URL` and `SEERR_API_KEY` work the same way for the
+Seerr step. (An install set up earlier with such a key and an address stored by
+the wizard keeps running, and logs a warning at each start until the address is
+set in the environment too.) A step whose every field
 the environment sets is shown as locked. The steps:
 
 1. **Jellyfin**: its address and a Jellyfin administrator's name and password.
@@ -851,9 +869,21 @@ least one second. The exception is the rate limit, a fixed
 minutes). Both count whether or not the account exists and are keyed by the
 caller's address, so a `429` reveals no account and only the address that
 caused it sees it. An IPv6 address is counted by its /64, the network one client
-can take any address of, and an IPv4 address by itself. Failures for a name from anywhere never lock it out: past
+can take any address of, and an IPv4 address by itself. Attempts still waiting
+for Jellyfin hold a place in both limits, so sending many at once gets no more
+of them through; a sign-in that works, or one Jellyfin could not answer, gives
+its place back. Failures for a name from anywhere never lock it out: past
 five in 15 minutes its sign-ins wait longer (up to five seconds) before
 Jellyfin is asked, and the right password still signs in.
+
+Each sign-in writes one `administrator sign-in` line to the log, with its
+`outcome` (`signed_in`, `refused`, `limited` or `unavailable`, when Jellyfin did
+not answer) and the `client` address. Only a sign-in that worked names the
+administrator: a name that did not is never logged, as people type passwords
+into that field. An address writes at most a few lines of each kind in five
+minutes, and all together at most 60 failures a minute; how many more there
+were is logged afterwards (`notLogged`). Without `TRUSTED_PROXIES`, `client` is
+your reverse proxy.
 
 Browser-session requests that change anything must come from the admin page
 itself (`Sec-Fetch-Site: same-origin`, or an `Origin` naming the admin host),

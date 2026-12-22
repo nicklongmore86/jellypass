@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { TokenFiles } from './config.js';
 
 /**
  * The settings the first-run setup wizard (setup.ts) stores, in their own file next to the state file (settings.json,
@@ -85,6 +86,15 @@ export function mergedEnvironment(
   return merged;
 }
 
+/**
+ * The variables of keys the environment sets while their address is one the wizard stored, before it refused that pair:
+ * such an install keeps running, and is told to set the address in the environment too.
+ */
+export function keysAtStoredAddresses(environment: Record<string, string | undefined>, merged: Record<string, string | undefined>): Array<{ key: string; url: string }> {
+  return [{ key: 'JELLYFIN_API_KEY', url: 'JELLYFIN_URL' }, { key: 'SEERR_API_KEY', url: 'SEERR_URL' }]
+    .filter(({ key, url }) => setInEnvironment(environment, key) && !setInEnvironment(environment, url) && setInEnvironment(merged, url));
+}
+
 /** The required settings neither source gives. */
 export function missingRequired(merged: Record<string, string | undefined>): string[] {
   return REQUIRED_VARIABLES.filter((name) => !setInEnvironment(merged, name));
@@ -109,14 +119,23 @@ export function settingsPaths(environment: Record<string, string | undefined>): 
   return { settingsFile, adminTokenFile: path.join(path.dirname(settingsFile), 'admin-token') };
 }
 
+/** The files the admin and webhook tokens come from when the environment does not set them (see checkTokens). */
+export function tokenFiles(environment: Record<string, string | undefined>): TokenFiles {
+  const { settingsFile, adminTokenFile } = settingsPaths(environment);
+  return {
+    ...(setInEnvironment(environment, 'ADMIN_TOKEN') ? {} : { adminTokenFile }),
+    ...(setInEnvironment(environment, 'WEBHOOK_TOKEN') ? {} : { settingsFile }),
+  };
+}
+
 /** A new random secret: 32 bytes, base64url (43 characters). */
 export function generateSecret(): string {
   return randomBytes(32).toString('base64url');
 }
 
 /**
- * The admin token for an install without ADMIN_TOKEN: the one in `file` (written the first time setup mode starts,
- * mode 0600), or undefined when there is none and `create` is false.
+ * The admin token for an install without ADMIN_TOKEN: the one in `file` (written the first time JellyPass starts
+ * without one, mode 0600), or undefined when there is none and `create` is false.
  */
 export async function readAdminTokenFile(file: string, { create }: { create: boolean }): Promise<string | undefined> {
   try {

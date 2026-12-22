@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { afterEach, describe, it, mock } from 'node:test';
 import { loadConfig } from '../dist/config.js';
 
 const BASE = {
-  WEBHOOK_TOKEN: 'webhook-secret',
-  ADMIN_TOKEN: 'admin-secret',
+  WEBHOOK_TOKEN: 'synthetic-webhook-token',
+  ADMIN_TOKEN: 'synthetic-admin-token',
   JELLYFIN_URL: 'http://jellyfin.test',
   JELLYFIN_API_KEY: 'jellyfin-key',
   SEERR_URL: 'http://seerr.test',
   SEERR_API_KEY: 'seerr-key',
 };
-const KEYS = [...Object.keys(BASE), 'REQUEST_BACKFILL_SINCE', 'REQUEST_BACKFILL_ENABLED', 'LOG_LEVEL', 'WS_IDLE_TIMEOUT_MS', 'WS_UPSTREAM_IDLE_TIMEOUT_MS', 'JELLYQUEST_BRIDGE_ENABLED', 'TRUSTED_PROXIES', 'TMDB_API_KEY', 'HOUSEHOLD_APP_ENABLED', 'HOUSEHOLD_DOMAIN', 'HOUSEHOLD_HOST_PREFIX', 'HOUSEHOLD_GATEWAY_ENABLED', 'TV_ADDON_ENABLED', 'TV_ADDON_HOUSEHOLDS', 'HOST', 'PORT', 'ADMIN_HOST', 'ADMIN_PORT', 'LEGACY_WEBHOOK_ON_MEMBER_PORT', 'JELLYFIN_UNTESTED_VERSION_OK', 'HOUSEHOLD_PLUGIN_ROUTES', 'JELLYFIN_PUBLIC_URLS', 'SEERR_PUBLIC_URL', 'GET_THIS_LIMIT_PER_USER', 'GET_THIS_LIMIT_PER_IP', 'GET_THIS_LIMIT_PER_HOUSEHOLD', 'GET_THIS_WINDOW_SECONDS'];
+const KEYS = [...Object.keys(BASE), 'REQUEST_BACKFILL_SINCE', 'REQUEST_BACKFILL_ENABLED', 'LOG_LEVEL', 'WS_IDLE_TIMEOUT_MS', 'WS_UPSTREAM_IDLE_TIMEOUT_MS', 'JELLYQUEST_BRIDGE_ENABLED', 'TRUSTED_PROXIES', 'TMDB_API_KEY', 'HOUSEHOLD_APP_ENABLED', 'HOUSEHOLD_DOMAIN', 'HOUSEHOLD_HOST_PREFIX', 'HOUSEHOLD_GATEWAY_ENABLED', 'TV_ADDON_ENABLED', 'TV_ADDON_HOUSEHOLDS', 'HOST', 'PORT', 'ADMIN_HOST', 'ADMIN_PORT', 'LEGACY_WEBHOOK_ON_MEMBER_PORT', 'JELLYFIN_UNTESTED_VERSION_OK', 'HOUSEHOLD_PLUGIN_ROUTES', 'JELLYFIN_PUBLIC_URLS', 'SEERR_PUBLIC_URL', 'GET_THIS_LIMIT_PER_USER', 'GET_THIS_LIMIT_PER_IP', 'GET_THIS_LIMIT_PER_HOUSEHOLD', 'GET_THIS_WINDOW_SECONDS', 'GET_THIS_DAILY_LIMIT_PER_USER'];
 const saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
 
 function load(overrides = {}) {
@@ -30,6 +32,37 @@ function restoreEnvironment() {
 
 const TMDB_V3_KEY = 'f00dfeedf00dfeedf00dfeedf00dfeed';
 const TMDB_V4_TOKEN = 'eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJzeW50aGV0aWMiLCJzdWIiOiJ0ZXN0In0.c3ludGhldGljLXNpZ25hdHVyZQ';
+
+describe('the admin and webhook tokens', () => {
+  afterEach(restoreEnvironment);
+
+  it('are separate: no admin token is an error, never the webhook token, and one value for both is refused', () => {
+    assert.throws(() => load({ ADMIN_TOKEN: undefined }), /^Error: ADMIN_TOKEN is required$/);
+    assert.throws(() => load({ ADMIN_TOKEN: ' ' }), /^Error: ADMIN_TOKEN is required$/);
+    assert.throws(() => load({ ADMIN_TOKEN: BASE.WEBHOOK_TOKEN }), (error) => /ADMIN_TOKEN and WEBHOOK_TOKEN must be different/.test(error.message) && !error.message.includes(BASE.WEBHOOK_TOKEN));
+    assert.deepEqual([load().adminToken, load().webhookToken], [BASE.ADMIN_TOKEN, BASE.WEBHOOK_TOKEN]);
+  });
+
+  it('are refused as the documented placeholders, or shorter than 16 characters, naming the variable and never the value', async () => {
+    const files = await Promise.all(['.env.example', 'README.md'].map((name) => readFile(new URL(`../${name}`, import.meta.url), 'utf8')));
+    const documented = files.flatMap((text) => [...text.matchAll(/^(?:WEBHOOK|ADMIN)_TOKEN=(.+)$/gm)].map((match) => match[1]));
+    assert.equal(documented.length, 4);
+    for (const name of ['WEBHOOK_TOKEN', 'ADMIN_TOKEN']) {
+      const refused = (value) => assert.throws(() => load({ [name]: value }), (error) => error.message.startsWith(`${name} `) && !error.message.includes(value.trim()), `${name} ${value}`);
+      for (const value of [...documented, 'YOUR_WEBHOOK_TOKEN', 'Replace-With-A-Long-Random-Secret', ' long-random-secret ']) {
+        refused(value);
+        assert.throws(() => load({ [name]: value }), /is still the example value/);
+      }
+      for (const value of ['zq7', 'zq7-zq7-zq7-zq7']) refused(value);
+      assert.throws(() => load({ [name]: 'zq7-zq7-zq7-zq7' }), /is too short.*at least 16 characters.*openssl rand -hex 32/);
+    }
+    // The documented generator, the wizard's own tokens, and shorter random ones that are still long enough.
+    for (const value of [randomBytes(32).toString('hex'), randomBytes(32).toString('base64url'), randomBytes(16).toString('hex'), randomBytes(12).toString('base64')]) {
+      assert.equal(load({ WEBHOOK_TOKEN: value }).webhookToken, value);
+      assert.equal(load({ ADMIN_TOKEN: value }).adminToken, value);
+    }
+  });
+});
 
 describe('JELLYFIN_UNTESTED_VERSION_OK', () => {
   afterEach(restoreEnvironment);
@@ -61,7 +94,9 @@ describe('"Request" limits', () => {
   });
 
   it('refuses to start on a value that is not a whole number in range, naming the setting', () => {
-    for (const [name, max] of [['GET_THIS_LIMIT_PER_USER', 100000], ['GET_THIS_LIMIT_PER_IP', 100000], ['GET_THIS_LIMIT_PER_HOUSEHOLD', 100000], ['GET_THIS_WINDOW_SECONDS', 3600]]) {
+    assert.equal(load().getThisDailyLimit, 30);
+    assert.equal(load({ GET_THIS_DAILY_LIMIT_PER_USER: ' 5 ' }).getThisDailyLimit, 5);
+    for (const [name, max] of [['GET_THIS_DAILY_LIMIT_PER_USER', 1000], ['GET_THIS_LIMIT_PER_USER', 100000], ['GET_THIS_LIMIT_PER_IP', 100000], ['GET_THIS_LIMIT_PER_HOUSEHOLD', 100000], ['GET_THIS_WINDOW_SECONDS', 3600]]) {
       for (const value of ['0', '-1', '1.5', '1e3', '030', '+5', 'ten', '0x10', String(max + 1)]) {
         assert.throws(() => load({ [name]: value }), new RegExp(`^Error: ${name} must be a whole number between 1 and ${max}$`), `${name}=${value}`);
       }
