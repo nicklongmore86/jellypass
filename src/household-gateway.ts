@@ -19,6 +19,7 @@ import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
 import type { JellyfinSession } from './types.js';
+import { errorMetadata } from './upstream-error.js';
 import { redirectRefusal } from './upstream-redirect.js';
 
 const PUBLIC_USERS_PATH = '/users/public';
@@ -1132,7 +1133,7 @@ export class HouseholdGateway {
       console.warn(JSON.stringify({
         level: 'warn',
         message: 'household sign-in refused: the member could not be blocked from other households\' titles',
-        ...(error instanceof JellyfinError ? { status: error.status } : { name: error instanceof Error ? error.name : 'UnknownError' }),
+        ...(error instanceof JellyfinError ? { status: error.status } : errorMetadata(error)),
       }));
       return false;
     } finally {

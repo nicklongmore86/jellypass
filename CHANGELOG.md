@@ -52,10 +52,11 @@ The web app and TV add-on served by JellyPass update with the server.
   bound devices. The web sign-in screen helps members choose a kids profile.
 - Household remote control is limited to sessions in the same household.
   Household and administrator sign-in limits group IPv6 addresses by /64.
-  Sign-in waits have capacity limits. JellyPass remembers up to 64 networks
-  with a successful administrator sign-in for up to 30 days in memory. Any
-  name from a remembered network skips the wait and remains subject to the
-  network's sign-in limits. Restarting JellyPass clears the list.
+  Sign-in waits have capacity limits. JellyPass keeps the 64 most recently
+  successful administrator sign-in networks in memory. Each expires 30 days
+  after the latest successful administrator sign-in from it. Any name from a
+  remembered network skips the wait and remains subject to the network's
+  sign-in limits. Restarting JellyPass clears the list.
 - Jellyfin and Seerr calls carrying credentials refuse redirects. The setup
   wizard reports when a service needs its final address.
 - Administrator sign-in logs keep the client address and outcome and omit the

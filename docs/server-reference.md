@@ -872,9 +872,9 @@ by itself. In-flight attempts hold a place in both limits. A successful or
 unavailable attempt releases its place. After five failures for a name in
 15 minutes, JellyPass can wait up to five seconds before asking Jellyfin.
 Up to 16 attempts can wait per name and 256 in total. A full queue returns
-`429`. JellyPass remembers up to 64 networks with a successful administrator
-sign-in, keeping the most recent for up to 30 days in memory. Restarting
-JellyPass clears that list. Any name from a remembered network skips the wait
+`429`. JellyPass keeps the 64 most recently successful administrator sign-in
+networks in memory. Each expires 30 days after the latest successful
+administrator sign-in from it. Restarting JellyPass clears that list. Any name from a remembered network skips the wait
 and remains subject to the address-based limits. A disconnect before Jellyfin
 is asked frees the place immediately.
 

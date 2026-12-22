@@ -131,6 +131,23 @@ describe('a new Jellyfin account', { timeout: 60_000 }, () => {
     assert.equal((await signIn(app, 'Late', 'late-pass')).status, 200);
   });
 
+  it('logs the error name and code when household sign-in protection is unavailable', async (t) => {
+    const { app } = await appWithGrants(t);
+    t.mock.method(app.service, 'protectMember', async () => {
+      throw Object.assign(new TypeError('synthetic transport failure'), { code: 'ECONNRESET' });
+    });
+    const warn = t.mock.method(console, 'warn', () => {});
+    assert.equal((await signIn(app, 'Alice', 'alice-pass')).status, 502);
+    const refusal = warn.mock.calls.map(({ arguments: [line] }) => JSON.parse(line))
+      .find((line) => line.message.startsWith('household sign-in refused'));
+    assert.deepEqual(refusal, {
+      level: 'warn',
+      message: "household sign-in refused: the member could not be blocked from other households' titles",
+      name: 'TypeError',
+      code: 'ECONNRESET',
+    });
+  });
+
   it('made in Jellyfin is blocked from every title in one step when the next reconciliation starts', async (t) => {
     const { app, users } = await appWithGrants(t);
     users[LATE] = newAccount();

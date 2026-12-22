@@ -92,9 +92,10 @@ IPv4 address, or an IPv6 /64 (a home has at least one, and any device in it can
 take any address there). That is far more than a family signing in on every TV
 at once needs. After five failures for one name from other networks in
 15 minutes, sign-ins for that name on the household address wait up to five
-seconds. Each household remembers up to 64 networks where Jellyfin accepted a
-member's sign-in or the gateway verified a member's token. The most
-recent networks are kept in memory for up to 30 days and cleared on restart.
+seconds. Each household keeps the 64 most recently seen networks in memory.
+A network expires 30 days after the latest time Jellyfin accepted a member's
+sign-in from it or the gateway accepted a member's token on a route that
+checks membership. Restarting JellyPass clears the list.
 Any name from a remembered network skips the wait and remains subject to
 the per-network sign-in limit. At most 16 sign-ins wait for one name and 256
 in total across households. A request that needs a place when the queue is
