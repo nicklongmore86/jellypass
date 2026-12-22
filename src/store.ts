@@ -87,6 +87,7 @@ export class GrantStore {
    * See isAppRequestIntentDurable.
    */
   #durableIntents = new Set<string>();
+  readonly #activeAppRequests = new Map<string, number>();
   /** "Get this" record IDs by household, rebuilt after each change (see #appIndex). */
   #appIndexCache: Map<string, string[]> | undefined;
   readonly #limitHouseholds: boolean;
@@ -1034,6 +1035,24 @@ export class GrantStore {
     if (!grant || grant.active) return;
     delete this.#state.grants[itemId];
     await this.#save();
+  }
+
+  /** Holds the member in state until accepted work has recorded its result or stopped. */
+  public beginAppRequest(householdId: string, userId: string): (() => void) | undefined {
+    const key = normalizedIdKey(userId);
+    if (!own(this.#state.groups, householdId)?.userIds.some((id) => normalizedIdKey(id) === key)) return undefined;
+    this.#activeAppRequests.set(key, (this.#activeAppRequests.get(key) ?? 0) + 1);
+    return () => {
+      const left = (this.#activeAppRequests.get(key) ?? 1) - 1;
+      if (left > 0) this.#activeAppRequests.set(key, left);
+      else this.#activeAppRequests.delete(key);
+    };
+  }
+
+  public hasPendingAppRequests(userId: string): boolean {
+    const key = normalizedIdKey(userId);
+    return this.#activeAppRequests.has(key)
+      || Object.values(this.#state.appRequestIntents ?? {}).some((intent) => normalizedIdKey(intent.jellyfinUserId) === key);
   }
 
   /** Every household app "Get this" record, with its ID (see AppRequestRecord). */

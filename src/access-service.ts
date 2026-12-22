@@ -1923,7 +1923,7 @@ export class AccessService {
       throw new ConflictError('Jellyfin still has this account, so JellyPass would record it again; delete it in Jellyfin first', 'person_account_exists');
     }
     if (!this.#store.listPeople().some((person) => normalizedIdKey(person.userId) === key)) throw new Error('person not found: JellyPass holds no records of this account');
-    if (this.#store.listAppRequestIntents().some(([, intent]) => normalizedIdKey(intent.jellyfinUserId) === key)) {
+    if (this.#store.hasPendingAppRequests(userId)) {
       throw new ConflictError('a request this person made is still being settled; try again in a few minutes', 'person_request_in_progress');
     }
     const titles = this.#titled(this.#store.listItemsOnlyForPerson(userId));
@@ -1963,7 +1963,11 @@ export class AccessService {
       .filter((request) => request.status !== DECLINED_REQUEST_STATUS && normalizedIdKey(request.requestedBy?.jellyfinUserId ?? '') === key);
     return this.#exclusive(async () => {
       const itemIds = await decided();
-      const released = await this.#store.forgetPerson(userId, { unrestricted: choice.titles ?? 'keep', ...await this.#outstandingRequests(requests), requestsUnknown });
+      const outstanding = await this.#outstandingRequests(requests);
+      if (this.#store.hasPendingAppRequests(userId)) {
+        throw new ConflictError('a request this person made is still being settled; try again in a few minutes', 'person_request_in_progress');
+      }
+      const released = await this.#store.forgetPerson(userId, { unrestricted: choice.titles ?? 'keep', ...outstanding, requestsUnknown });
       for (const [itemId, owners] of this.#missingOwners) {
         const left = owners.filter((id) => normalizedIdKey(id) !== key);
         if (left.length > 0) this.#missingOwners.set(itemId, left);

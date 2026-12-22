@@ -168,6 +168,39 @@ describe('"Get this": a member\'s daily cap', { timeout: 60_000 }, () => {
     assert.equal((await send(FILMS[1])).status, 429);
   });
 
+  it('keeps the living member’s history when a person is forgotten, including older ID spellings', async (t) => {
+    const { app, clock, ask, send } = await start(t, { getThisDailyLimit: 1 });
+    await app.store.writeAppRequests({ add: [{
+      householdId: 'grove', jellyfinUserId: ALICE.toUpperCase().replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5'),
+      mediaType: 'movie', tmdbId: FILMS[0], seasons: [], branch: 'join', status: 'completed',
+      createdAt: new Date(clock.value).toISOString(), updatedAt: new Date(clock.value).toISOString(),
+    }] });
+    assert.equal(await ask(FILMS[1], { user: ANN }), 202);
+    delete app.jellyfin.state.jellyfinUsers[ANN];
+    await app.service.forgetPerson(ANN);
+    assert.ok(app.store.listAppRequests().every(([, record]) => record.jellyfinUserId !== ANN));
+    const stateFile = JSON.parse(await readFile(app.stateFile, 'utf8'));
+    const restarted = await start(t, { clock, stateFile, getThisDailyLimit: 1 });
+    assert.equal((await send(FILMS[2])).status, 429);
+    assert.equal((await restarted.send(FILMS[2])).status, 429);
+  });
+
+  it('waits for a member’s accepted request to settle before forgetting them', async (t) => {
+    const { app, send } = await start(t, { getThisDailyLimit: 1 });
+    let release;
+    app.seerr.state.holdQuota = new Promise((resolve) => { release = resolve; });
+    assert.equal((await send(FILMS[0], { user: ANN })).status, 202);
+    delete app.jellyfin.state.jellyfinUsers[ANN];
+    try {
+      await assert.rejects(app.service.forgetPerson(ANN), { code: 'person_request_in_progress' });
+    } finally {
+      release();
+      await app.background.settled();
+    }
+    await app.service.forgetPerson(ANN);
+    assert.ok(app.store.listAppRequests().every(([, record]) => record.jellyfinUserId !== ANN));
+  });
+
   it('logs the refusal without the caller or the title', async (t) => {
     const { ask, send } = await start(t, { getThisDailyLimit: 1 });
     await ask(FILMS[0]);

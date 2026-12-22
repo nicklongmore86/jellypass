@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { HouseholdJoinResult } from './access-service.js';
 import { getThisEligibility, managesSeerrRequests, readBlocklist, type MediaType } from './app-api.js';
+import { normalizedIdKey } from './kids-policy.js';
 import type { JellyfinClient } from './jellyfin.js';
 import { SeerrError, SeerrUnmappedUserError, type SeerrClient, type SeerrMemberClient, type SeerrTitleRecord } from './seerr.js';
 import type { BackgroundTasks } from './shutdown.js';
@@ -167,7 +168,7 @@ export interface HouseholdRequestsOptions {
   store: Pick<GrantStore,
     | 'listAppRequests' | 'listAppRequestsForHousehold' | 'writeAppRequests' | 'getAppIdKey' | 'householdEpoch'
     | 'hasHandledRequest' | 'listAppRequestIntents' | 'addAppRequestIntent' | 'isAppRequestIntentDurable' | 'getGroup'
-    | 'hasAppRequestIntent' | 'listAppWithdrawals' | 'getAppRequest' | 'listAppTitleHolds'>;
+    | 'beginAppRequest' | 'hasAppRequestIntent' | 'listAppWithdrawals' | 'getAppRequest' | 'listAppTitleHolds'>;
   /** Jellyfin with JellyPass's own key: the decision input for "Jellyfin already has it". */
   jellyfin: Pick<JellyfinClient, 'findItemsByTmdbId' | 'existingItems' | 'findItemsByName' | 'seasonsWithEpisodes'>;
   /** Seerr with the admin key: the blocklist, a title's requests, and the status of requests JellyPass recorded. */
@@ -297,12 +298,17 @@ export class HouseholdRequests {
       const next = calls[calls.length - this.#dailyLimit] as number;
       throw new GetThisDailyLimitError(this.#dailyLimit, Math.min(GET_THIS_DAY_MS / 1000, Math.max(1, Math.ceil((next + GET_THIS_DAY_MS - now) / 1000))));
     }
-    const reservation: Reservation = { callerId: input.callerId, at: now };
+    const leave = this.#store.beginAppRequest(input.householdId, input.callerId);
+    if (!leave) return;
+    const reservation: Reservation = { callerId: normalizedIdKey(input.callerId), at: now };
     this.#reserved.add(reservation);
-    const started = this.#background.run((signal) => this.#run(input, epoch, acceptedAt, signal, reservation)
-      .finally(() => this.#reserved.delete(reservation)));
-    if (!started) {
+    const finish = () => {
       this.#reserved.delete(reservation);
+      leave();
+    };
+    const started = this.#background.run((signal) => this.#run(input, epoch, acceptedAt, signal, reservation).finally(finish));
+    if (!started) {
+      finish();
       throw new GetThisRefusedError();
     }
   }
@@ -320,15 +326,16 @@ export class HouseholdRequests {
    */
   #dailyCalls(callerId: string, now: number): number[] {
     const calls = new Map<unknown, number>();
+    const key = normalizedIdKey(callerId);
     for (const reservation of this.#reserved) {
-      if (reservation.callerId === callerId) calls.set(reservation.key ?? reservation, reservation.at);
+      if (reservation.callerId === key) calls.set(reservation.key ?? reservation, reservation.at);
     }
     for (const [, record] of this.#store.listAppRequests()) {
-      if (record.jellyfinUserId === callerId && record.status !== 'failed' && record.status !== 'declined') calls.set(callKey(record), Date.parse(record.createdAt));
+      if (normalizedIdKey(record.jellyfinUserId) === key && record.status !== 'failed' && record.status !== 'declined') calls.set(callKey(record), Date.parse(record.createdAt));
     }
     for (const [id, intent] of this.#store.listAppRequestIntents()) {
       // A running call's is its reservation, and a `settling` one has its record.
-      if (intent.jellyfinUserId === callerId && intent.status === 'submitting' && !this.#live.has(id)) calls.set(callKey(intent), Date.parse(intent.createdAt));
+      if (normalizedIdKey(intent.jellyfinUserId) === key && intent.status === 'submitting' && !this.#live.has(id)) calls.set(callKey(intent), Date.parse(intent.createdAt));
     }
     return [...calls.values()].filter((at) => at > now - GET_THIS_DAY_MS).sort((left, right) => left - right);
   }
