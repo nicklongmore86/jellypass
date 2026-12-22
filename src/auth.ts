@@ -192,7 +192,7 @@ export class WebAuth {
     this.#nameClientFailures.delete(nameClientKey);
     this.#nameFailures.delete(nameKey);
     this.#knownNetworks.add('admin', clientId);
-    this.#log.write('signed_in', clientId, { username: user.Name });
+    this.#log.write('signed_in', clientId);
     if (signal?.aborted) return null;
     this.#purgeExpired();
     const now = this.#now();
@@ -254,7 +254,7 @@ export class WebAuth {
         console.warn(JSON.stringify({
           level: 'warn',
           message: 'could not check an administrator session at Jellyfin',
-          detail: error instanceof Error ? error.message : String(error),
+          ...(error instanceof JellyfinError ? { status: error.status } : {}),
         }));
         return;
       }
@@ -355,9 +355,7 @@ function expiredCookie(name: string, secure: boolean): string {
 type SignInOutcome = 'signed_in' | 'refused' | 'limited' | 'unavailable';
 
 /**
- * One line for each administrator sign-in: its outcome and the client's address, and for one that worked the name
- * Jellyfin gives the administrator. A name that did not sign in is never written, as people type passwords into that
- * field, and neither is Jellyfin's own text, which may repeat it.
+ * An administrator sign-in line records its outcome and the client's address.
  *
  * Bounded, as anyone who reaches the admin listener can fail a sign-in: each address writes each outcome at most
  * {@link SIGN_IN_LOG_PER_CLIENT} times in {@link FAILURE_WINDOW_MS}, and all addresses together at most
@@ -377,7 +375,7 @@ class SignInLog {
     this.#byKind = new AttemptCounter({ windowMs: SIGN_IN_LOG_WINDOW_MS, maxKeys: 2, now });
   }
 
-  public write(outcome: SignInOutcome, client: string, fields: { username?: string; status?: number } = {}): void {
+  public write(outcome: SignInOutcome, client: string, fields: { status?: number } = {}): void {
     if (this.#leftOut > 0 && this.#now() >= this.#leftOutUntil) {
       console.warn(JSON.stringify({ level: 'warn', message: 'administrator sign-in lines left out of the log', notLogged: this.#leftOut }));
       this.#leftOut = 0;

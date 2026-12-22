@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import type { HouseholdJoinResult } from './access-service.js';
 import { getThisEligibility, managesSeerrRequests, readBlocklist, type MediaType } from './app-api.js';
 import { normalizedIdKey } from './kids-policy.js';
-import type { JellyfinClient } from './jellyfin.js';
+import { JellyfinError, type JellyfinClient } from './jellyfin.js';
 import { SeerrError, SeerrUnmappedUserError, type SeerrClient, type SeerrMemberClient, type SeerrTitleRecord } from './seerr.js';
 import type { BackgroundTasks } from './shutdown.js';
 import { becomesTitleHold, type GrantStore } from './store.js';
@@ -385,11 +385,7 @@ export class HouseholdRequests {
     } catch (error) {
       if (error instanceof CancelledError || signal.aborted) return void this.#recordBranch('cancelled');
       this.#recordBranch('cancel_error');
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app cancel failed',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app cancel failed', error);
     }
   }
 
@@ -455,11 +451,7 @@ export class HouseholdRequests {
       if (error instanceof CancelledError) throw error;
       if (error instanceof SeerrUnmappedUserError || (error instanceof SeerrError && error.status === 401)) return void this.#recordBranch('cancel_kept');
       this.#recordBranch('cancel_delete_failed');
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not delete a cancelled request in Seerr',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not delete a cancelled request in Seerr', error);
       return;
     }
     this.#recordBranch('cancel_deleted');
@@ -481,11 +473,7 @@ export class HouseholdRequests {
     try {
       return await ownView(entry.mediaType, entry.tmdbId);
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app own view read failed; its ready seasons are listed as requested',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app own view read failed; its ready seasons are listed as requested', error);
       return { visible: false, seasons: new Set() };
     }
   }
@@ -528,11 +516,7 @@ export class HouseholdRequests {
     } catch (error) {
       if (error instanceof CancelledError || signal.aborted) return void this.#recordBranch('cancelled');
       this.#record('error');
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app get this eligibility could not be read',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app get this eligibility could not be read', error);
       return;
     }
     if (!eligible) return void this.#record('ineligible');
@@ -568,11 +552,7 @@ export class HouseholdRequests {
         if (error instanceof CancelledError || signal.aborted) this.#recordBranch('cancelled');
         else {
           this.#recordBranch('error');
-          console.error(JSON.stringify({
-            level: 'error',
-            message: 'household app get this failed',
-            detail: error instanceof Error ? error.message : String(error),
-          }));
+          logRequestFailure('household app get this failed', error);
         }
       }
       // Written even after shutdown began: a Seerr request already made must keep its attribution record. The store
@@ -590,11 +570,7 @@ export class HouseholdRequests {
           });
         }
       } catch (error) {
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app get this could not be recorded',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app get this could not be recorded', error);
       } finally {
         for (const id of outcome.intents) this.#live.delete(id);
         // From here on what was written counts against the member's daily limit, or nothing does.
@@ -795,11 +771,7 @@ export class HouseholdRequests {
       if (!definitelyNotMade(failure)) {
         // Seerr may have made it: the intent stays, and is reconciled against Seerr's own list.
         this.#recordBranch('request_uncertain');
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app request may not have been made',
-          detail: failure instanceof Error ? failure.message : String(failure),
-        }));
+        logRequestFailure('household app request may not have been made', failure);
         return;
       }
       outcome.removeIntents.push(intentId);
@@ -808,11 +780,7 @@ export class HouseholdRequests {
       // Refused before anything was made (permission, quota, blocklist, or the caller was unlinked).
       this.#recordBranch('request_refused');
       if (!(failure instanceof SeerrUnmappedUserError) && !(failure instanceof SeerrError && failure.status === 403)) {
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app request failed',
-          detail: failure instanceof Error ? failure.message : String(failure),
-        }));
+        logRequestFailure('household app request failed', failure);
       }
       return;
     }
@@ -864,11 +832,7 @@ export class HouseholdRequests {
       if (present.itemIds.length === 0 && !present.unknown) return 'absent';
       return mediaType === 'movie' || seasons.some((season) => holds(present, season)) ? 'present-at-settle' : 'existing-series';
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not settle a request it made',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not settle a request it made', error);
       return undefined;
     }
   }
@@ -884,11 +848,7 @@ export class HouseholdRequests {
     try {
       title = await this.#seerr.titleRequests(input.mediaType, input.tmdbId);
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not read the request it follows',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not read the request it follows', error);
     }
     const followed = new Map<string, number[]>();
     const unmatched: number[] = [];
@@ -1106,11 +1066,7 @@ export class HouseholdRequests {
     if (!possible || options.signal?.aborted) return Promise.resolve();
     this.#holdCheck ??= this.#refreshWithdrawals(options.signal).catch((error: unknown) => {
       if (options.signal?.aborted) return;
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app title holds could not be checked',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app title holds could not be checked', error);
     }).finally(() => { this.#holdCheck = undefined; });
     return this.#holdCheck;
   }
@@ -1122,11 +1078,7 @@ export class HouseholdRequests {
       await this.#joins.applyTitleHolds(signal ? { signal } : {});
     } catch (error) {
       if (signal?.aborted) return;
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app title holds could not be applied',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app title holds could not be applied', error);
     }
   }
 
@@ -1145,11 +1097,7 @@ export class HouseholdRequests {
         if (!await this.#seerr.requestState(requestId)) gone.push(requestId);
       } catch (error) {
         if (signal?.aborted) break;
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app withdrawal refresh failed',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app withdrawal refresh failed', error);
       }
     }
     if (gone.length === 0) return;
@@ -1187,11 +1135,7 @@ export class HouseholdRequests {
         }
       } catch (error) {
         if (signal?.aborted) return;
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app record refresh failed',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app record refresh failed', error);
       }
     }
   }
@@ -1218,11 +1162,7 @@ export class HouseholdRequests {
         else await this.#recover(id, intent);
       } catch (error) {
         if (signal?.aborted) return;
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app request intent could not be reconciled',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app request intent could not be reconciled', error);
       }
     }
   }
@@ -1334,11 +1274,7 @@ export class HouseholdRequests {
       const title = await this.#seerr.titleRequests(intent.mediaType, intent.tmdbId);
       settled = await this.#settle(intent.mediaType, intent.tmdbId, intent.seasons, title ?? { names: [], requests: [] });
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not settle a request it made',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not settle a request it made', error);
     }
     if (settled === undefined && this.#now() - Date.parse(intent.createdAt) < APP_SETTLE_DEADLINE_MS) return;
     const rule = settled === undefined ? 'unverified' : settled === 'absent' ? undefined : settled;
@@ -1362,11 +1298,7 @@ export class HouseholdRequests {
       await this.#joins.retryDeferredRequests(signal ? { signal } : {});
     } catch (error) {
       if (signal?.aborted) return;
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not grant deferred webhooks',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not grant deferred webhooks', error);
     }
   }
 
@@ -1520,6 +1452,12 @@ function cancellable(entry: ListedTitle): boolean {
 }
 
 /** One call's title and stamp, which all its records share. */
+/** Keep the operation and HTTP status without recording arbitrary error text. */
+function logRequestFailure(message: string, error: unknown): void {
+  const upstream = error instanceof JellyfinError || error instanceof SeerrError;
+  console.error(JSON.stringify({ level: 'error', message, ...(upstream ? { status: error.status } : {}) }));
+}
+
 function callKey(entry: { mediaType: string; tmdbId: number; createdAt: string }): string {
   return `${entry.mediaType}:${entry.tmdbId}:${entry.createdAt}`;
 }

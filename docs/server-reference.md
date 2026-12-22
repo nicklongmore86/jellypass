@@ -867,20 +867,17 @@ least one second. The exception is the rate limit, a fixed
 `429 too_many_login_attempts` after the same second, reached per client address
 (eight failures in five minutes) or per name from one address (ten in 15
 minutes). Both count whether or not the account exists and are keyed by the
-caller's address, so a `429` reveals no account and only the address that
-caused it sees it. An IPv6 address is counted by its /64, the network one client
-can take any address of, and an IPv4 address by itself. Attempts still waiting
-for Jellyfin hold a place in both limits, so sending many at once gets no more
-of them through; a sign-in that works, or one Jellyfin could not answer, gives
-its place back. Failures for a name from anywhere never lock it out: past
-five in 15 minutes its sign-ins wait longer (up to five seconds) before
-Jellyfin is asked, and the right password still signs in.
+caller's network. An IPv6 address is counted by its /64 and an IPv4 address
+by itself. In-flight attempts hold a place in both limits. A successful or
+unavailable attempt releases its place. After five failures for a name in
+15 minutes, JellyPass can wait up to five seconds before asking Jellyfin.
+Up to 16 attempts can wait per name and 256 in total. A full queue returns
+`429`. Networks with a successful administrator sign-in in the past 30 days
+skip that wait, subject to the address-based limits. A disconnect before
+Jellyfin is asked frees the place immediately.
 
-Each sign-in writes one `administrator sign-in` line to the log, with its
-`outcome` (`signed_in`, `refused`, `limited` or `unavailable`, when Jellyfin did
-not answer) and the `client` address. Only a sign-in that worked names the
-administrator: a name that did not is never logged, as people type passwords
-into that field. An address writes at most a few lines of each kind in five
+The `administrator sign-in` log records the `outcome` (`signed_in`, `refused`,
+`limited` or `unavailable`) and the `client` address. An address writes at most a few lines of each kind in five
 minutes, and all together at most 60 failures a minute; how many more there
 were is logged afterwards (`notLogged`). Without `TRUSTED_PROXIES`, `client` is
 your reverse proxy.

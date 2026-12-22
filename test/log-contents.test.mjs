@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { describe, it } from 'node:test';
+import { WebAuth } from '../dist/auth.js';
 import { JellyfinClient } from '../dist/jellyfin.js';
 import { SeerrClient } from '../dist/seerr.js';
 import { ALICE, BOB, CAROL, ITEMS, startApp, world } from './support/household-app.mjs';
@@ -87,6 +88,30 @@ describe('JellyPass\'s log', { timeout: 60_000 }, () => {
     assert.ok(logs.some((line) => line.includes('household app join')));
     assert.doesNotMatch(logs.join('\n'), people);
     assert.doesNotMatch(logs.join('\n'), new RegExp(`${ITEMS.tMovie}|grove|mill`));
+  });
+
+  it('logs request failures and administrator checks without private error text', async (t) => {
+    const app = await startApp(t, world({}), {});
+    const logs = captureLogs(t);
+    const privateText = 'Synthetic Member at https://private.example.test/media/My-film';
+    t.mock.method(app.store, 'writeAppRequests', async () => { throw new Error(privateText); });
+    assert.equal((await app.post('/jellypass/app/v1/movie/900001/get')).status, 202);
+    await app.background.settled();
+    let now = 0;
+    const auth = new WebAuth({
+      authenticateAdministrator: async () => ({ Id: 'admin-id', Name: 'Synthetic Admin' }),
+      getUser: async () => { throw new Error(privateText); },
+    }, { now: () => now, recheckIntervalMs: 1 });
+    const signIn = await auth.login('admin', 'password', '192.0.2.40');
+    now = 2;
+    assert.deepEqual(await auth.session({ headers: { cookie: `jellypass_session=${signIn.token}` } }), { status: 'unavailable' });
+    const entries = logs.map((line) => JSON.parse(line));
+    assert.ok(entries.some((entry) => entry.message === 'household app get this could not be recorded'));
+    assert.deepEqual(entries.find((entry) => entry.message === 'administrator sign-in'), {
+      level: 'info', message: 'administrator sign-in', outcome: 'signed_in', client: '192.0.2.40',
+    });
+    assert.ok(entries.some((entry) => entry.message === 'could not check an administrator session at Jellyfin'));
+    assert.ok(!logs.join('\n').includes(privateText));
   });
 
   it('counts the accounts an administrator named that Jellyfin does not have, whom only the answer lists', async (t) => {

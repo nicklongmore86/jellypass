@@ -127,7 +127,7 @@ describe('administrator sign-in limit with attempts at once', { timeout: 20_000 
 describe('administrator sign-in log', { timeout: 20_000 }, () => {
   const jellyfin = { authenticateAdministrator: async (username, password) => (password === 'right-password' ? ADMIN : null) };
 
-  it('says who signed in and from where, and that a sign-in was refused, without the name typed or any secret', async (t) => {
+  it('says when sign-in succeeds or is refused and from where, without names or secrets', async (t) => {
     const webAuth = new WebAuth(jellyfin, { loginFailureDelayMs: 0, nameDelayMaxMs: 0 });
     let token;
     const { text, entries } = await logged(t, async () => {
@@ -135,7 +135,7 @@ describe('administrator sign-in log', { timeout: 20_000 }, () => {
       await webAuth.login('hunter2-typed-as-a-name', 'wrong-password', '203.0.113.10');
     });
     assert.deepEqual(entries, [
-      { level: 'info', message: 'administrator sign-in', outcome: 'signed_in', client: '203.0.113.9', username: 'Admin' },
+      { level: 'info', message: 'administrator sign-in', outcome: 'signed_in', client: '203.0.113.9' },
       { level: 'warn', message: 'administrator sign-in', outcome: 'refused', client: '203.0.113.10' },
     ]);
     for (const secret of [token, 'right-password', 'wrong-password', 'hunter2']) assert.ok(!text.includes(secret), secret);
