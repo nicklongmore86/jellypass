@@ -86,6 +86,24 @@ describe('a new Jellyfin account', { timeout: 60_000 }, () => {
     assert.deepEqual(app.jellyfin.requests.slice(before).map((request) => request.pathname).filter((path) => path !== '/Users'), ['/Users/AuthenticateByName']);
   });
 
+  it('restores applied Kids limits while protecting a member’s first household sign-in', async (t) => {
+    const { app, users } = await appWithGrants(t, { kids: true, app: true });
+    users[LATE] = newAccount();
+    await app.store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN, LATE] });
+    await app.store.setHouseholdKids('grove', { profileIds: [LATE], enabled: true }, { kind: 'root' });
+    await app.store.setKidsPolicy(LATE, {
+      householdId: 'grove', appliedRevision: 1, appliedAt: new Date().toISOString(),
+      applied: { MaxParentalRating: 10, EnableAllFolders: false, EnabledFolders: ['shared'] },
+      baseline: { EnableAllFolders: true },
+    });
+    assert.equal((await signIn(app, 'Late', 'late-pass')).status, 200);
+    assert.deepEqual(blocked(users[LATE]), THEIRS);
+    assert.equal(users[LATE].Policy.MaxParentalRating, 10);
+    assert.equal(users[LATE].Policy.EnableAllFolders, false);
+    assert.equal(users[LATE].Policy.MaxActiveSessions, 3);
+    assert.equal(policyWrites(app, LATE), 1);
+  });
+
   it('is not signed in while it cannot be blocked: its token is ended', async (t) => {
     const { app, users } = await appWithGrants(t);
     users[LATE] = newAccount();

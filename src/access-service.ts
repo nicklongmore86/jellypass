@@ -656,12 +656,13 @@ export class AccessService {
    * are not blocked from yet, one policy change each: an account JellyPass has not met before would otherwise see those
    * titles until each is reconciled. Only within #exclusive, as a policy is written whole.
    */
-  async #blockUnseen(users: JellyfinUser[], options: { joining?: string; signal?: AbortSignal } = {}): Promise<void> {
+  async #blockUnseen(users: JellyfinUser[], options: { joining?: string; signal?: AbortSignal; repairKids?: boolean } = {}): Promise<void> {
     for (const user of users) {
       const blockedTags = this.#blockedTags(user, options.joining);
-      if (blockedTags) {
+      const kids = options.repairKids ? this.#kidsPolicyCorrection(user) : undefined;
+      if (blockedTags || kids) {
         throwIfAborted(options.signal);
-        await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: blockedTags });
+        await this.#jellyfin.updatePolicy(user.Id, { ...(kids ?? user.Policy), ...(blockedTags ? { BlockedTags: blockedTags } : {}) });
         this.#metrics.increment('jfa_policy_updates_total');
       }
       this.#met.add(normalizedIdKey(user.Id));
@@ -680,8 +681,30 @@ export class AccessService {
   public async protectMember(listed: { Id: string }): Promise<void> {
     // As they were before the member is read again: whatever was applied by then is in the policy read.
     const grants = this.#store.list();
-    if (this.#isSettled(listed as JellyfinUser, grants) || this.#isSettled(await this.#jellyfin.getUser(listed.Id), grants)) return;
-    await this.#exclusive(async () => this.#blockUnseen([await this.#jellyfin.getUser(listed.Id)]));
+    if (!this.#activeKidsPolicy(listed.Id) && this.#isSettled(listed as JellyfinUser, grants)) return;
+    const current = await this.#jellyfin.getUser(listed.Id);
+    if (this.#isSettled(current, grants) && !this.#kidsPolicyCorrection(current)) return;
+    await this.#exclusive(async () => this.#blockUnseen([await this.#jellyfin.getUser(listed.Id)], { repairKids: true }));
+  }
+
+  #activeKidsPolicy(userId: string): KidsProfilePolicyState | undefined {
+    const key = normalizedIdKey(userId);
+    const saved = Object.entries(this.#store.getKidsPolicies()).find(([id]) => normalizedIdKey(id) === key)?.[1];
+    if (!saved?.appliedRevision) return undefined;
+    const kids = this.#store.getHouseholdKids(saved.householdId);
+    return kids?.enabled && kids.profileIds.some((id) => normalizedIdKey(id) === key) ? saved : undefined;
+  }
+
+  /** Preserve both the applied Kids limits and stricter settings already present in Jellyfin. */
+  #kidsPolicyCorrection(user: JellyfinUser) {
+    if (user.Policy?.IsAdministrator) return undefined;
+    const saved = this.#activeKidsPolicy(user.Id);
+    if (!saved) return undefined;
+    this.#refuseKidsPolicy(user.Policy);
+    const current = snapshot(user.Policy);
+    if (!validateManaged(current)) throw new Error('invalid Kids policy data from Jellyfin');
+    const { corrected, loose } = this.#correctKidsDrift(current, saved.applied);
+    return loose.length ? mergeManaged(user.Policy, corrected) : undefined;
   }
 
   /**
