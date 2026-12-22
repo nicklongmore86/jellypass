@@ -178,3 +178,50 @@ describe('administrator sign-in log', { timeout: 20_000 }, () => {
     assert.equal(left.notLogged + entries.filter((entry) => entry.outcome === 'refused').length, 501);
   });
 });
+
+describe('administrator sign-in waiting places', { timeout: 5000 }, () => {
+  it('releases a cancelled wait without asking Jellyfin or counting a refusal', async () => {
+    let calls = 0;
+    const auth = new WebAuth({ authenticateAdministrator: async () => { calls += 1; return null; } },
+      { loginFailureDelayMs: 0, nameDelayStepMs: 25, nameDelayMaxMs: 25 });
+    for (let index = 0; index < 5; index += 1) await auth.login('Admin', 'wrong', '203.0.113.9');
+    for (let index = 0; index < 9; index += 1) {
+      const gone = new AbortController();
+      const attempt = auth.login('Admin', 'right', '198.51.100.1', gone.signal);
+      gone.abort();
+      assert.equal(await attempt, null);
+    }
+    assert.equal(calls, 5);
+  });
+
+  it('sends a returning administrator directly to Jellyfin from a recently successful network', async () => {
+    let calls = 0;
+    const auth = new WebAuth({
+      authenticateAdministrator: async (_name, password) => {
+        calls += 1;
+        return password === 'right' ? ADMIN : null;
+      },
+    }, { loginFailureDelayMs: 0, nameDelayStepMs: 25, nameDelayMaxMs: 25 });
+    await auth.login('Admin', 'right', '198.51.100.1');
+    for (let index = 0; index < 5; index += 1) await auth.login('Admin', 'wrong', '203.0.113.9');
+    const returning = auth.login('Admin', 'right', '198.51.100.1');
+    const immediateCalls = calls;
+    assert.equal((await returning).username, 'Admin');
+    assert.equal(immediateCalls, 7);
+  });
+
+  it('retains an in-flight reservation when a client leaves', async () => {
+    const jellyfin = heldJellyfin();
+    const auth = new WebAuth(jellyfin, { loginFailureDelayMs: 0, nameDelayMaxMs: 0 });
+    const gone = new AbortController();
+    const attempts = Array.from({ length: 8 }, () => auth.login('Admin', 'right', '198.51.100.1', gone.signal));
+    gone.abort();
+    assert.equal(jellyfin.calls, 8);
+    try {
+      await assert.rejects(auth.login('Admin', 'right', '198.51.100.1'), LIMITED);
+    } finally {
+      jellyfin.release();
+      await Promise.all(attempts);
+    }
+  });
+});

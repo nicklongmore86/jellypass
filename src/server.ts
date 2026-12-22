@@ -295,15 +295,24 @@ export function makeServers(
         } catch {
           body = {};
         }
+        if (response.destroyed) return;
+        const gone = new AbortController();
+        const onClose = () => gone.abort();
+        response.once('close', onClose);
         let login: { token: string; username: string } | null;
         try {
-          login = await webAuth.login(body.username, body.password, clientNetwork(clientIp.resolve(request.socket.remoteAddress, request.headers['x-forwarded-for'])));
+          const network = clientNetwork(clientIp.resolve(request.socket.remoteAddress, request.headers['x-forwarded-for']));
+          login = await webAuth.login(body.username, body.password, network, gone.signal);
         } catch (error) {
+          if (response.destroyed) return;
           if (error instanceof Error && error.message === 'too_many_login_attempts') {
             return json(response, 429, { error: 'too_many_login_attempts' });
           }
           throw error;
+        } finally {
+          response.off('close', onClose);
         }
+        if (response.destroyed) return;
         if (!login) return json(response, 401, { error: 'invalid_credentials' });
         response.setHeader('Set-Cookie', sessionCookie(login.token, isSecureRequest(request)));
         return json(response, 200, { status: 'authenticated', username: login.username });
