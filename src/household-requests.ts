@@ -4,6 +4,7 @@ import { getThisEligibility, managesSeerrRequests, readBlocklist, type MediaType
 import { normalizedIdKey } from './kids-policy.js';
 import { JellyfinError, type JellyfinClient } from './jellyfin.js';
 import { SeerrError, SeerrUnmappedUserError, type SeerrClient, type SeerrMemberClient, type SeerrTitleRecord } from './seerr.js';
+import { errorMetadata } from './upstream-error.js';
 import type { BackgroundTasks } from './shutdown.js';
 import { becomesTitleHold, type GrantStore } from './store.js';
 import type { AppRequestIntent, AppRequestRecord, AppRequestStatus, AppSafetyTombstone } from './types.js';
@@ -188,7 +189,7 @@ export interface HouseholdRequestsOptions {
     serialized<T>(work: () => Promise<T>): Promise<T>;
   };
   /** Runs the branches after the answer; shutdown aborts its signal and waits for them. */
-  background: Pick<BackgroundTasks, 'run'>;
+  background: Pick<BackgroundTasks, 'run' | 'signal'>;
   /** Counts each call's eligibility (`error`: it could not be read), and each branch run; never by title. */
   record?: (result: 'accepted' | 'ineligible' | 'error') => void;
   recordBranch?: (branch: string) => void;
@@ -289,17 +290,19 @@ export class HouseholdRequests {
    * which is decided by their own calls alone (see #dailyCalls): never by the title asked for, or anyone else's.
    */
   public async submit(input: GetThisInput): Promise<void> {
+    if (this.#background.signal.aborted) throw new GetThisRefusedError();
     const acceptedAt = performance.now();
     const epoch = this.#store.householdEpoch(input.householdId);
     // Counted and reserved with nothing awaited in between, so calls sent at once cannot pass the limit together.
     const now = this.#now();
     const calls = this.#dailyCalls(input.callerId, now);
+    const leave = this.#store.beginAppRequest(input.householdId, input.callerId);
+    if (!leave) return void this.#record('ineligible');
     if (calls.length >= this.#dailyLimit) {
+      leave();
       const next = calls[calls.length - this.#dailyLimit] as number;
       throw new GetThisDailyLimitError(this.#dailyLimit, Math.min(GET_THIS_DAY_MS / 1000, Math.max(1, Math.ceil((next + GET_THIS_DAY_MS - now) / 1000))));
     }
-    const leave = this.#store.beginAppRequest(input.householdId, input.callerId);
-    if (!leave) return;
     const reservation: Reservation = { callerId: normalizedIdKey(input.callerId), at: now };
     this.#reserved.add(reservation);
     const finish = () => {
@@ -1455,7 +1458,7 @@ function cancellable(entry: ListedTitle): boolean {
 /** Keep the operation and HTTP status without recording arbitrary error text. */
 function logRequestFailure(message: string, error: unknown): void {
   const upstream = error instanceof JellyfinError || error instanceof SeerrError;
-  console.error(JSON.stringify({ level: 'error', message, ...(upstream ? { status: error.status } : {}) }));
+  console.error(JSON.stringify({ level: 'error', message, ...(upstream ? { status: error.status } : errorMetadata(error)) }));
 }
 
 function callKey(entry: { mediaType: string; tmdbId: number; createdAt: string }): string {

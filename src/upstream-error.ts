@@ -31,6 +31,13 @@ export function loggedMessage(message: string): string {
   return message.replace(/(\buser not found: )(.+)$/s, (_match, start: string, ids: string) => `${start}${ids.split(',').length} account(s)`);
 }
 
+/** Diagnostic fields for errors whose message may contain private data. */
+export function errorMetadata(error: unknown): { name: string; code?: string | number } {
+  if (!(error instanceof Error)) return { name: 'UnknownError' };
+  const code = 'code' in error ? error.code : undefined;
+  return { name: error.name, ...(typeof code === 'string' || typeof code === 'number' ? { code } : {}) };
+}
+
 async function readStart(response: Response): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) return '';

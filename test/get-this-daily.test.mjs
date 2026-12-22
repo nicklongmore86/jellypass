@@ -201,6 +201,22 @@ describe('"Get this": a member\'s daily cap', { timeout: 60_000 }, () => {
     assert.ok(app.store.listAppRequests().every(([, record]) => record.jellyfinUserId !== ANN));
   });
 
+  it('records a membership change and refuses submissions after shutdown', async (t) => {
+    const { app } = await start(t);
+    const input = {
+      callerId: BOB, householdId: 'grove', mediaType: 'movie', tmdbId: FILMS[0], seasons: [],
+      ownView: async () => assert.fail('no title read was expected'),
+    };
+    const before = app.service.renderMetrics();
+    await app.requests.submit(input);
+    const eligibleMetric = /jfa_app_get_this_total\{result="ineligible"\} 1/;
+    assert.doesNotMatch(before, eligibleMetric);
+    assert.match(app.service.renderMetrics(), eligibleMetric);
+    await app.background.stop();
+    await assert.rejects(app.requests.submit(input), { name: 'GetThisRefusedError' });
+    assert.match(app.service.renderMetrics(), eligibleMetric);
+  });
+
   it('logs the refusal without the caller or the title', async (t) => {
     const { ask, send } = await start(t, { getThisDailyLimit: 1 });
     await ask(FILMS[0]);

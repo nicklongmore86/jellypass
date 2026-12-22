@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { WebAuth } from '../dist/auth.js';
 import { JellyfinError } from '../dist/jellyfin.js';
+import { makeServers } from '../dist/server.js';
 
 const MINUTE = 60 * 1000;
 const ADMIN = { Id: 'admin-id', Name: 'Admin', Policy: { IsAdministrator: true } };
@@ -210,9 +211,10 @@ describe('administrator sign-in waiting places', { timeout: 5000 }, () => {
     assert.equal(immediateCalls, 7);
   });
 
-  it('bounds the wait for one name and admits the next caller once a place is free', async () => {
-    const auth = new WebAuth({ authenticateAdministrator: async () => null },
+  it('bounds the wait for one name while a recently successful network can still sign in', async () => {
+    const auth = new WebAuth({ authenticateAdministrator: async (_name, password) => password === 'right' ? ADMIN : null },
       { loginFailureDelayMs: 0, nameDelayStepMs: 250, nameDelayMaxMs: 250 });
+    await auth.login('Other Admin', 'right', '192.0.2.20');
     for (let index = 0; index < 5; index += 1) await auth.login('Admin', 'wrong', '203.0.113.9');
     const waiting = Array.from({ length: 16 }, (_, index) => {
       const gone = new AbortController();
@@ -220,7 +222,10 @@ describe('administrator sign-in waiting places', { timeout: 5000 }, () => {
       return { gone, attempt };
     });
     try {
-      await assert.rejects(auth.login('Admin', 'password', '192.0.2.10'), LIMITED);
+      const limited = assert.rejects(auth.login('Admin', 'password', '192.0.2.10'), LIMITED);
+      const returning = auth.login('Admin', 'right', '192.0.2.20');
+      await limited;
+      assert.equal((await returning).username, 'Admin');
       waiting[0].gone.abort();
       assert.equal(await waiting[0].attempt, null);
       const gone = new AbortController();
@@ -231,6 +236,81 @@ describe('administrator sign-in waiting places', { timeout: 5000 }, () => {
       for (const { gone } of waiting) gone.abort();
       await Promise.all(waiting.map(({ attempt }) => attempt));
     }
+  });
+
+  it('returns 429 after eight failures on a recently successful network', async (t) => {
+    let calls = 0;
+    const auth = new WebAuth({ authenticateAdministrator: async (_name, password) => {
+      calls += 1;
+      return password === 'right' ? ADMIN : null;
+    } }, { loginFailureDelayMs: 0 });
+    const service = { getHouseholdAddresses: () => ({}) };
+    const server = makeServers(service, { admin: 'synthetic-admin-token', webhook: 'synthetic-webhook-token' }, auth).admin;
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    const signIn = async (password) => {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+        body: JSON.stringify({ username: 'Admin', password }),
+      });
+      return [response.status, await response.json()];
+    };
+    assert.equal((await signIn('right'))[0], 200);
+    for (let index = 0; index < 8; index += 1) assert.equal((await signIn('wrong'))[0], 401);
+    assert.deepEqual(await signIn('right'), [429, { error: 'too_many_login_attempts' }]);
+    assert.equal(calls, 9);
+  });
+
+  it('bounds waits across all names and makes room again after a cancellation', async () => {
+    const auth = new WebAuth({ authenticateAdministrator: async () => null },
+      { loginFailureDelayMs: 0, nameDelayStepMs: 500, nameDelayMaxMs: 500 });
+    const names = Array.from({ length: 17 }, (_, index) => `Admin ${index + 1}`);
+    await Promise.all(names.flatMap((name, index) => Array.from({ length: 5 }, (_, attempt) =>
+      auth.login(name, 'wrong', `203.0.113.${index * 5 + attempt + 1}`))));
+    const waiting = names.slice(0, 16).flatMap((name, index) => Array.from({ length: 16 }, (_, place) => {
+      const gone = new AbortController();
+      const attempt = auth.login(name, 'password', `2001:db8:${index}:${place}::`, gone.signal);
+      return { gone, attempt };
+    }));
+    try {
+      await assert.rejects(auth.login(names[16], 'password', '192.0.2.10'), LIMITED);
+      waiting[0].gone.abort();
+      assert.equal(await waiting[0].attempt, null);
+      const gone = new AbortController();
+      const attempt = auth.login(names[16], 'password', '192.0.2.10', gone.signal);
+      gone.abort();
+      assert.equal(await attempt, null);
+    } finally {
+      for (const { gone } of waiting) gone.abort();
+      await Promise.all(waiting.map(({ attempt }) => attempt));
+    }
+  });
+
+  it('does not log a success or remember a network after its client leaves', async (t) => {
+    const jellyfin = heldJellyfin();
+    const auth = new WebAuth(jellyfin, { loginFailureDelayMs: 0, nameDelayStepMs: 100, nameDelayMaxMs: 100 });
+    const network = '192.0.2.20';
+    const gone = new AbortController();
+    const { entries } = await logged(t, async () => {
+      const abandoned = auth.login('Admin', 'right', network, gone.signal);
+      gone.abort();
+      jellyfin.release();
+      assert.equal(await abandoned, null);
+      for (let index = 0; index < 5; index += 1) {
+        const refusal = auth.login('Other Admin', 'wrong', '203.0.113.9');
+        jellyfin.release();
+        await refusal;
+      }
+      const other = new AbortController();
+      const next = auth.login('Other Admin', 'right', network, other.signal);
+      const callsAtStart = jellyfin.calls;
+      other.abort();
+      jellyfin.release();
+      assert.equal(await next, null);
+      assert.equal(callsAtStart, 6);
+    });
+    assert.ok(entries.every(({ outcome }) => outcome !== 'signed_in'));
   });
 
   it('retains an in-flight reservation when a client leaves', async () => {

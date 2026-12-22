@@ -94,23 +94,27 @@ describe('JellyPass\'s log', { timeout: 60_000 }, () => {
     const app = await startApp(t, world({}), {});
     const logs = captureLogs(t);
     const privateText = 'Synthetic Member at https://private.example.test/media/My-film';
-    t.mock.method(app.store, 'writeAppRequests', async () => { throw new Error(privateText); });
+    t.mock.method(app.store, 'writeAppRequests', async () => { throw Object.assign(new TypeError(privateText), { code: 'ECONNRESET' }); });
     assert.equal((await app.post('/jellypass/app/v1/movie/900001/get')).status, 202);
     await app.background.settled();
     let now = 0;
     const auth = new WebAuth({
       authenticateAdministrator: async () => ({ Id: 'admin-id', Name: 'Synthetic Admin' }),
-      getUser: async () => { throw new Error(privateText); },
+      getUser: async () => { throw Object.assign(new TypeError(privateText), { code: 'ECONNRESET' }); },
     }, { now: () => now, recheckIntervalMs: 1 });
     const signIn = await auth.login('admin', 'password', '192.0.2.40');
     now = 2;
     assert.deepEqual(await auth.session({ headers: { cookie: `jellypass_session=${signIn.token}` } }), { status: 'unavailable' });
     const entries = logs.map((line) => JSON.parse(line));
-    assert.ok(entries.some((entry) => entry.message === 'household app get this could not be recorded'));
+    assert.deepEqual(entries.find((entry) => entry.message === 'household app get this could not be recorded'), {
+      level: 'error', message: 'household app get this could not be recorded', name: 'TypeError', code: 'ECONNRESET',
+    });
     assert.deepEqual(entries.find((entry) => entry.message === 'administrator sign-in'), {
       level: 'info', message: 'administrator sign-in', outcome: 'signed_in', client: '192.0.2.40',
     });
-    assert.ok(entries.some((entry) => entry.message === 'could not check an administrator session at Jellyfin'));
+    assert.deepEqual(entries.find((entry) => entry.message === 'could not check an administrator session at Jellyfin'), {
+      level: 'warn', message: 'could not check an administrator session at Jellyfin', name: 'TypeError', code: 'ECONNRESET',
+    });
     assert.ok(!logs.join('\n').includes(privateText));
   });
 

@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JellyfinError, type JellyfinClient } from './jellyfin.js';
 import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
+import { errorMetadata } from './upstream-error.js';
 
 const SESSION_SECONDS = 12 * 60 * 60;
 const FAILURE_WINDOW_MS = 5 * 60 * 1000;
@@ -191,9 +192,9 @@ export class WebAuth {
     this.#failures.delete(clientId);
     this.#nameClientFailures.delete(nameClientKey);
     this.#nameFailures.delete(nameKey);
+    if (signal?.aborted) return null;
     this.#knownNetworks.add('admin', clientId);
     this.#log.write('signed_in', clientId);
-    if (signal?.aborted) return null;
     this.#purgeExpired();
     const now = this.#now();
     const token = randomBytes(32).toString('base64url');
@@ -254,7 +255,7 @@ export class WebAuth {
         console.warn(JSON.stringify({
           level: 'warn',
           message: 'could not check an administrator session at Jellyfin',
-          ...(error instanceof JellyfinError ? { status: error.status } : {}),
+          ...(error instanceof JellyfinError ? { status: error.status } : errorMetadata(error)),
         }));
         return;
       }

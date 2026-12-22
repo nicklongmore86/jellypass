@@ -1116,6 +1116,7 @@ export async function startApp(t, state = world(), options = {}) {
   const tasks = new BackgroundTasks();
   const running = new Set();
   const background = {
+    get signal() { return tasks.signal; },
     run(task) {
       const started = tasks.run(task);
       if (started) {
