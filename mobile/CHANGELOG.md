@@ -15,6 +15,28 @@ build.
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-23
+
+A patch release: the app now tells the household's server which device it is, so
+a household's Kids mode applies on a phone or tablet the administrator has set
+to Kids mode. It still works with **JellyPass server 3.2.0 or later** (app API
+`v1`), as 1.0.0 to 1.6.1 do; an older server ignores the extra detail and the
+app works as before. Kids mode on this phone or tablet needs **JellyPass server
+4.10.0 or later** (`apiVersion` 7); the other server requirements of each
+feature are unchanged from 1.6.1. Members update by installing the new
+TestFlight build, or the new APK over the old one.
+
+### Changed
+
+- **Kids mode follows the device.** Every call to the household now carries this
+  install's device ID once you have signed in, so a household whose
+  administrator has bound this phone or tablet to Kids mode applies it here, not
+  only on a Kids profile. The app has no Kids settings of its own: the
+  household's administrator sets them. Needs JellyPass server 4.10.0 or later.
+- The app reads the server's Kids information and its "kids restricted" answer,
+  so a Kids-mode refusal is no longer taken for an unknown error. Needs
+  JellyPass server 4.10.0 or later.
+
 ## [1.6.1] - 2026-11-24
 
 A patch release that finishes 1.6.0's wording. It works with **JellyPass server
@@ -415,7 +437,8 @@ is not supported.
 - **iPhone, iPad and Android.** Portrait on phones; iPad and Android tablets
   turn. iOS is distributed through TestFlight and Android as an APK.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/mobile-v1.6.1...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/mobile-v1.6.2...HEAD
+[1.6.2]: https://github.com/nicklongmore86/jellypass/releases/tag/mobile-v1.6.2
 [1.6.1]: https://github.com/nicklongmore86/jellypass/releases/tag/mobile-v1.6.1
 [1.6.0]: https://github.com/nicklongmore86/jellypass/releases/tag/mobile-v1.6.0
 [1.5.1]: https://github.com/nicklongmore86/jellypass/releases/tag/mobile-v1.5.1
