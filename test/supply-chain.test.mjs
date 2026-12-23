@@ -166,7 +166,10 @@ describe('the secret scan\'s reading of what was pushed', () => {
     writeFileSync(join(temp, 'gitleaks'), STAND_IN, { mode: 0o755 });
     run(temp, 'tar', '-czf', 'gitleaks.tar.gz', 'gitleaks');
     writeFileSync(join(bin, 'curl'), `#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done; cp "${temp}/gitleaks.tar.gz" "$2"\n`, { mode: 0o755 });
-    for (const name of ['sha256sum', 'shasum']) writeFileSync(join(bin, name), '#!/bin/sh\n', { mode: 0o755 });
+    // Read the checksum line so the producer cannot get SIGPIPE under pipefail.
+    for (const name of ['sha256sum', 'shasum']) {
+      writeFileSync(join(bin, name), '#!/bin/sh\ncat > /dev/null\n', { mode: 0o755 });
+    }
     run(temp, 'git', 'init', '-q', '-b', 'main', origin);
     run(origin, 'git', 'config', 'uploadpack.allowAnySHA1InWant', 'true');
     run(origin, 'git', 'config', 'receive.denyCurrentBranch', 'ignore');
