@@ -432,8 +432,9 @@ else or already in Jellyfin, so the limit says nothing about other households.
 It is counted from the household's saved requests and holds across restarts. A
 call that leaves no request (not allowed to ask, already in the library or
 asked for, refused by Seerr, an error) does not count, nor does a request that
-failed or was declined. A cancelled request still counts, so asking and
-cancelling in turn is no way round it; cancelling itself is never refused by it.
+failed or was declined. Cancelling a counted request leaves its place used.
+The cancel call itself uses no daily place and is subject to the short-window
+limits above.
 
 **All missing seasons and collections.** A series page has **Get all missing
 seasons**: one press sends the same single call as Select all then Get this,

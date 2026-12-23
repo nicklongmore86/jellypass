@@ -99,7 +99,10 @@ export interface Config {
    * GET_THIS_LIMIT_PER_IP (per client address), GET_THIS_LIMIT_PER_HOUSEHOLD, each in every GET_THIS_WINDOW_SECONDS.
    */
   getThisLimits: GetThisLimits;
-  /** GET_THIS_DAILY_LIMIT_PER_USER: the titles one member may ask for in any 24 hours (cancels do not count). */
+  /**
+   * GET_THIS_DAILY_LIMIT_PER_USER: the titles one member may ask for in any 24 hours.
+   * Cancelling a counted request leaves its place used. The cancel call itself uses no daily place.
+   */
   getThisDailyLimit: number;
 }
 

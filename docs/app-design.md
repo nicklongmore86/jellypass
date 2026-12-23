@@ -1217,8 +1217,9 @@ ends, and one log line naming that budget, `user`, `ip` or `household`, and noth
 daily limit, by default 30 calls in any 24 hours (`GET_THIS_DAILY_LIMIT_PER_USER`; the same `429` until the oldest
 counted call is a day old, logged as `daily`), counted from the member's own records by title and stamp, their
 unresolved intents and their calls still running, reserved before anything is awaited: calls that left no record, or
-whose request failed or was declined, are not counted, withdrawn and deleted ones are, so it follows only what the
-member is shown of their own requests; then the call is started as background work
+whose request failed or was declined, are not counted. Withdrawing or deleting a counted request leaves its place
+used. The cancel call itself uses no daily place and is subject to the short-window budgets. A Get this call admitted
+by both limits is started as background work
 (`BackgroundTasks`, so shutdown aborts and waits for it) and the fixed `202` is sent. Nothing about the caller's
 eligibility or the title is read before the answer, and no endpoint ever waits on that work: its headers and body are
 byte-for-byte the same whatever the title's situation and whether or not the caller is eligible. A call made once

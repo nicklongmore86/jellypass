@@ -291,7 +291,7 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `GET_THIS_LIMIT_PER_IP` | No | `60` | The same, per client address (from `TRUSTED_PROXIES`), whoever signed in: a household's devices usually share one public address. Whole number from `1` to `100000`. |
 | `GET_THIS_LIMIT_PER_HOUSEHOLD` | No | `60` | The same, per household, from any address. Whole number from `1` to `100000`. |
 | `GET_THIS_WINDOW_SECONDS` | No | `600` | The fixed window of the three "Get this" limits, in seconds; each window starts with the first call it counts. Whole number from `1` to `3600`. Other app limits (general API budgets, sign-in, TMDB) are not affected. |
-| `GET_THIS_DAILY_LIMIT_PER_USER` | No | `30` | Titles one member may ask for with "Get this" in any 24 hours (rolling, not a calendar day), across all their devices and households, on top of the limits above. One press counts one, however many seasons it asks for; each film of a collection counts one. It is counted from the saved requests, so it holds across restarts. A request that failed, was declined or was never made does not count; one the member cancelled does. A refused call answers the same `429`, with the seconds until the next one can be made. Whole number from `1` to `1000`; anything else stops startup. |
+| `GET_THIS_DAILY_LIMIT_PER_USER` | No | `30` | Titles one member may ask for with "Get this" in any 24 hours (rolling, not a calendar day), across all their devices and households, on top of the limits above. One press counts one, however many seasons it asks for; each film of a collection counts one. It is counted from the saved requests, so it holds across restarts. A request that failed, was declined or was never made does not count. Cancelling a counted request leaves its place used. The cancel call itself uses no daily place. A refused call answers the same `429`, with the seconds until the next one can be made. Whole number from `1` to `1000`; anything else stops startup. |
 | `REQUEST_BACKFILL_SINCE` | No | — | `YYYY-MM-DD` (UTC midnight) or an ISO 8601 date-time with `Z` or an offset, such as `2026-10-15T08:00:00+02:00`. Impossible dates are rejected. Requests created before it are never imported by the backfill. |
 | `REQUEST_BACKFILL_ENABLED` | No | `true` when `REQUEST_BACKFILL_SINCE` is set, otherwise `false` | Grants available Seerr requests that the webhook missed. Requires Seerr configuration and `REQUEST_BACKFILL_SINCE`. |
 | `WS_IDLE_TIMEOUT_MS` | No | `300000` | Closes a proxied household WebSocket after this many milliseconds with no bytes in either direction; `0` disables. Jellyfin drops sockets after 60 s without a client KeepAlive (clients send one every 30 s), so values at or below `60000` log a startup warning. Maximum `86400000`. |
@@ -874,9 +874,10 @@ unavailable attempt releases its place. After five failures for a name in
 Up to 16 attempts can wait per name and 256 in total. A full queue returns
 `429`. JellyPass keeps the 64 most recently successful administrator sign-in
 networks in memory. Each expires 30 days after the latest successful
-administrator sign-in from it. Restarting JellyPass clears that list. Any name from a remembered network skips the wait
-and remains subject to the address-based limits. A disconnect before Jellyfin
-is asked frees the place immediately.
+administrator sign-in from it. Restarting JellyPass clears that list. Any
+name from a remembered network skips the wait and remains subject to the
+address-based limits. A disconnect before Jellyfin is asked frees the place
+immediately.
 
 The `administrator sign-in` log records the `outcome` (`signed_in`, `refused`,
 `limited` or `unavailable`) and the `client` address. An address writes at most a few lines of each kind in five
@@ -1231,6 +1232,11 @@ site, API, metrics, health and the Seerr webhook to the admin listener
 cannot read it), takes the Seerr webhook token from the `Authorization: Bearer`
 header only, and refuses household requests on an unconfirmed Jellyfin
 version; follow the [4.0.0 upgrade steps](../CHANGELOG.md#400---2026-10-31).
+In 4.0.0, the build-from-source service in `compose.example.yaml` changed from
+`access-bridge` to `jellypass`. If upgrading from before 4.0.0, run
+`docker compose -f compose.example.yaml up --build -d --remove-orphans` once
+after updating, so the old `access-bridge` container is removed and frees port
+8787.
 Upgrading from 4.0.0 to 4.1.0 changes no setting and needs no CDN purge: it
 migrates the state file to schema 9 (4.0.0 cannot read it; the upgrade writes a
 backup first), seeds the new per-household TV switches from
@@ -1287,11 +1293,6 @@ return to 4.9.0. The server serves the updated web app and TV add-on.
 The phone and Samsung app changes require separate app releases. See the
 [4.10.0 notes](../CHANGELOG.md#4100---2026-12-22).
 
-If you build from source with `compose.example.yaml`, its service is now named
-`jellypass` instead of `access-bridge`: run
-`docker compose -f compose.example.yaml up --build -d --remove-orphans` once
-after updating, so the old `access-bridge` container is removed and frees port
-8787.
 Request cancelling keeps the state file at schema v7, adding `appWithdrawals`
 and a `withdrawn` mark on cancelled records. Before rolling back to 3.4.0 or
 earlier, `GET /v1/app/outstanding` must show no `withdrawals` either: those

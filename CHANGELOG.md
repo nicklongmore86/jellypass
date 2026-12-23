@@ -56,7 +56,8 @@ A rollback does not undo an operation that already forgot a person.
 
 - **Get this** allows each member 30 titles in a rolling 24-hour period by
   default. Set `GET_THIS_DAILY_LIMIT_PER_USER` to change it. The apps receive
-  the time until another request can be submitted.
+  the time until another request can be submitted. Cancelling a counted
+  request leaves its place used. The cancel call itself uses no daily place.
 - Kids profiles see their own requests. With Discover disabled for Kids
   mode, title pages and collections show only titles visible to the profile
   in Jellyfin. Updated clients send their device IDs so Kids mode applies on
