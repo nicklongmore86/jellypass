@@ -164,12 +164,31 @@ describe('a movie page', () => {
     expect(gateway.routes().filter((route) => route === `GET ${API}/movie/7`)).toHaveLength(2);
   });
 
-  it('says Kids mode does not allow a page, with no Try again', async () => {
-    useHousehold({ override: (call) => (call.route === `GET ${API}/movie/7` ? answer(403, { error: 'kids_restricted' }) : undefined) });
-    await open('/home/movie/7');
+  it.each([
+    ['a film', '/home/movie/7', `GET ${API}/movie/7`, 'Film 7'],
+    ['a season', '/home/tv/9/season/2', `GET ${API}/tv/9/season/2`, 'Season 2'],
+  ])('says Kids mode does not allow %s, offers Check again (not Try again), and a lifted restriction shows the page', async (_what, path, route, heading) => {
+    let restricted = true;
+    useHousehold({ seasons: { '9:2': seasonAnswer(9, 2, 'get_this') }, override: (call) => (call.route === route && restricted ? answer(403, { error: 'kids_restricted' }) : undefined) });
+    await open(path);
     expect(shows('Not available in Kids mode')).toBe(true);
     expect(shows("Kids mode doesn't allow this here.")).toBe(true);
     expect(screen.queryAllByRole('button', { name: 'Try again' })).toHaveLength(0);
+    await wait(60_000);
+    expect(gateway.routes().filter((r) => r === route)).toHaveLength(1);
+    restricted = false;
+    await pressNode(buttonNamed('Check again'));
+    expect(shows('Not available in Kids mode')).toBe(false);
+    expect(headings().some((h) => h.startsWith(heading))).toBe(true);
+    expect(gateway.routes().filter((r) => r === route)).toHaveLength(2);
+  });
+
+  it('keeps Check again while Kids mode still refuses', async () => {
+    useHousehold({ override: (call) => (call.route === `GET ${API}/movie/7` ? answer(403, { error: 'kids_restricted' }) : undefined) });
+    await open('/home/movie/7');
+    await pressNode(buttonNamed('Check again'));
+    expect(shows('Not available in Kids mode')).toBe(true);
+    expect(buttonNamed('Check again').props.accessibilityState?.disabled).not.toBe(true);
   });
 
   it('makes no call for an address that names no title', async () => {

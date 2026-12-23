@@ -54,6 +54,8 @@ export function errorText(kind: ApiErrorKind): ErrorText {
 }
 
 export const RETRY_TEXT = 'Try again';
+/** The same action where the failure is Kids mode: trying again won't help by itself, but the restriction may have been lifted. */
+export const CHECK_AGAIN_TEXT = 'Check again';
 export const EMPTY_ROW_TEXT = 'Nothing to show here right now.';
 
 /** Home's filter: everything, only films, or only series. */

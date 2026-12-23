@@ -393,6 +393,18 @@ describe('failures', () => {
     expect(shows("Can't load this right now")).toBe(false);
   });
 
+  it('says Kids mode does not allow a row, offers Check again, and shows the row once it is allowed', async () => {
+    let restricted = true;
+    useHousehold((call) => (call.route === `GET ${API}/discover/popular-tv` && restricted ? answer(403, { error: 'kids_restricted' }) : undefined));
+    await start();
+    expect(shows('Not available in Kids mode')).toBe(true);
+    expect(screen.queryAllByRole('button', { name: 'Try again' })).toHaveLength(0);
+    restricted = false;
+    await pressNode(buttonNamed('Check again'));
+    expect(shows('popular-tv 1')).toBe(true);
+    expect(shows('Not available in Kids mode')).toBe(false);
+  });
+
   it('give a lazy row its own failure and Try again', async () => {
     let fail = true;
     useHousehold((call) => (call.route === `GET ${API}/discover/network/213/all` && fail ? answer(502, { error: 'unavailable' }) : undefined));

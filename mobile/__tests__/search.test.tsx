@@ -233,14 +233,19 @@ describe('failures', () => {
     expect(shows(title)).toBe(false);
   });
 
-  it('says Kids mode does not allow search, with no Try again', async () => {
-    serveHousehold({ search: () => answer(403, { error: 'kids_restricted' }) });
+  it('says Kids mode does not allow search, offers Check again (not Try again), and searches again once it is allowed', async () => {
+    let restricted = true;
+    serveHousehold({ search: (q, page) => (restricted ? answer(403, { error: 'kids_restricted' }) : answer(200, searchAnswer(q, page))) });
     await openSearch();
     await typeQuery('dune');
     await submitQuery();
     expect(shows('Not available in Kids mode')).toBe(true);
     expect(shows("Kids mode doesn't allow this here.")).toBe(true);
     expect(screen.queryAllByRole('button', { name: 'Try again' })).toHaveLength(0);
+    restricted = false;
+    await pressNode(buttonNamed('Check again'));
+    expect(resultNames()).toHaveLength(20);
+    expect(shows('Not available in Kids mode')).toBe(false);
   });
 
   it('keeps the results when Load more fails, and Try again asks for that page alone', async () => {

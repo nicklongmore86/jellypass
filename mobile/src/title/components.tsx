@@ -11,7 +11,7 @@ import { ActivityIndicator, Linking, Pressable, StyleSheet, Text, View } from 'r
 import type { HouseholdState, Movie, Series } from '../api/types';
 import { safeImageUrl } from '../api/urls';
 import { backdropUri, StatusChip, TmdbImage } from '../home/components';
-import { ERROR_TEXT, RETRY_TEXT, ratingLabel, ratingText, REQUEST_LABELS, stateLabel, type ErrorText } from '../home/text';
+import { CHECK_AGAIN_TEXT, ERROR_TEXT, RETRY_TEXT, ratingLabel, ratingText, REQUEST_LABELS, stateLabel, type ErrorText } from '../home/text';
 import { Icon } from '../icons';
 import { colors, layout, radii, spacing, typography } from '../theme';
 import { Button } from '../ui';
@@ -285,7 +285,7 @@ export function DetailSkeleton() {
   );
 }
 
-/** The page could not be read: the fixed words for the kind of failure, and Try again (not for Not found or Kids mode). */
+/** The page could not be read: the fixed words for the kind of failure, and Try again (not for Not found; "Check again" for Kids mode, which may have been lifted). */
 export function DetailFailure({ error, onRetry }: { error: ErrorText; onRetry: () => void }) {
   const text = ERROR_TEXT[error];
   return (
@@ -294,7 +294,7 @@ export function DetailFailure({ error, onRetry }: { error: ErrorText; onRetry: (
         {text.title}
       </Text>
       <Text style={styles.noticeBody}>{text.body}</Text>
-      {error === 'not_found' || error === 'kids_restricted' ? null : <Button label={RETRY_TEXT} onPress={onRetry} secondary />}
+      {error === 'not_found' ? null : <Button label={error === 'kids_restricted' ? CHECK_AGAIN_TEXT : RETRY_TEXT} onPress={onRetry} secondary />}
     </View>
   );
 }

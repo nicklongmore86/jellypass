@@ -47,11 +47,14 @@ function whose(call: Call): string {
 }
 
 let gateway: ReturnType<typeof listGateway>;
+/** A sign-in's token whose Discover calls Kids mode refuses, as a kids profile or a device set up for kids would be. */
+let kidsToken: string | undefined;
 
 beforeEach(() => {
   store.__items.clear();
   keepSession(TOKEN, ORIGIN);
   signIns = new Map([[TOKEN, 'ana1']]);
+  kidsToken = undefined;
   gateway = listGateway(
     (list, page, call) => {
       const own = listPage(list, page);
@@ -59,6 +62,7 @@ beforeEach(() => {
     },
     {
       override: (call) => {
+        if (kidsToken && call.route.startsWith(`GET ${API}/discover/`) && call.init.headers.Authorization?.includes(`Token="${kidsToken}"`)) return answer(403, { error: 'kids_restricted' });
         if (call.route === 'GET /Users/Public') return answer(200, MEMBERS);
         if (call.route === 'POST /Sessions/Logout') return answer(204);
         if (call.route !== 'POST /Users/AuthenticateByName') return undefined;
@@ -186,5 +190,21 @@ describe("a Home row's handoff", () => {
     expect(app.getPathname()).toBe('/home/list/trending');
     expect(calls()).toEqual([`${ORIGIN}/discover/trending`]);
     expect(named('household ana1')).toHaveLength(20);
+  });
+});
+
+describe("Kids mode's refusal", () => {
+  it("is not shown to another profile that signs in after it: Home starts clean and asks for itself", async () => {
+    kidsToken = TOKEN;
+    await start();
+    expect(screen.queryAllByText('Not available in Kids mode').length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole('button', { name: 'Check again' }).length).toBeGreaterThan(0);
+    await openTab('Account');
+    await press('Sign out');
+    await settle();
+    await signInAs('Cara Diaz');
+    expect(screen.queryAllByText('Not available in Kids mode')).toHaveLength(0);
+    expect(screen.queryAllByRole('button', { name: 'Check again' })).toHaveLength(0);
+    expect(screen.queryAllByText(/^household cara1 /).length).toBeGreaterThan(0);
   });
 });

@@ -39,9 +39,10 @@ TestFlight build, or the new APK over the old one.
 - **A refusal by Kids mode says so.** Where Kids mode doesn't allow something,
   Request says "Kids mode doesn't allow requests here.", and a page, search or
   list says "Not available in Kids mode" with "Kids mode doesn't allow this here."
-  and no Try again, as trying again won't change it. It was "We couldn't send
-  that just now. Try again in a moment." and "Can't load this right now". Needs
-  JellyPass server 4.7.0 or later.
+  and a Check again button instead of Try again, as trying again alone won't
+  change it but the household may since have lifted the restriction. It was
+  "We couldn't send that just now. Try again in a moment." and "Can't load this
+  right now". Needs JellyPass server 4.7.0 or later.
 - **A long wait says how long.** When Request or Cancel is refused for too many
   tries, the wait is now in whole hours past two hours ("Too many tries. Try
   again in 5 hours.") and up to a day, as in the web app, where the app used to
