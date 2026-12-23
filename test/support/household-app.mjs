@@ -901,6 +901,10 @@ export async function createFakeJellyfinForApp(state) {
       if (state.failAdminUsers) return send(response, 500, { message: 'canary failure' });
       return send(response, 200, Object.entries(state.jellyfinUsers).map(([Id, user]) => ({ Id, Name: user.Name, Policy: user.Policy })));
     }
+    // `state.adminSessionsAnswer` (`{ status, body }`): Jellyfin's answer to JellyPass's own GET /Sessions, if set.
+    if (request.method === 'GET' && url.pathname === '/Sessions') return send(response, state.adminSessionsAnswer?.status ?? 200, state.adminSessionsAnswer?.body ?? state.sessions);
+    const listed = /^\/Users\/([0-9a-f]{32})$/.exec(url.pathname);
+    if (request.method === 'GET' && listed && state.jellyfinUsers[listed[1]]) return send(response, 200, { Id: listed[1], ...state.jellyfinUsers[listed[1]] });
     if (request.method === 'GET' && url.pathname === '/Items' && !parameter('userId')) {
       const types = (parameter('includeItemTypes') ?? '').split(',');
       const ids = parameter('ids')?.split(',');
@@ -959,6 +963,13 @@ export async function createFakeJellyfinForApp(state) {
       return send(response, 204);
     }
     const policy = /^\/Users\/([0-9a-f]{32})\/Policy$/.exec(url.pathname);
+    if (request.method === 'POST' && url.pathname === '/Users/New') {
+      // A new account, as Jellyfin makes one (hidden from its sign-in screen), under the ID the test gives it.
+      state.jellyfinUsers[state.createdUserId] = { Name: body.Name, Policy: { BlockedTags: [], IsHidden: true, EnableAllFolders: true } };
+      return send(response, 200, { Id: state.createdUserId, ...state.jellyfinUsers[state.createdUserId] });
+    }
+    // `state.failPolicies`: Jellyfin refuses every policy change.
+    if (request.method === 'POST' && policy && state.failPolicies) return send(response, 500, { message: 'canary failure' });
     if (request.method === 'POST' && policy && state.jellyfinUsers[policy[1]]) {
       state.jellyfinUsers[policy[1]].Policy = body;
       return send(response, 204);
@@ -1060,7 +1071,8 @@ function sees(user, item) {
  * `requests: false` to serve no "Get this", `loginFailureDelayMs` for the least time a refused household sign-in
  * takes (default 0, so tests not about it never wait), `loginTimeoutMs` for how long a sign-in waits for Jellyfin,
  * `addresses` for the address map (household → `{ origin, aliases }`), `kids` for Kids mode, and `memberWebhook` for
- * LEGACY_WEBHOOK_ON_MEMBER_PORT, `tvEnvHouseholds` for TV_ADDON_HOUSEHOLDS, `getThisLimits` for the "Get this" budgets. The member listener is at `port`, the admin listener at `adminPort`.
+ * LEGACY_WEBHOOK_ON_MEMBER_PORT, `tvEnvHouseholds` for TV_ADDON_HOUSEHOLDS, `getThisLimits` for the "Get this" budgets, `getThisDailyLimit` for a
+ * member's cap in 24 hours. The member listener is at `port`, the admin listener at `adminPort`.
  */
 export async function startApp(t, state = world(), options = {}) {
   const seerr = options.seerr ? { ...options.seerr, close: async () => undefined } : await createFakeSeerr(state);
@@ -1104,6 +1116,7 @@ export async function startApp(t, state = world(), options = {}) {
   const tasks = new BackgroundTasks();
   const running = new Set();
   const background = {
+    get signal() { return tasks.signal; },
     run(task) {
       const started = tasks.run(task);
       if (started) {
@@ -1129,6 +1142,7 @@ export async function startApp(t, state = world(), options = {}) {
     recordBranch: (branch) => service.recordGetThisBranch(branch),
     ...(options.now ? { now: options.now } : {}),
     recordDelayMs: options.recordDelayMs ?? 0,
+    ...(options.getThisDailyLimit !== undefined ? { dailyLimitPerUser: options.getThisDailyLimit } : {}),
   });
   // Kids mode (`kids: true`), managed through the admin listener's /v1/groups/{id}/kids.
   // `kids` may also be KidsAdmin's options (such as `administratorsTtlMs`).
@@ -1138,7 +1152,7 @@ export async function startApp(t, state = world(), options = {}) {
     ...(kids ? { kids } : {}),
     ...(options.trustedProxies ? { trustedProxies: options.trustedProxies } : {}),
     ...(options.memberWebhook ? { memberWebhook: true } : {}),
-    householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) },
+    householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...options.gateway, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) },
     ...(options.seerrPermissions === false ? {} : { seerrPermissions: new SeerrPermissions({ seerr: admin, users: () => service.listUsers() }) }),
     ...(options.requests === false ? {} : {
       titleHolds: requests,

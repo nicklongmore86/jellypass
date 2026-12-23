@@ -9,7 +9,7 @@ import { AdminActionLimitError, AdminSeerrError, type AdminRequests } from './ad
 import { ADMIN_APP_JS, ADMIN_FAVICON_SVG, ADMIN_HTML, ADMIN_STYLES } from './admin-ui.js';
 import { APP_PERMISSIONS_POLICY, AppAssets, NEVER_STORE } from './app-assets.js';
 import { expiredSessionCookie, hasSessionCookie, isSameOriginRequest, isSecureRequest, sessionCookie, type WebAuth } from './auth.js';
-import { ClientIpResolver } from './client-ip.js';
+import { ClientIpResolver, clientNetwork } from './client-ip.js';
 import type { LogLevel } from './config.js';
 import { HouseholdAddresses, HouseholdAddressError, normalizeEntry } from './household-addresses.js';
 import { HouseholdGateway } from './household-gateway.js';
@@ -23,6 +23,7 @@ import { SetupError, type SetupWizard } from './setup.js';
 import { SETUP_APP_JS, SETUP_HTML } from './setup-ui.js';
 import { BackgroundTasks } from './shutdown.js';
 import { TvAssets } from './tv-assets.js';
+import { loggedMessage } from './upstream-error.js';
 import { parseWebhook } from './webhook.js';
 
 const BODY_LIMIT = 64 * 1024;
@@ -62,6 +63,9 @@ export interface ServerOptions {
     logLevel?: LogLevel;
     /** The least time a refused household sign-in takes, in milliseconds (default one second). */
     loginFailureDelayMs?: number;
+    /** The first and the longest wait added to sign-ins for a name that failed often elsewhere, in milliseconds (default 250 and 5000). */
+    loginNameDelayStepMs?: number;
+    loginNameDelayMaxMs?: number;
     /** How long a household sign-in waits for Jellyfin, in milliseconds (default 15 seconds). */
     loginTimeoutMs?: number;
     /** How long a sign-out through a household host may take at Jellyfin, in milliseconds (default 15 seconds). */
@@ -162,6 +166,8 @@ export function makeServers(
         memberIds: (householdId) => service.getHouseholdMemberIds(householdId),
         isPasswordless: (userId) => service.isPasswordless(userId),
         users: () => service.listJellyfinUsers(),
+        sessions: () => service.listJellyfinSessions(),
+        protectMember: (user) => service.protectMember(user),
         ...(options.kids ? { kids: options.kids } : {}),
         ...(options.householdApp ? {
           appAssets: AppAssets.load(),
@@ -289,15 +295,24 @@ export function makeServers(
         } catch {
           body = {};
         }
+        if (response.destroyed) return;
+        const gone = new AbortController();
+        const onClose = () => gone.abort();
+        response.once('close', onClose);
         let login: { token: string; username: string } | null;
         try {
-          login = await webAuth.login(body.username, body.password, clientIp.resolve(request.socket.remoteAddress, request.headers['x-forwarded-for']));
+          const network = clientNetwork(clientIp.resolve(request.socket.remoteAddress, request.headers['x-forwarded-for']));
+          login = await webAuth.login(body.username, body.password, network, gone.signal);
         } catch (error) {
+          if (response.destroyed) return;
           if (error instanceof Error && error.message === 'too_many_login_attempts') {
             return json(response, 429, { error: 'too_many_login_attempts' });
           }
           throw error;
+        } finally {
+          response.off('close', onClose);
         }
+        if (response.destroyed) return;
         if (!login) return json(response, 401, { error: 'invalid_credentials' });
         response.setHeader('Set-Cookie', sessionCookie(login.token, isSecureRequest(request)));
         return json(response, 200, { status: 'authenticated', username: login.username });
@@ -526,6 +541,15 @@ export function makeServers(
         const user = await service.setUserPasswordless(validId(segments[2], 'userId'), body.passwordless);
         return json(response, 200, { status: 'saved', user });
       }
+      if (request.method === 'GET' && url.pathname === '/v1/people') {
+        return json(response, 200, { people: await service.listDeletedPeople() });
+      }
+      if (request.method === 'DELETE' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'people') {
+        requireJsonIfBody(request);
+        const userId = validId(segments[2], 'userId');
+        if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewForgetPerson(userId) });
+        return json(response, 200, { status: 'forgotten', result: await service.forgetPerson(userId, titlesChoice(url)) });
+      }
       if (request.method === 'GET' && url.pathname === '/v1/requests/recent') {
         return json(response, 200, { requests: await service.listRecentRequests(RECENT_REQUESTS_LIMIT) });
       }
@@ -613,10 +637,7 @@ export function makeServers(
         requireJsonIfBody(request);
         const groupId = validId(segments[2], 'groupId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewDeleteGroup(groupId) });
-        const titles = url.searchParams.get('titles');
-        if (titles !== null && titles !== 'keep' && titles !== 'release') throw new Error('titles must be keep or release');
-        const confirmation = url.searchParams.get('confirmation');
-        const result = await service.deleteGroup(groupId, { ...(titles ? { titles } : {}), ...(confirmation ? { confirmation } : {}) });
+        const result = await service.deleteGroup(groupId, titlesChoice(url));
         return json(response, 200, { status: 'deleted', result });
       }
       return json(response, 404, { error: 'not_found' });
@@ -959,12 +980,12 @@ function contained(handler: (request: IncomingMessage, socket: Duplex, head: Buf
 /** The admin API's (and the webhook's) answer to an error a handler threw; an answer already begun is cut short instead. */
 function answerError(response: ServerResponse, error: unknown): void {
   if (response.headersSent) {
-    console.error(JSON.stringify({ level: 'error', message: error instanceof Error ? error.message : 'unknown error' }));
+    console.error(JSON.stringify({ level: 'error', message: error instanceof Error ? loggedMessage(error.message) : 'unknown error' }));
     response.destroy();
     return;
   }
   if (error instanceof UserProvisioningError) {
-    console.error(JSON.stringify({ level: 'error', message: error.message, userId: error.user.id }));
+    console.error(JSON.stringify({ level: 'error', message: error.message, stage: error.stage, detail: error.cause instanceof Error ? loggedMessage(error.cause.message) : undefined }));
     return json(response, 502, {
       error: error.message,
       code: error.stage === 'household' ? 'user_created_household_assignment_failed' : 'user_created_jellyseerr_import_failed',
@@ -981,7 +1002,7 @@ function answerError(response: ServerResponse, error: unknown): void {
   if (error instanceof VersionConfirmationError) return json(response, 409, { error: error.message });
   if (error instanceof HouseholdAddressError) return json(response, error.code === 'address_conflict' ? 409 : 400, { error: error.message, code: error.code });
   const message = error instanceof Error ? error.message : 'unknown error';
-  console.error(JSON.stringify({ level: 'error', message }));
+  console.error(JSON.stringify({ level: 'error', message: loggedMessage(message) }));
   const status = message.includes('not found') ? 404 : isClientError(message) ? 400 : 502;
   return json(response, status, { error: message });
 }
@@ -1072,6 +1093,14 @@ function optionalBoolean(value: unknown, name: string): boolean {
   if (value === undefined) return false;
   if (typeof value !== 'boolean') throw new Error(`${name} must be a boolean`);
   return value;
+}
+
+/** What an administrator decided about titles that would become public, and the confirmation it was decided on. */
+function titlesChoice(url: URL): { titles?: 'keep' | 'release'; confirmation?: string } {
+  const titles = url.searchParams.get('titles');
+  if (titles !== null && titles !== 'keep' && titles !== 'release') throw new Error('titles must be keep or release');
+  const confirmation = url.searchParams.get('confirmation');
+  return { ...(titles ? { titles } : {}), ...(confirmation ? { confirmation } : {}) };
 }
 
 function validId(value: string | undefined, name: string): string {

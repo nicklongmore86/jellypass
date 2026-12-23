@@ -1,8 +1,9 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { parseTrustedProxies } from './client-ip.js';
-import { loadConfig, parseBackfillSince } from './config.js';
-import { generateSecret, mergedEnvironment, missingRequired, setInEnvironment, type SettingsChange, type SettingsStore, type StoredSettings } from './settings.js';
+import { checkTokens, loadConfig, parseBackfillSince } from './config.js';
+import { generateSecret, mergedEnvironment, missingRequired, setInEnvironment, tokenFiles, type SettingsChange, type SettingsStore, type StoredSettings } from './settings.js';
 import { isTmdbCredential, TmdbClient, TmdbError } from './tmdb.js';
+import { redirectRefusal, type UpstreamService } from './upstream-redirect.js';
 import { JELLYPASS_VERSION } from './version.js';
 
 /**
@@ -45,7 +46,9 @@ export interface SetupWizardOptions {
   /** `setup` while JellyPass waits for its first configuration, `running` once it serves. */
   mode: 'setup' | 'running';
   /** Where the admin token comes from: ADMIN_TOKEN, or the setup token file. */
-  adminTokenSource: 'environment' | 'file' | 'webhook_token';
+  adminTokenSource: 'environment' | 'file';
+  /** The admin token in use, from either; only ever compared (see finish). */
+  adminToken: string;
   /** Applies the settings: restarts JellyPass's services with them. Called after `finish` has answered. */
   apply: () => void;
   /** TMDB's API base URL (tests). */
@@ -61,6 +64,7 @@ export class SetupWizard {
   readonly #environment: Record<string, string | undefined>;
   readonly #mode: 'setup' | 'running';
   readonly #adminTokenSource: SetupWizardOptions['adminTokenSource'];
+  readonly #adminToken: string;
   readonly #apply: () => void;
   readonly #tmdbBaseUrl: string | undefined;
   readonly #now: () => number;
@@ -78,6 +82,7 @@ export class SetupWizard {
     this.#environment = options.environment;
     this.#mode = options.mode;
     this.#adminTokenSource = options.adminTokenSource;
+    this.#adminToken = options.adminToken;
     this.#apply = options.apply;
     this.#tmdbBaseUrl = options.tmdbBaseUrl;
     this.#now = options.now ?? Date.now;
@@ -201,27 +206,18 @@ export class SetupWizard {
    * while the stored key still works, it keeps that key and needs no sign-in, so a re-run never piles up keys.
    *
    * Each field the environment sets is locked on its own: with JELLYFIN_URL set the step works against that address
-   * and stores only the key; with JELLYFIN_API_KEY set it checks that key at the address given and stores only the
-   * address (no sign-in, no new key). With both set there is nothing to do.
+   * and stores only the key; with JELLYFIN_API_KEY set alone it is refused, as a key from the environment only goes to
+   * an address from the environment. With both set there is nothing to do.
    */
   public jellyfin(body: Body): Promise<Record<string, unknown>> {
     return this.#step(async () => {
       this.#refuseAllLocked('JELLYFIN_URL', 'JELLYFIN_API_KEY');
       only(body, ['url', 'username', 'password']);
+      this.#refuseKeyWithoutUrl('JELLYFIN_API_KEY', 'JELLYFIN_URL');
       const urlLocked = setInEnvironment(this.#environment, 'JELLYFIN_URL');
-      const keyLocked = setInEnvironment(this.#environment, 'JELLYFIN_API_KEY');
       const url = this.#lockedOrGiven('JELLYFIN_URL', body.url, 'Jellyfin');
       const stored = this.#settings.current;
       const version = await jellyfinVersion(url);
-      if (keyLocked) {
-        if (nonEmpty(body.username) || nonEmpty(body.password)) this.#refuseLocked('JELLYFIN_API_KEY');
-        if (!await jellyfinKeyWorks(url, this.#environment.JELLYFIN_API_KEY!.trim())) {
-          throw new SetupError(400, 'jellyfin_key_refused', 'Jellyfin at that address refused the API key set in the environment (JELLYFIN_API_KEY).');
-        }
-        await this.#settings.update(() => ({ jellyfinUrl: url }));
-        this.#log('setup: Jellyfin connected with the environment\'s API key', { url });
-        return { status: 'connected', url, version };
-      }
       if (stored?.jellyfinApiKey && (urlLocked || stored.jellyfinUrl === url) && await jellyfinKeyWorks(url, stored.jellyfinApiKey)) {
         this.#log('setup: Jellyfin API key kept', { url });
         return { status: 'kept', url, version };
@@ -244,26 +240,26 @@ export class SetupWizard {
 
   /**
    * Connects Seerr: checks the URL and that the API key is an administrator's (it can read the webhook settings). As
-   * for Jellyfin, SEERR_URL or SEERR_API_KEY set in the environment is used as it is and only the other is stored.
+   * for Jellyfin, SEERR_URL set in the environment is used as it is and only the key is stored, and SEERR_API_KEY set
+   * alone is refused.
    */
   public seerr(body: Body): Promise<Record<string, unknown>> {
     return this.#step(async () => {
       this.#refuseAllLocked('SEERR_URL', 'SEERR_API_KEY');
       only(body, ['url', 'apiKey']);
+      this.#refuseKeyWithoutUrl('SEERR_API_KEY', 'SEERR_URL');
       const urlLocked = setInEnvironment(this.#environment, 'SEERR_URL');
-      const keyLocked = setInEnvironment(this.#environment, 'SEERR_API_KEY');
       const url = this.#lockedOrGiven('SEERR_URL', body.url, 'Seerr');
       const stored = this.#settings.current;
       const given = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-      if (keyLocked && given) this.#refuseLocked('SEERR_API_KEY');
       // A re-run for the same Seerr may leave the key out: the stored one is checked again.
-      const apiKey = keyLocked ? this.#environment.SEERR_API_KEY!.trim() : given || (urlLocked || stored?.seerrUrl === url ? stored?.seerrApiKey : undefined);
+      const apiKey = given || (urlLocked || stored?.seerrUrl === url ? stored?.seerrApiKey : undefined);
       if (!apiKey || apiKey.length > 1024 || /\s/.test(apiKey)) throw new SetupError(400, 'seerr_key_required', 'Enter Seerr\'s API key (Settings → General).');
       const version = await seerrVersion(url);
       await seerrWebhookSettings(url, apiKey);
       await this.#settings.update((settings) => ({
         ...(urlLocked ? {} : { seerrUrl: url }),
-        ...(keyLocked ? {} : { seerrApiKey: apiKey }),
+        seerrApiKey: apiKey,
         // A webhook configured in another Seerr is not this one's.
         ...(!urlLocked && settings.seerrUrl !== undefined && settings.seerrUrl !== url ? { seerrWebhook: undefined } : {}),
       }));
@@ -439,10 +435,12 @@ export class SetupWizard {
       const missing = missingRequired(merged);
       if (missing.length) throw new SetupError(409, 'setup_incomplete', `Still needed: ${missing.map(describeRequired).join(', ')}.`, { missing: missing.map(describeRequired) });
       try {
-        // The setup token file stands in for ADMIN_TOKEN (index.ts reads it), so the check does not warn it is missing.
-        loadConfig(this.#adminTokenSource === 'file' && !merged.ADMIN_TOKEN?.trim() ? { ...merged, ADMIN_TOKEN: 'setup-token-file' } : merged);
+        // With the admin token in use, as index.ts starts with it, so it is checked against the webhook token too.
+        const next = mergedEnvironment(this.#environment, this.#settings.current, this.#adminToken);
+        checkTokens(next, tokenFiles(this.#environment));
+        loadConfig(next);
       } catch (error) {
-        // loadConfig's messages name settings, never their values.
+        // Their messages name settings and files, never their values.
         throw new SetupError(409, 'configuration_invalid', (error as Error).message);
       }
       // From here on every step is refused, queued ones included, so nothing changes the settings after this check.
@@ -516,6 +514,13 @@ export class SetupWizard {
     if (lockedBy(this.#environment, ...names).length === names.length) this.#refuseLocked(...names);
   }
 
+  /** Refuses a step whose key the environment sets but not its address: that key never goes to an address given here. */
+  #refuseKeyWithoutUrl(keyName: string, urlName: string): void {
+    if (setInEnvironment(this.#environment, keyName) && !setInEnvironment(this.#environment, urlName)) {
+      throw new SetupError(409, 'url_not_in_environment', `${keyName} is set in the environment, so set ${urlName} there too and restart JellyPass. A key from the environment is never sent to an address entered here.`, { variables: [urlName] });
+    }
+  }
+
   /**
    * Runs one step at a time, so two never read and write the settings together. Once `finish` has begun applying the
    * settings, every step is refused before it does anything (or, for `finish`, answers `whileApplying`).
@@ -547,10 +552,6 @@ function booleanValue(value: string | undefined): boolean | undefined {
   if (text === 'true' || text === '1') return true;
   if (text === 'false' || text === '0') return false;
   return undefined;
-}
-
-function nonEmpty(value: unknown): boolean {
-  return typeof value === 'string' ? value.length > 0 : value !== undefined && value !== null;
 }
 
 function only(body: Body, keys: string[]): void {
@@ -605,7 +606,7 @@ interface CallResult {
  * One call the wizard makes. Redirects are refused, so a key is never sent on to another address; errors name the
  * service and the HTTP status only, never what the service answered (which may echo what it was sent).
  */
-async function call(service: string, url: string, init: RequestInit, { allowFailure = false } = {}): Promise<CallResult> {
+async function call(service: UpstreamService, url: string, init: RequestInit, { allowFailure = false } = {}): Promise<CallResult> {
   let response: Response;
   try {
     response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
@@ -613,10 +614,17 @@ async function call(service: string, url: string, init: RequestInit, { allowFail
     const code = (error as { cause?: { code?: string } }).cause?.code ?? (error as Error).name;
     throw new SetupError(502, `${service.toLowerCase()}_unreachable`, `Could not reach ${service} at ${new URL(url).origin} (${code}).`);
   }
-  const text = await limitedText(service, response);
-  if (response.status >= 300 && response.status < 400) {
-    throw new SetupError(502, `${service.toLowerCase()}_redirected`, `${service} answered with a redirect. Enter the address it redirects to.`);
+  const refusal = redirectRefusal(service, response, url);
+  const otherRedirectStatus = response.status >= 300 && response.status < 400;
+  if (refusal || (otherRedirectStatus && response.headers.has('location'))) {
+    if (!refusal) void response.body?.cancel().catch(() => undefined);
+    throw new SetupError(502, `${service.toLowerCase()}_redirected`, refusal ?? `${service} answered ${response.status}.`);
   }
+  if (otherRedirectStatus) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new SetupError(502, `${service.toLowerCase()}_failed`, `${service} answered ${response.status}.`, { serviceStatus: response.status });
+  }
+  const text = await limitedText(service, response);
   if (!response.ok && !allowFailure) {
     throw new SetupError(502, `${service.toLowerCase()}_failed`, `${service} answered ${response.status}.`, { serviceStatus: response.status });
   }

@@ -310,7 +310,7 @@ in one Compose project, certificates by DNS-01 through Cloudflare
 The self-check runs from inside; these two checks run from outside and show
 that JellyPass sees each client's real address and that a client cannot choose
 its own. They use the household sign-in limit: 20 sign-in attempts from one
-client address within 5 minutes, after which that address gets
+client address (over IPv6, one /64 network) within 5 minutes, after which that address gets
 `429 {"error":"too_many_login_attempts"}` (on every household address) until
 the 5 minutes since its first attempt are up. Use two networks you control,
 such as your home connection (network A) and a phone on mobile data

@@ -9,14 +9,18 @@ import { householdRouteAllowed, parseAdditionalPluginRoutes, historicallyRefused
 import { JellyfinMessages, withoutManagedTags } from './managed-tags.js';
 import type { HouseholdAppHandler, JellyfinCaller } from './app-api.js';
 import { NEVER_STORE, type AppAssets } from './app-assets.js';
-import { ClientIpResolver, normaliseIp } from './client-ip.js';
+import { ClientIpResolver, clientNetwork, normaliseIp } from './client-ip.js';
 import { DEFAULT_WS_IDLE_TIMEOUT_MS, DEFAULT_WS_UPSTREAM_IDLE_TIMEOUT_MS, type LogLevel } from './config.js';
+import { JellyfinError } from './jellyfin.js';
 import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-response.js';
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
 import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
-import { AttemptCounter } from './rate-limit.js';
+import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
+import type { JellyfinSession } from './types.js';
+import { errorMetadata } from './upstream-error.js';
+import { redirectRefusal } from './upstream-redirect.js';
 
 const PUBLIC_USERS_PATH = '/users/public';
 const BRANDING_CONFIGURATION_PATH = '/branding/configuration';
@@ -50,6 +54,21 @@ const MAX_LOGIN_BODY_BYTES = 8 * 1024;
 const LOGIN_ATTEMPT_WINDOW_MS = 5 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 20;
 const MAX_LOGIN_CLIENTS = 10_000;
+/** Failed sign-ins for one name are counted for this long, by name and by name and client (at most this many of each). */
+const LOGIN_NAME_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_NAMES = 10_000;
+/** Failures for one name from other clients before a sign-in for it starts to wait (as for the administrator sign-in). */
+const LOGIN_NAME_FAILURES_BEFORE_DELAY = 5;
+const DEFAULT_LOGIN_NAME_DELAY_STEP_MS = 250;
+const DEFAULT_LOGIN_NAME_DELAY_MAX_MS = 5000;
+/** Most sign-ins waiting at once because their name failed often: for one name of a household, and in all. */
+const MAX_WAITING_LOGINS_PER_NAME = 16;
+const MAX_WAITING_LOGINS = 256;
+/** For how long, and how many of, the networks a household's members were seen on are known: sign-ins there never wait. */
+const KNOWN_NETWORK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_KNOWN_NETWORKS = 64;
+/** Most characters of a name kept to count it by. */
+const MAX_LOGIN_NAME_KEY = 256;
 /** Largest answer to a household sign-in read from Jellyfin, in bytes. */
 const MAX_LOGIN_RESPONSE_BYTES = 1024 * 1024;
 /** How long Jellyfin's user list, which household sign-in checks names against, is reused. */
@@ -117,8 +136,25 @@ export interface HouseholdGatewayOptions {
    * name belongs to in it. Without it every household sign-in is refused.
    */
   users?: () => Promise<Array<{ Id: string; Name: string }>>;
+  /**
+   * Makes sure a member (one of `users`) is blocked from other households' titles, before a sign-in gives them their
+   * token; one it rejects for is not signed in.
+   */
+  protectMember?: (user: { Id: string; Name: string }) => Promise<void>;
+  /**
+   * Every session Jellyfin has now, whoever's: remote control finds the session it is for in it. Without it every
+   * remote-control request is refused.
+   */
+  sessions?: () => Promise<JellyfinSession[]>;
   /** The least time a refused household sign-in takes, in milliseconds (default DEFAULT_LOGIN_FAILURE_DELAY_MS). */
   loginFailureDelayMs?: number;
+  /**
+   * The first added wait, in milliseconds, before a sign-in for a name that has failed often from other clients (default
+   * DEFAULT_LOGIN_NAME_DELAY_STEP_MS); it doubles with each further failure, up to {@link loginNameDelayMaxMs}.
+   */
+  loginNameDelayStepMs?: number;
+  /** The longest such wait, in milliseconds (default DEFAULT_LOGIN_NAME_DELAY_MAX_MS). */
+  loginNameDelayMaxMs?: number;
   /** How long a household sign-in waits for Jellyfin, in milliseconds (default DEFAULT_LOGIN_TIMEOUT_MS). */
   loginTimeoutMs?: number;
   /** How long a sign-out may take at Jellyfin in all, in milliseconds (default DEFAULT_SIGN_OUT_TIMEOUT_MS). */
@@ -183,7 +219,11 @@ export class HouseholdGateway {
   readonly #memberIds: HouseholdGatewayOptions['memberIds'];
   readonly #isPasswordless: NonNullable<HouseholdGatewayOptions['isPasswordless']>;
   readonly #users: HouseholdGatewayOptions['users'];
+  readonly #sessions: HouseholdGatewayOptions['sessions'];
+  readonly #protectMember: HouseholdGatewayOptions['protectMember'];
   readonly #loginFailureDelayMs: number;
+  readonly #loginNameDelayStepMs: number;
+  readonly #loginNameDelayMaxMs: number;
   readonly #loginTimeoutMs: number;
   readonly #signOutTimeoutMs: number;
   #loginUsers: { list: Promise<Array<{ Id: string; Name: string }>>; expires: number } | undefined;
@@ -192,6 +232,12 @@ export class HouseholdGateway {
   /** The app's verifications at Jellyfin now, with the tokens (hashes) each holds: a sign-out with one of them spoils it. */
   readonly #ownerLookups = new Set<{ tokenKeys: readonly string[]; spoiled: boolean }>();
   readonly #loginAttempts = new AttemptCounter({ windowMs: LOGIN_ATTEMPT_WINDOW_MS, maxKeys: MAX_LOGIN_CLIENTS });
+  /** Failed sign-ins by household and name, and by those and the client: what one has of the other's are its own mistypes. */
+  readonly #loginNameFailures = new AttemptCounter({ windowMs: LOGIN_NAME_WINDOW_MS, maxKeys: MAX_LOGIN_NAMES });
+  readonly #loginNameClientFailures = new AttemptCounter({ windowMs: LOGIN_NAME_WINDOW_MS, maxKeys: MAX_LOGIN_NAMES });
+  readonly #waitingLogins = new WaitingPlaces({ perKey: MAX_WAITING_LOGINS_PER_NAME, total: MAX_WAITING_LOGINS });
+  /** Where each household's members signed in or used a token on its address. Not kept over a restart: use refills it. */
+  readonly #knownNetworks = new KnownNetworks({ perHousehold: MAX_KNOWN_NETWORKS, ttlMs: KNOWN_NETWORK_TTL_MS });
   readonly #app: HouseholdGatewayOptions['app'];
   readonly #appAssets: HouseholdGatewayOptions['appAssets'];
   readonly #tvAddon: HouseholdGatewayOptions['tvAddon'];
@@ -213,7 +259,11 @@ export class HouseholdGateway {
     this.#memberIds = options.memberIds;
     this.#isPasswordless = options.isPasswordless ?? (() => false);
     this.#users = options.users;
+    this.#sessions = options.sessions;
+    this.#protectMember = options.protectMember;
     this.#loginFailureDelayMs = options.loginFailureDelayMs ?? DEFAULT_LOGIN_FAILURE_DELAY_MS;
+    this.#loginNameDelayStepMs = options.loginNameDelayStepMs ?? DEFAULT_LOGIN_NAME_DELAY_STEP_MS;
+    this.#loginNameDelayMaxMs = options.loginNameDelayMaxMs ?? DEFAULT_LOGIN_NAME_DELAY_MAX_MS;
     this.#loginTimeoutMs = options.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
     this.#signOutTimeoutMs = options.signOutTimeoutMs ?? DEFAULT_SIGN_OUT_TIMEOUT_MS;
     this.#webSocketIdleTimeoutMs = options.webSocketIdleTimeoutMs ?? DEFAULT_WS_IDLE_TIMEOUT_MS;
@@ -267,18 +317,20 @@ export class HouseholdGateway {
     if (TOKEN_CHECKED_KINDS.has(decision.kind)) {
       // A token works on a household host only for that household's members: anyone else's, and one Jellyfin does not
       // know, get the same fixed answer, so it tells nothing about the token.
+      const credentials = this.#credentials(request, requestUrl);
       let member: boolean;
       try {
-        member = await this.#tokenIsMember(this.#credentials(request, requestUrl), memberIds);
+        member = await this.#tokenIsMember(credentials, memberIds);
       } catch {
         writeJson(response, 502, { error: 'jellyfin_unavailable' });
         return;
       }
       if (!member) {
-        if (scope.deviceBound) await this.#countKidsRefusal(this.#credentials(request, requestUrl), householdMemberIds, 'token');
+        if (scope.deviceBound) await this.#countKidsRefusal(credentials, householdMemberIds, 'token');
         writeJson(response, 401, NOT_A_MEMBER);
         return;
       }
+      if (carriesToken(credentials)) this.#knownNetworks.add(householdId, clientNetwork(this.#clientAddress(request)));
     }
     switch (decision.kind) {
       case 'app':
@@ -321,7 +373,7 @@ export class HouseholdGateway {
         await this.#proxySignOut(request, response, requestUrl, householdId, [...householdMemberIds], this.#app as HouseholdAppHandler);
         return;
       case 'signIn':
-        await this.#proxyHouseholdLogin(request, response, memberIds, scope);
+        await this.#proxyHouseholdLogin(request, response, householdId, memberIds, scope);
         return;
       case 'signInById':
         await this.#refuseSignInById(request, response);
@@ -331,10 +383,20 @@ export class HouseholdGateway {
         return;
       case 'userList':
       case 'syncPlayJoin':
+      case 'remoteControl':
       case 'caller':
+        // Which sessions there are is only told to a member: a request without any token is refused as a non-member's.
+        if (decision.kind === 'remoteControl' && !carriesToken(this.#credentials(request, requestUrl))) {
+          writeJson(response, 401, NOT_A_MEMBER);
+          return;
+        }
         try {
           const checked = decision.kind === 'caller' || decision.userIds.length > 0;
           if (checked && !await this.#callerMay(request, requestUrl, memberIds, decision.userIds, decision.kind === 'caller' ? decision.itemIds : [])) {
+            writeJson(response, 404, { error: 'item_not_found' });
+            return;
+          }
+          if (decision.kind === 'remoteControl' && !await this.#householdSessions(decision.sessionIds, memberIds)) {
             writeJson(response, 404, { error: 'item_not_found' });
             return;
           }
@@ -429,7 +491,11 @@ export class HouseholdGateway {
     const list = method === 'GET' ? userListOf(route) : undefined;
     if (list) return { kind: 'userList', list, userIds };
     if (method === 'POST' && route === SYNCPLAY_JOIN_ROUTE) return { kind: 'syncPlayJoin', userIds };
+    // A browser's preflight carries no credentials and acts on nothing.
+    const sessionIds = method === 'OPTIONS' ? [] : remoteSessionIds(route, query);
+    if (sessionIds.length) return { kind: 'remoteControl', userIds, sessionIds };
     const itemIds = itemScopedIds(method, route, query);
+    if (itemIds.length > MAX_LOOKED_UP_ITEMS) return { kind: 'notFound' };
     return userIds.length || itemIds.length ? { kind: 'caller', userIds, itemIds } : { kind: 'proxy' };
   }
 
@@ -690,6 +756,41 @@ export class HouseholdGateway {
   }
 
   /**
+   * How long a sign-in for a name waits before it is looked up: nothing until the name has failed often from other
+   * clients, then twice as long with each further failure, up to #loginNameDelayMaxMs. A client's own failures (a
+   * household's mistypes, which its own allowance bounds) never slow it down. Nor does anything where a member of the
+   * household was seen lately (#knownNetworks), so guessing a member's password from many addresses, which can take every
+   * place to wait (#waitingLogins), neither slows them down at home nor locks them out there.
+   */
+  #loginNameDelayMs(nameKey: string, nameClientKey: string): number {
+    const failures = this.#loginNameFailures.attempts(nameKey) - this.#loginNameClientFailures.attempts(nameClientKey);
+    if (failures < LOGIN_NAME_FAILURES_BEFORE_DELAY) return 0;
+    return Math.min(this.#loginNameDelayMaxMs, this.#loginNameDelayStepMs * 2 ** Math.min(failures - LOGIN_NAME_FAILURES_BEFORE_DELAY, 30));
+  }
+
+  /**
+   * Waits `ms` in one of the name's places (see #waitingLogins), given back when the wait ends or the client leaves:
+   * `waited`, `full` when there was no place, or `left`. Nothing is asked of Jellyfin meanwhile.
+   */
+  async #waitToSignIn(response: ServerResponse, nameKey: string, ms: number): Promise<'waited' | 'full' | 'left'> {
+    if (response.destroyed) return 'left';
+    const leave = this.#waitingLogins.take(nameKey);
+    if (!leave) return 'full';
+    const gone = new AbortController();
+    const onClose = () => gone.abort();
+    response.once('close', onClose);
+    try {
+      await delay(ms, undefined, { signal: gone.signal });
+      return 'waited';
+    } catch {
+      return 'left';
+    } finally {
+      response.off('close', onClose);
+      leave();
+    }
+  }
+
+  /**
    * The household app API. Identity comes only from Jellyfin, through the same GET /Users/Me check as "Add to my
    * library" and protected media; Jellyfin reads made for the app use the caller's own credentials, so Jellyfin applies
    * the caller's own access. The app decides everything else.
@@ -750,18 +851,23 @@ export class HouseholdGateway {
    *   (a member's sign-in that Jellyfin fails to answer reads the list afresh, as a name not found in a reused one does);
    * - invalid_credentials, for everything else: a name that is no member's, and any answer Jellyfin gives a member but
    *   success, whatever its status.
+   *
+   * A name that has failed often from other clients waits first (see #loginNameDelayMs), a member's or not, on top of
+   * that least time, so the wait tells nothing either. When too many wait already, it is refused at once, uncounted for
+   * the name (429, again a member's or not); a client that leaves while it waits is not signed in at all.
    */
-  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, memberIds: string[], scope: KidsScope): Promise<void> {
-    if (!this.#allowLoginAttempt(this.#clientAddress(request))) {
+  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, householdId: string, memberIds: string[], scope: KidsScope): Promise<void> {
+    const client = clientNetwork(this.#clientAddress(request));
+    if (!this.#allowLoginAttempt(client)) {
       writeJson(response, 429, { error: 'too_many_login_attempts' });
       return;
     }
     const started = performance.now();
+    let nameDelay = 0;
     const fail = async (status: number, error: string) => {
-      await atLeastSince(started, this.#loginFailureDelayMs);
+      await atLeastSince(started, nameDelay + this.#loginFailureDelayMs);
       writeJson(response, status, { error });
     };
-    const refuse = () => fail(401, 'invalid_credentials');
     const unavailable = () => fail(502, 'jellyfin_unavailable');
     let credentials: { Username: string; Pw: string } | undefined;
     try {
@@ -770,6 +876,22 @@ export class HouseholdGateway {
       credentials = undefined;
     }
     if (!credentials || !hasLoginClient(request.headers)) return fail(400, 'invalid_request');
+    const nameKey = `${householdId}\u0000${credentials.Username.toLowerCase().slice(0, MAX_LOGIN_NAME_KEY)}`;
+    const nameClientKey = `${client}\u0000${nameKey}`;
+    const refuse = () => {
+      this.#loginNameFailures.increment(nameKey);
+      this.#loginNameClientFailures.increment(nameClientKey);
+      return fail(401, 'invalid_credentials');
+    };
+    nameDelay = this.#knownNetworks.has(householdId, client) ? 0 : this.#loginNameDelayMs(nameKey, nameClientKey);
+    if (nameDelay > 0) {
+      const outcome = await this.#waitToSignIn(response, nameKey, nameDelay);
+      if (outcome === 'left') return;
+      if (outcome === 'full') {
+        writeJson(response, 429, { error: 'too_many_login_attempts' }, { 'Retry-After': String(Math.ceil(nameDelay / 1000)) });
+        return;
+      }
+    }
     let member: { Id: string; Name: string } | undefined;
     try {
       member = await this.#householdMember(memberIds, credentials.Username);
@@ -792,6 +914,14 @@ export class HouseholdGateway {
       }
       const signedIn = signedInUser(body);
       if (signedIn?.userId.toLowerCase() === member.Id.toLowerCase()) {
+        this.#loginNameFailures.delete(nameKey);
+        this.#loginNameClientFailures.delete(nameClientKey);
+        this.#knownNetworks.add(householdId, client);
+        // After the password was right, so nobody else can cause it or learn from how long it takes.
+        if (!await this.#isProtected(member)) {
+          await this.#revoke(signedIn.token);
+          return unavailable();
+        }
         const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
         response.writeHead(200, sanitizedHeaders(answer.headers, encoded.length));
         response.end(encoded);
@@ -818,7 +948,7 @@ export class HouseholdGateway {
    * after it arrived, without asking Jellyfin; so the answer tells nothing about the ID.
    */
   async #refuseSignInById(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (!this.#allowLoginAttempt(this.#clientAddress(request))) {
+    if (!this.#allowLoginAttempt(clientNetwork(this.#clientAddress(request)))) {
       writeJson(response, 429, { error: 'too_many_login_attempts' });
       return;
     }
@@ -989,11 +1119,33 @@ export class HouseholdGateway {
     });
   }
 
+  /** Whether a member is blocked from other households' titles, now if not before (see protectMember), in #loginTimeoutMs. */
+  async #isProtected(member: { Id: string; Name: string }): Promise<boolean> {
+    if (!this.#protectMember) return true;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.#protectMember(member),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out; it goes on, so signing in again may work')), this.#loginTimeoutMs); }),
+      ]);
+      return true;
+    } catch (error) {
+      console.warn(JSON.stringify({
+        level: 'warn',
+        message: 'household sign-in refused: the member could not be blocked from other households\' titles',
+        ...(error instanceof JellyfinError ? { status: error.status } : errorMetadata(error)),
+      }));
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Signs a session out at Jellyfin. Best effort: a failure is only logged. */
   async #revoke(token: string): Promise<void> {
     const authorization = `MediaBrowser Client="JellyPass", Device="JellyPass", DeviceId="jellypass-household-gateway", Version="1.0", Token="${encodeURIComponent(token)}"`;
     try {
-      const response = await fetch(this.#targetUrl('/Sessions/Logout'), {
+      const response = await this.#fetch(this.#targetUrl('/Sessions/Logout'), {
         method: 'POST',
         headers: { Authorization: authorization },
         signal: AbortSignal.timeout(15_000),
@@ -1134,9 +1286,7 @@ export class HouseholdGateway {
     }
     if (list === 'sessions') {
       await this.#proxyJson(request, response, 'invalid_jellyfin_sessions', (value) => withoutManagedTags(jsonObjects(value).filter((session) =>
-        member(session.UserId) && (session.AdditionalUsers === undefined || session.AdditionalUsers === null
-          || (Array.isArray(session.AdditionalUsers) && session.AdditionalUsers.every((user) =>
-            Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId)))))), { failClosed: true });
+        isHouseholdSession(session, memberIds))), { failClosed: true });
       return;
     }
     let ours: (group: unknown) => boolean;
@@ -1151,6 +1301,21 @@ export class HouseholdGateway {
       return;
     }
     await this.#proxyJson(request, response, 'invalid_jellyfin_syncplay_group', (value) => ours(value) ? value : REFUSED, { failClosed: true });
+  }
+
+  /**
+   * Whether every session a request acts on (see {@link remoteSessionIds}) is the household's own, by the rule its
+   * listing goes by. Jellyfin lets a user control anyone's session with a policy that allows it, and checks nobody on
+   * some of these routes. Read from Jellyfin each time, as a session's ID stays the same when another user signs in on
+   * its device. Throws if Jellyfin's sessions cannot be read.
+   */
+  async #householdSessions(sessionIds: readonly string[], memberIds: readonly string[]): Promise<boolean> {
+    if (!this.#sessions) throw new Error('Jellyfin sessions are not available');
+    const sessions = await this.#sessions();
+    return sessionIds.every((sessionId) => {
+      const named = sessions.filter((session) => typeof session?.Id === 'string' && session.Id.toLowerCase() === sessionId.toLowerCase());
+      return named.length > 0 && named.every((session) => isHouseholdSession(session, memberIds));
+    });
   }
 
   /**
@@ -1193,7 +1358,7 @@ export class HouseholdGateway {
       const credentials = this.#credentials(request, requestUrl);
       const url = this.#targetUrl(`/SyncPlay/${groupId}`);
       for (const [name, value] of credentials.query) url.searchParams.append(name, value);
-      const groupResponse = await fetch(url, { headers: credentials.headers, redirect: 'manual', signal: AbortSignal.timeout(15_000) });
+      const groupResponse = await this.#fetch(url, { headers: credentials.headers, signal: AbortSignal.timeout(15_000) });
       if (groupResponse.status >= 500) {
         await groupResponse.body?.cancel().catch(() => undefined);
         throw new Error(`Jellyfin GET /SyncPlay/{id} returned ${groupResponse.status}`);
@@ -1245,7 +1410,7 @@ export class HouseholdGateway {
     if (!current || !isMemberId(memberIds, current.user.Id)) return false;
     if (userIds.some((userId) => userIdKey(userId) !== userIdKey(current.user.Id))) return false;
     for (const itemId of itemIds) {
-      const itemResponse = await fetch(this.#targetUrl(
+      const itemResponse = await this.#fetch(this.#targetUrl(
         `/Users/${encodeURIComponent(current.user.Id)}/Items/${encodeURIComponent(itemId)}${current.suffix}`,
       ), {
         headers: current.headers,
@@ -1347,7 +1512,7 @@ export class HouseholdGateway {
   ): Promise<{ user: CurrentUser; headers: Headers; suffix: string } | undefined> {
     const { headers } = credentials;
     const suffix = credentials.query.size ? `?${credentials.query}` : '';
-    const currentUserResponse = await fetch(this.#targetUrl(`/Users/Me${suffix}`), {
+    const currentUserResponse = await this.#fetch(this.#targetUrl(`/Users/Me${suffix}`), {
       headers,
       signal: AbortSignal.timeout(15_000),
     });
@@ -1380,9 +1545,8 @@ export class HouseholdGateway {
     const url = this.#targetUrl(pathname);
     for (const [name, value] of query) url.searchParams.append(name, value);
     for (const [name, value] of credentials.query) url.searchParams.append(name, value);
-    const response = await fetch(url, {
+    const response = await this.#fetch(url, {
       headers: credentials.headers,
-      redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
@@ -1522,6 +1686,17 @@ export class HouseholdGateway {
 
   #transport(): typeof http | typeof https {
     return this.#target.protocol === 'https:' ? https : http;
+  }
+
+  /**
+   * Every call the gateway itself makes to Jellyfin: each carries a caller's token, so none follows a redirect (see
+   * redirectRefusal). It throws at one, so the caller is told Jellyfin is unavailable, not that their token is wrong.
+   */
+  async #fetch(url: URL, init: RequestInit): Promise<Response> {
+    const response = await fetch(url, { ...init, redirect: 'manual' });
+    const refusal = redirectRefusal('Jellyfin', response, url);
+    if (refusal) throw new Error(refusal);
+    return response;
   }
 
   #targetUrl(pathname: string): URL {
@@ -1697,7 +1872,21 @@ function itemScopedIds(method: string | undefined, route: string, query: URLSear
   if (itemId === undefined) return [];
   const ids = [itemId];
   for (const [name, value] of jellyfinQueryPairs(query)) if (name.toLowerCase() === 'itemid') ids.push(value);
-  return [...new Set(ids)];
+  return [...new Set(ids.map(itemIdKey))];
+}
+
+/**
+ * Most items one request has Jellyfin look up: the route's and the query's. No route of Jellyfin's API (10.11 and 12.4)
+ * takes more than one of each, Jellyfin web sends the same one in both, and lists of IDs (`ids`), however long, are not
+ * looked up here: Jellyfin answers those with what the caller may see.
+ */
+const MAX_LOOKED_UP_ITEMS = 2;
+
+/** An item ID as Jellyfin reads each spelling of a GUID (with or without dashes, braces or parentheses, in any case); any other value as it is. */
+function itemIdKey(value: string): string {
+  const match = /^(?:([0-9a-f]{32})|([({]?)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})([)}]?))$/i.exec(value);
+  if (!match || !['', '()', '{}'].includes(`${match[2] ?? ''}${match[4] ?? ''}`)) return value;
+  return (match[1] ?? (match[3] as string).replaceAll('-', '')).toLowerCase();
 }
 
 /**
@@ -1746,6 +1935,33 @@ function userScopedIds(route: string, query: URLSearchParams): string[] {
   if (root === 'jellyfinenhanced' && second === 'item-stats' && third !== undefined) ids.push(third);
   for (const [name, value] of jellyfinQueryPairs(query)) if (value && USER_ID_PARAMETERS.has(name.toLowerCase())) ids.push(value);
   return [...new Set(ids)];
+}
+
+/** The routes under `/Sessions` with a fixed name in a session ID's place: a client's reports on its own session. */
+const OWN_SESSION_NAMES = new Set(['capabilities', 'logout', 'playing', 'viewing']);
+/** The fixed routes under `/Sessions` that act on the session a query parameter names, if any, in place of the caller's own. */
+const SESSION_ID_PARAMETERS = new Map([['/sessions/capabilities', 'id'], ['/sessions/capabilities/full', 'id'], ['/sessions/viewing', 'sessionid']]);
+
+/**
+ * Every session a request on a household host acts on by its ID, from its {@link jellyfinRoute} and query, each of which
+ * must be the household's own before it is proxied: the second segment of every longer route under `/Sessions` but the
+ * fixed ones there, whatever follows it, so a route Jellyfin adds later is checked too; and the session a fixed route
+ * takes in its query, however Jellyfin reads the query. Empty for a request about the caller's own session alone.
+ */
+function remoteSessionIds(route: string, query: URLSearchParams): string[] {
+  const [root, second, third] = route.split('/').slice(1);
+  if (root !== 'sessions' || second === undefined) return [];
+  const parameter = SESSION_ID_PARAMETERS.get(route);
+  if (parameter) return [...new Set([...query, ...encodedPairs([...query])].filter(([name, value]) => value.trim() && name.toLowerCase() === parameter).map(([, value]) => value))];
+  return third === undefined || OWN_SESSION_NAMES.has(second) ? [] : [second];
+}
+
+/** Whether a Jellyfin session is the household's own: everyone signed in on it is a member. */
+function isHouseholdSession(session: JellyfinSession, memberIds: readonly string[]): boolean {
+  const member = (id: unknown) => typeof id === 'string' && isMemberId(memberIds, id);
+  const others = session.AdditionalUsers;
+  return member(session.UserId) && (others === undefined || others === null
+    || (Array.isArray(others) && others.every((user) => Boolean(user) && typeof user === 'object' && member((user as Record<string, unknown>).UserId))));
 }
 
 /**
@@ -1858,6 +2074,7 @@ type RouteDecision =
   | { kind: 'userImage'; userIds: string[] }
   | { kind: 'userList'; list: UserList; userIds: string[] }
   | { kind: 'syncPlayJoin'; userIds: string[] }
+  | { kind: 'remoteControl'; userIds: string[]; sessionIds: string[] }
   | { kind: 'caller'; userIds: string[]; itemIds: string[] };
 
 /**
@@ -1868,7 +2085,7 @@ type RouteDecision =
  * or a user, whose own check refuses a non-member with its fixed 404; and sign-out, which checks its token itself (see
  * HouseholdGateway.#proxySignOut) so that a sign-out Jellyfin cannot be asked about is still forgotten.
  */
-const TOKEN_CHECKED_KINDS = new Set<RouteDecision['kind']>(['proxy', 'userImage', 'webPage', 'userList', 'syncPlayJoin']);
+const TOKEN_CHECKED_KINDS = new Set<RouteDecision['kind']>(['proxy', 'userImage', 'webPage', 'userList', 'syncPlayJoin', 'remoteControl']);
 
 /** Jellyfin's route for joining a SyncPlay group; see HouseholdGateway.#proxySyncPlayJoin. */
 const SYNCPLAY_JOIN_ROUTE = '/syncplay/join';

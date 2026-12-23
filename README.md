@@ -165,7 +165,7 @@ minimal `.env` for households and the apps without the wizard (plus
 `JELLYPASS_IMAGE`). Replace every key and secret with your own, and set
 `TRUSTED_PROXIES` to your own reverse proxy's address. The example does not run
 as written: JellyPass validates `TMDB_API_KEY` and exits at startup with this
-placeholder.
+placeholder, and it refuses the example tokens too.
 
 ```dotenv
 JELLYFIN_URL=http://jellyfin:8096
@@ -186,7 +186,8 @@ detail, in the [server reference](docs/server-reference.md#configuration).
 [`.env.example`](.env.example) lists them with comments. How many **Get this**
 requests (and cancels) the apps take is set with `GET_THIS_LIMIT_PER_USER`
 (default 30), `GET_THIS_LIMIT_PER_IP` (60) and `GET_THIS_LIMIT_PER_HOUSEHOLD`
-(60) in each `GET_THIS_WINDOW_SECONDS` (600).
+(60) in each `GET_THIS_WINDOW_SECONDS` (600), and how many titles a member may
+ask for in any 24 hours with `GET_THIS_DAILY_LIMIT_PER_USER` (30).
 
 ## Apps
 
@@ -266,6 +267,13 @@ environment setting has to change. State stays schema 9 with an optional
 restricted** in **Grants** a group or user. No mobile or TV add-on update is
 needed (`apiVersion` 7). See the [4.9.0 notes](CHANGELOG.md#490---2026-12-21) for details.
 
+4.10.0 refuses upstream redirects. Check the final Jellyfin and Seerr URLs
+and the admin and webhook tokens before upgrading. State stays schema 9.
+Review the rollback guidance if you use **Forget a person** and plan to
+return to 4.9.0. The server serves the updated web app and TV add-on.
+The phone and Samsung app changes require separate app releases. See the
+[4.10.0 notes](CHANGELOG.md#4100---2026-12-22).
+
 ### Kids restrictions setup
 
 In **Kids mode…**, choose the household's kids profiles and bind a recent
@@ -288,6 +296,9 @@ and displays a notice: Kids uses an explicit list, so future libraries need revi
 This stores configuration only; applying policies to Jellyfin is a separate
 step. The Get this and Discover switches (off by default) allow these app
 features for Kids profiles only when explicitly enabled; search follows Discover.
+With Discover off, a Kids profile opens only the titles it can see in Jellyfin
+(any other answers "not found"); with it on, every title. A Kids profile never
+sees what others in the household asked for, only its own requests.
 Missing or invalid restrictions keep both blocked. Turning Kids mode off pauses
 these app restrictions. The schema remains 9 and existing
 households need no migration.

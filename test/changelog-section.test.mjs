@@ -82,6 +82,20 @@ describe('CHANGELOG.md comparison links', () => {
 });
 
 describe('changelogSection with the real CHANGELOG.md', () => {
+  it('extracts 4.10.0 with upgrade and rollback guidance', () => {
+    const notes = changelogSection(CHANGELOG, 'v4.10.0');
+    assertSection(notes, {
+      version: '4.10.0', nextVersion: '4.9.0', subheadings: ['Added', 'Changed', 'Fixed'],
+    });
+    const flat = notes.replace(/\s+/g, ' ');
+    for (const text of ['final service addresses', 'ADMIN_TOKEN', 'WEBHOOK_TOKEN',
+      'GET_THIS_DAILY_LIMIT_PER_USER', 'schema 9', 'apiVersion', 'rolling back',
+      'Forget a person', 'The phone and Samsung app changes require new releases']) {
+      assert.ok(flat.includes(text), `release notes include ${text}`);
+    }
+    assertNoServerDetails(notes);
+  });
+
   it('extracts 4.9.0 with what to check before upgrading and rollback guidance', () => {
     const notes = changelogSection(CHANGELOG, 'v4.9.0');
     assertSection(notes, {

@@ -21,6 +21,69 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+## [4.10.0] - 2026-12-22
+
+Before upgrading, make sure `JELLYFIN_URL` and `SEERR_URL` point to
+the final service addresses. Check that any API key set in the environment
+has its service URL set there too. Use separate, randomly generated values for
+`ADMIN_TOKEN` and `WEBHOOK_TOKEN`. JellyPass checks the tokens it uses at
+startup, including tokens from the setup wizard and `admin-token` file.
+Example tokens and tokens shorter than 16 characters are refused. Installations
+without an `ADMIN_TOKEN` use the generated token in `admin-token` for admin
+scripts, metrics and setup. The webhook token is for the Seerr webhook.
+
+The phone and Samsung app changes require new releases of those apps.
+The web app and TV add-on served by JellyPass update with the server.
+
+**Upgrade and rollback.** Back up the state and setup files before upgrading.
+State stays schema 9 and the household app API stays `v1`, `apiVersion` 7.
+The daily limit uses existing request records. 4.9.0 understands kept-restricted
+titles, but does not apply the new rule for outstanding requests when a person
+was forgotten without Seerr configured. Before rolling back after using
+**Forget a person**, review that person's outstanding Seerr requests and
+settle them while on 4.10.0 before resuming webhooks or backfill on 4.9.0.
+A rollback does not undo an operation that already forgot a person.
+
+### Added
+
+- **Forget a person** removes records that identify a deleted Jellyfin
+  account. If a title is restricted only for that person, administrators
+  choose whether to keep it restricted or release it.
+- CI scans changes for secrets. The workflows pin their actions and build
+  tools, and container builds pin their base images.
+
+### Changed
+
+- **Get this** allows each member 30 titles in a rolling 24-hour period by
+  default. Set `GET_THIS_DAILY_LIMIT_PER_USER` to change it. The apps receive
+  the time until another request can be submitted. Cancelling a counted
+  request leaves its place used. The cancel call itself uses no daily place.
+- Kids profiles see their own requests. With Discover disabled for Kids
+  mode, title pages and collections show only titles visible to the profile
+  in Jellyfin. Updated clients send their device IDs so Kids mode applies on
+  bound devices. The web sign-in screen helps members choose a kids profile.
+- Household remote control is limited to sessions in the same household.
+  Household and administrator sign-in limits group IPv6 addresses by /64.
+  Sign-in waits have capacity limits. JellyPass keeps the 64 most recently
+  successful administrator sign-in networks in memory. Each expires 30 days
+  after the latest successful administrator sign-in from it. Any name from a
+  remembered network skips the wait and remains subject to the network's
+  sign-in limits. Restarting JellyPass clears the list.
+- Jellyfin and Seerr calls carrying credentials refuse redirects. The setup
+  wizard reports when a service needs its final address.
+- Administrator sign-in logs keep the client address and outcome and omit the
+  administrator's name. Request and upstream diagnostics record less about
+  members and titles. The Compose examples include log rotation defaults.
+- The web app uses the Jellyfin session for the current address and signs
+  out of that server. The Samsung loader verifies the add-on it runs.
+
+### Fixed
+
+- Household sign-in applies private title restrictions for new accounts and
+  restores applied Kids limits when needed. Returning members with current
+  restrictions can sign in while reconciliation is running.
+- Request processing avoids repeated Jellyfin item lookups.
+
 ## [4.9.0] - 2026-12-21
 
 This is a minor release that tightens what household hostnames relay and how
@@ -4287,7 +4350,8 @@ This release has three breaking changes. Read
 
 First versioned release.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.9.0...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.10.0...HEAD
+[4.10.0]: https://github.com/nicklongmore86/jellypass/compare/v4.9.0...v4.10.0
 [4.9.0]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...v4.9.0
 [4.8.0]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...v4.8.0
 [4.7.0]: https://github.com/nicklongmore86/jellypass/compare/v4.6.0...v4.7.0

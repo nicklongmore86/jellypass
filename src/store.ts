@@ -5,6 +5,7 @@ import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/prom
 import path from 'node:path';
 import type { HouseholdAddressEntry } from './household-addresses.js';
 import { normalizeOriginCountries, validOriginFilters } from './origin-filter.js';
+import { forgetPersonIn, itemsOnlyFor, peopleIn, type ForgetPerson, type PersonRecords } from './person-records.js';
 import type {
   AccessGroup,
   AccessRemovals,
@@ -86,6 +87,7 @@ export class GrantStore {
    * See isAppRequestIntentDurable.
    */
   #durableIntents = new Set<string>();
+  readonly #activeAppRequests = new Map<string, number>();
   /** "Get this" record IDs by household, rebuilt after each change (see #appIndex). */
   #appIndexCache: Map<string, string[]> | undefined;
   readonly #limitHouseholds: boolean;
@@ -594,11 +596,11 @@ export class GrantStore {
 
   /**
    * The users a grant gives access to: each request's requester (except a requester who withdrew the request, see
-   * AppWithdrawal), its manual users and the members of its groups.
+   * AppWithdrawal, or is not known: UNKNOWN_REQUESTER), its manual users and the members of its groups.
    */
   public resolveOwners(grant: Pick<GrantRecord, 'requests' | 'manualUserIds' | 'groupIds'>): string[] {
     const withdrawals = this.#state.appWithdrawals ?? {};
-    const requesters = Object.entries(grant.requests).filter(([requestId]) => !withdrawals[requestId]?.requester).map(([, userId]) => userId);
+    const requesters = Object.entries(grant.requests).filter(([requestId, userId]) => userId !== UNKNOWN_REQUESTER && !withdrawals[requestId]?.requester).map(([, userId]) => userId);
     const groupUsers = grant.groupIds.flatMap((id) => this.#state.groups[id]?.userIds ?? []);
     return [...new Set([...requesters, ...grant.manualUserIds, ...groupUsers].map(normalizeId))].sort();
   }
@@ -697,7 +699,7 @@ export class GrantStore {
     const revokedFrom = this.#state.revokedRequests?.[requestId] ?? [];
     this.#state.revokedRequests = { ...this.#state.revokedRequests, [requestId]: [...new Set([...revokedFrom, itemId])].sort() };
     // Revoking a user's request removes that user's access; a household join must not quietly restore it.
-    if (!Object.values(requests).includes(requester) && !previous.manualUserIds.includes(requester)) {
+    if (requester !== UNKNOWN_REQUESTER && !Object.values(requests).includes(requester) && !previous.manualUserIds.includes(requester)) {
       const removals = this.#state.removedAccess?.[itemId] ?? {};
       this.#setRemovals(itemId, { ...removals, userIds: [...(removals.userIds ?? []), requester] });
     }
@@ -893,6 +895,41 @@ export class GrantStore {
     return results;
   }
 
+  /** Everyone the state names by Jellyfin user ID, whether or not Jellyfin still has them (see peopleIn). */
+  public listPeople(): PersonRecords[] {
+    return peopleIn(this.#state);
+  }
+
+  /** The items whose grant is active only through this person (see itemsOnlyFor). */
+  public listItemsOnlyForPerson(userId: string): string[] {
+    return itemsOnlyFor(this.#state, userId);
+  }
+
+  /** When a person was last forgotten without a Seerr to ask, if ever (see GrantState.forgottenWithoutSeerrAt). */
+  public forgottenWithoutSeerrAt(): string | undefined {
+    return this.#state.forgottenWithoutSeerrAt;
+  }
+
+  /**
+   * Removes a person from every record (see forgetPersonIn), in one write. Resolves with the grants it left inactive
+   * (`release`), for the caller to reconcile.
+   */
+  public async forgetPerson(userId: string, change: ForgetPerson): Promise<GrantRecord[]> {
+    this.#assertOpen();
+    const released = this.#atomically(() => {
+      const inactive = forgetPersonIn(this.#state, userId, change);
+      for (const grant of inactive) grant.sync = pendingSync(grant.sync);
+      for (const grant of Object.values(this.#state.grants)) grant.owners = this.resolveOwners(grant);
+      this.#pruneHiddenTitles();
+      this.#pruneHouseholdKids();
+      this.#pruneWithdrawals();
+      return inactive.map(clone);
+    });
+    this.#appIndexCache = undefined;
+    await this.#save();
+    return released;
+  }
+
   /**
    * Historical library join: adds the caller's households (`groupIds`), or the caller as a manual user when they
    * belong to none, to the grant of `itemId`. Only an active grant that records at least one request is joined, the
@@ -998,6 +1035,24 @@ export class GrantStore {
     if (!grant || grant.active) return;
     delete this.#state.grants[itemId];
     await this.#save();
+  }
+
+  /** Holds the member in state until accepted work has recorded its result or stopped. */
+  public beginAppRequest(householdId: string, userId: string): (() => void) | undefined {
+    const key = normalizedIdKey(userId);
+    if (!own(this.#state.groups, householdId)?.userIds.some((id) => normalizedIdKey(id) === key)) return undefined;
+    this.#activeAppRequests.set(key, (this.#activeAppRequests.get(key) ?? 0) + 1);
+    return () => {
+      const left = (this.#activeAppRequests.get(key) ?? 1) - 1;
+      if (left > 0) this.#activeAppRequests.set(key, left);
+      else this.#activeAppRequests.delete(key);
+    };
+  }
+
+  public hasPendingAppRequests(userId: string): boolean {
+    const key = normalizedIdKey(userId);
+    return this.#activeAppRequests.has(key)
+      || Object.values(this.#state.appRequestIntents ?? {}).some((intent) => normalizedIdKey(intent.jellyfinUserId) === key);
   }
 
   /** Every household app "Get this" record, with its ID (see AppRequestRecord). */
@@ -1969,6 +2024,7 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   const origin = (value as { householdOriginFilters?: unknown }).householdOriginFilters;
   if (origin !== undefined && (!safeMap(origin) || !validOriginFilters(origin))) throw new Error('state file has an invalid householdOriginFilters');
   if (extra.keptRestricted !== undefined && !validKeptRestricted(extra.keptRestricted)) throw new Error('state file has an invalid keptRestricted');
+  if (extra.forgottenWithoutSeerrAt !== undefined && !Number.isFinite(Date.parse(extra.forgottenWithoutSeerrAt))) throw new Error('state file has an invalid forgottenWithoutSeerrAt');
   if (candidate.version !== 9) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();

@@ -442,11 +442,11 @@ describe('Seerr calls made for the household app, on failure', () => {
     });
   }
 
-  it('leave the existing admin calls as they were', async () => {
+  it('leave the errors of the existing admin calls as they were', async () => {
     respond = () => new Response('upstream detail', { status: 503 });
     const error = await new SeerrClient(BASE_URL, API_KEY).getRequest('5').catch((caught) => caught);
     assert.equal(error.message, 'Seerr GET /api/v1/request/5 returned 503: upstream detail');
-    assert.equal(calls[0].redirect, undefined);
+    assert.equal(calls[0].redirect, 'manual');
   });
 });
 

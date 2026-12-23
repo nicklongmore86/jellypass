@@ -639,7 +639,11 @@ server by months still works.
   Client="<app name>", Device="<device model>", DeviceId="<random, generated once, kept on the device>",
   Version="<app version>"`. All four fields are required and non-empty, or the gateway answers `400`. The password is
   only ever in that one request body. The answer's `AccessToken`, `User.Id` and `ServerId` are what the client keeps.
-- **Every API call** sends the token as `Authorization: MediaBrowser Token="<token>"` and nothing else that identifies
+- **Every API call** sends the token, and the sign-in's device ID beside it, as `Authorization: MediaBrowser
+  Token="<token>", DeviceId="<the same as at sign-in>"`. The device ID is what lets the server hold a device bound to Kids
+  mode to its kids profiles; the server also accepts a call without one, judged by its token alone, as clients released before
+  this was asked send none (the mobile app up to 1.6.1, the web app and TV add-on up to 4.9.0). It is what the client says of itself, not proof of the
+  device: nothing may rely on it as a strong control. Nothing else identifies
   the caller: no cookie (the API sets and reads none), no `api_key` or other token in a URL (the API accepts one, for
   Jellyfin web's sake, but a URL ends up in logs), and no reliance on `Origin`, `Referer` or `Sec-Fetch-*` (the API
   checks none). `Accept: application/json`; a `POST` sends `Content-Type: application/json`. **CORS stays off**: the API
@@ -660,7 +664,9 @@ server by months still works.
   `403 {"error":"app_access_disabled"}` (authenticated member; household app access off),
   `403 {"error":"kids_restricted"}` (a kids profile asked for "Get this", search or Discover without the corresponding
   household restriction switch enabled; see `GET /me`'s `kids`),
-  `404 {"error":"not_found"}`, `409 {"error":"hidden_limit_reached"}` (only from hiding a new title past the member's
+  `404 {"error":"not_found"}` (also a title, season or collection a kids profile may not see: while the household's
+  Discover switch is off that is every title outside its own Jellyfin view, answered before TMDB is asked, so the
+  answer never says whether such a title exists), `409 {"error":"hidden_limit_reached"}` (only from hiding a new title past the member's
   2,000; see "Hidden titles"), `429 {"error":"too_many_requests"}` (from the "Get this" submission budgets only, also
   with `retryAfterSeconds` and a `Retry-After` header, the same whole seconds until that budget starts again), `502 {"error":"unavailable"}`; and, before any
   token is checked, `404 {"error":"household_not_found"}` on a household address no household has (the household was
@@ -673,7 +679,8 @@ server by months still works.
 - **Budgets.** They are the server's, the same for every client: 300 calls per client address and 200 per member in
   each 5 minutes, 60 per household in each 10 seconds; "Get this" 30 per member, 60 per address and 60 per household in
   each 10 minutes by default (GET_THIS_LIMIT_PER_USER, GET_THIS_LIMIT_PER_IP, GET_THIS_LIMIT_PER_HOUSEHOLD,
-  GET_THIS_WINDOW_SECONDS), whose `429` says how long to wait; 20 sign-in attempts per address in each 5 minutes. A household's phones usually share one public
+  GET_THIS_WINDOW_SECONDS) and 30 titles per member in any 24 hours (GET_THIS_DAILY_LIMIT_PER_USER), whose `429` says how
+  long to wait (up to a day); 20 sign-in attempts per address in each 5 minutes. A household's phones usually share one public
   address, so every call one device makes comes out of the others' budget too: a native client makes no more calls than
   the PWA does for the same screen (see "Fetch budget" below), fetches rows below the fold only when they near the
   screen, never polls, and on `429` stops and offers a retry rather than retrying by itself.
@@ -755,14 +762,26 @@ elsewhere; the files are never proxied to Jellyfin.
   `ServerId` of the login answer), `ManualAddress` (the page's origin), `LastConnectionMode: 2` (manual),
   `DateLastAccessed`, `UserId`, `AccessToken`), merged into what is there: other entries and fields are kept, and an
   older entry for the same address under another server ID is replaced so the app and Jellyfin web cannot pick
-  different sessions. Both then read one session, which is what makes **Play** and `/web/` stay signed in. The risk of
+  different sessions. Both then read one session, which is what makes **Play** and `/web/` stay signed in. The app uses
+  only the entry whose address is the page's own (its `ManualAddress`, which Jellyfin web sets whenever it opens here;
+  the server's own idea of its address counts only in an entry without one), never another server's token. The risk of
   writing another program's format is accepted because the format is what the app already read, has the one required
   field (`Id`) and is read back after writing (a failed write is reported, never assumed); the app still reads Jellyfin
   web's entry written by anyone, so a change to the format shows up as the picker appearing, not as a broken app.
   Beyond that it stores one random device ID (`jellypass_device_id`), deliberately not Jellyfin web's `_deviceId2`, so
-  Jellyfin never treats the app's sign-in as a re-login of the web client's device. *Sign-out* (the **Sign out** button in the Account tab's member card, not the header) calls
-  `POST /Sessions/Logout` with the token (best effort, five seconds), then removes `UserId` and `AccessToken` from the
-  server entries, as Jellyfin web's own sign-out does. As the session is shared, **it signs Jellyfin web out too**. The
+  Jellyfin never treats the app's sign-in as a re-login of the web client's device. Every API call names the browser by
+  these IDs, so a browser bound to Kids mode is known in the app too: the app's own in `Authorization` (`DeviceId`, beside
+  the token) and Jellyfin web's, which the app only reads, in `X-Emby-Device-Id`; a sign-in and the
+  picker's list send both as well, so a device set up for kids is offered only its kids profiles. When a refused
+  sign-in's member is not in that list, the picker says that it has expired or can't be used on this device, and that a
+  device set up for kids takes only kids profiles (the server's `401` doesn't say which). With only one
+  of them (Jellyfin web did the signing in) that one is in `Authorization`, and with neither the call names no device.
+  *Sign-out* (the **Sign out** button in the Account tab's member card, not the header) calls
+  `POST /Sessions/Logout` with the token (best effort, five seconds), then removes `UserId` and `AccessToken` from this
+  server's entry. Jellyfin web's own sign-out empties every server's, because it signs out of each; the app revokes only
+  this one, so another server's sign-in stays. An entry counts as this server's here if any of its addresses is the page's
+  own (Jellyfin web would open it here by any of them), or if it has the server ID or the token of one that is, so no
+  token for this household is left behind. As the session is shared, **it signs Jellyfin web out too**. The
   sign-out passes through the household host, so the app API forgets the token at once (see Identity above): its next
   call is refused. Only a token revoked outside JellyPass keeps the app API's five-minute trust (`APP_SESSION_TTL_MS`). The service worker never handles `/Users/*`, `/Sessions/*` or any non-allowlisted path,
   so no credential or sign-in answer is cached. A `storage` event, the page being shown again or opened again follows a
@@ -1194,7 +1213,13 @@ default 30 per user, 60 per client address and 60 per household in each 10-minut
 valid call and never given back; each counted only if the one before admitted the call, so a call refused for the
 caller's own volume never uses up the address's or the household's; `429 {"error":"too_many_requests",
 "retryAfterSeconds":N}` with `Retry-After: N`, N being the whole seconds until the window of the budget that refused it
-ends, and one log line naming that budget, `user`, `ip` or `household`, and nothing about the caller); then the call is started as background work
+ends, and one log line naming that budget, `user`, `ip` or `household`, and nothing about the caller); the member's
+daily limit, by default 30 calls in any 24 hours (`GET_THIS_DAILY_LIMIT_PER_USER`; the same `429` until the oldest
+counted call is a day old, logged as `daily`), counted from the member's own records by title and stamp, their
+unresolved intents and their calls still running, reserved before anything is awaited: calls that left no record, or
+whose request failed or was declined, are not counted. Withdrawing or deleting a counted request leaves its place
+used. The cancel call itself uses no daily place and is subject to the short-window budgets. A Get this call admitted
+by both limits is started as background work
 (`BackgroundTasks`, so shutdown aborts and waits for it) and the fixed `202` is sent. Nothing about the caller's
 eligibility or the title is read before the answer, and no endpoint ever waits on that work: its headers and body are
 byte-for-byte the same whatever the title's situation and whether or not the caller is eligible. A call made once

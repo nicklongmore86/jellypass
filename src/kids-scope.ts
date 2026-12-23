@@ -22,7 +22,9 @@ export interface KidsScope {
  * The scope of a request that carries `deviceIds` (see {@link requestDeviceIds}) to a household with these members and
  * this Kids mode. Fails closed: if ANY of the request's DeviceIds is bound, the request is bound. DeviceIds are compared
  * trimmed and case-insensitively, so a client cannot step out of a binding by changing their case. A request with no
- * DeviceId is never bound: its token alone is judged, against every member.
+ * DeviceId is never bound: its token alone is judged, against every member. Released JellyPass apps that send none rely
+ * on that. A DeviceId is only what the client says of itself, so a binding holds for apps that name their device
+ * honestly; it is no control over someone who can choose what a client sends.
  *
  * `administratorIds` are Jellyfin's administrators now, or undefined when Jellyfin could not say. An administrator is
  * never a kids profile, whatever the stored profiles say (one promoted after they were chosen included). Not knowing who

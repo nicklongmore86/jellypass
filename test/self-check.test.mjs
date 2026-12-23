@@ -215,7 +215,7 @@ it('logs every additional plugin template at startup and uses the live version g
   const directory = await makeTempDir(t, 'jfa-startup-policy-');
   const child = spawn(process.execPath, [new URL('../dist/index.js', import.meta.url).pathname], { env: {
     PATH: process.env.PATH, ADMIN_HOST: '127.0.0.1', ADMIN_PORT: String(port),
-    WEBHOOK_TOKEN: 'webhook', ADMIN_TOKEN: 'admin', JELLYFIN_API_KEY: 'key',
+    WEBHOOK_TOKEN: 'synthetic-webhook-token', ADMIN_TOKEN: 'synthetic-admin-token', JELLYFIN_API_KEY: 'key',
     JELLYFIN_URL: `http://127.0.0.1:${upstream.address().port}`, STATE_FILE: `${directory}/state.json`,
     HOUSEHOLD_PLUGIN_ROUTES: '/example/status,/example/config', RECONCILE_INTERVAL_SECONDS: '0',
   }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -232,7 +232,7 @@ it('logs every additional plugin template at startup and uses the live version g
   const warning = entries.find((entry) => entry.message?.includes('HOUSEHOLD_PLUGIN_ROUTES'));
   assert.equal(warning.level, 'warn');
   assert.deepEqual(warning.templates, ['/example/status', '/example/config']);
-  const answer = await fetch(`http://127.0.0.1:${port}/v1/self-check`, { method: 'POST', headers: { Authorization: 'Bearer admin' } });
+  const answer = await fetch(`http://127.0.0.1:${port}/v1/self-check`, { method: 'POST', headers: { Authorization: 'Bearer synthetic-admin-token' } });
   assert.equal(answer.status, 200);
   const results = (await answer.json()).results;
   assert.equal(results.find((r) => r.check === 'version').status, 'pass');

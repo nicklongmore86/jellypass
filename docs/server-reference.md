@@ -57,6 +57,24 @@ protected for the owners that remain, and with none left it is blocked for
 every non-administrator. See
 [A household member's Jellyfin account was deleted](#a-household-members-jellyfin-account-was-deleted).
 
+A new Jellyfin account is blocked from every title that is not its own:
+
+- when JellyPass creates it, in its first policy change, before it joins its
+  household;
+- when an administrator adds it to a household, before the household is saved;
+- when it signs in on a household address, before it gets its session. During a
+  long reconciliation that sign-in can fail and has to be tried again; a member
+  who was blocked before is not held up, whatever JellyPass is busy with;
+- at the start of every reconciliation.
+
+**An account made directly in Jellyfin can see private titles until one of
+these happens.** Jellyfin does not tell JellyPass about new accounts, so between
+making one and the next reconciliation (`RECONCILE_INTERVAL_SECONDS`, five
+minutes by default; never, with `0`) anyone signed in as it on the main Jellyfin
+address sees every title its libraries hold. Create accounts on JellyPass's
+**Groups** page instead, or give a new one its password only after adding it to a
+household in JellyPass.
+
 Administrator accounts are never blocked. Existing, unmanaged media remains
 public to users whose normal Jellyfin policy allows it.
 
@@ -211,11 +229,11 @@ as semantic-version tags. For predictable production upgrades, set
 `JELLYPASS_IMAGE` in `.env` to a versioned image such as:
 
 ```dotenv
-JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.9.0
+JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.10.0
 ```
 
-Each release is published as a semantic-version image tag, such as `4.9.0`,
-plus floating `4.9` and `4` tags that move to the newest release in that minor
+Each release is published as a semantic-version image tag, such as `4.10.0`,
+plus floating `4.10` and `4` tags that move to the newest release in that minor
 or major line; see [CHANGELOG.md](../CHANGELOG.md) for what each one contains. `latest` is rebuilt on
 every push to `main` and may include unreleased changes, so use it, or build
 from source, only to test ahead of a release.
@@ -244,11 +262,11 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `JELLYFIN_URL` | Yes | — | Base URL reachable from JellyPass, without a trailing slash. |
+| `JELLYFIN_URL` | Yes | — | Base URL reachable from JellyPass, without a trailing slash. The address Jellyfin itself answers on: JellyPass does not follow a redirect (see [Redirects](#redirects)). |
 | `JELLYFIN_API_KEY` | Yes | — | Jellyfin administrator API key used for catalog, tag, and policy operations. |
 | `WEBHOOK_TOKEN` | Yes | — | Secret accepted by `/webhooks/seerr`. Use a long random value. |
-| `ADMIN_TOKEN` | Recommended | the setup token in `admin-token`, else `WEBHOOK_TOKEN` | Separate bearer token for administrative APIs, metrics and the setup wizard. Without it, setup mode writes a random setup token to `admin-token` and that token is the admin token from then on. |
-| `SEERR_URL` | Conditional | — | Seerr base URL reachable from JellyPass. Configure with `SEERR_API_KEY`. |
+| `ADMIN_TOKEN` | Recommended | the token in `admin-token` | Separate bearer token for administrative APIs, metrics and the setup wizard. Must differ from `WEBHOOK_TOKEN`. Without it, JellyPass writes a random token to `admin-token` and that token is the admin token from then on. |
+| `SEERR_URL` | Conditional | — | Seerr base URL reachable from JellyPass. Configure with `SEERR_API_KEY`. Not one that redirects (see [Redirects](#redirects)). |
 | `SEERR_API_KEY` | Conditional | — | Seerr API key. Configure with `SEERR_URL`. |
 | `TMDB_API_KEY` | Conditional | — | TMDB API key (v3, 32 hexadecimal characters) or API read access token (v4) the [household app API](household-hosts.md#household-app-api) reads search, discover and title details with, straight from TMDB. Required when `HOUSEHOLD_APP_ENABLED` is true. Get one from your TMDB account's API settings. Startup stops if it is malformed or TMDB refuses it; it is never logged. See [docs/app-design.md](app-design.md#catalogue-source). |
 | `STATE_FILE` | No | `./data/grants.json` | Durable state-file path. The container uses `/app/data/grants.json`. |
@@ -273,6 +291,7 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `GET_THIS_LIMIT_PER_IP` | No | `60` | The same, per client address (from `TRUSTED_PROXIES`), whoever signed in: a household's devices usually share one public address. Whole number from `1` to `100000`. |
 | `GET_THIS_LIMIT_PER_HOUSEHOLD` | No | `60` | The same, per household, from any address. Whole number from `1` to `100000`. |
 | `GET_THIS_WINDOW_SECONDS` | No | `600` | The fixed window of the three "Get this" limits, in seconds; each window starts with the first call it counts. Whole number from `1` to `3600`. Other app limits (general API budgets, sign-in, TMDB) are not affected. |
+| `GET_THIS_DAILY_LIMIT_PER_USER` | No | `30` | Titles one member may ask for with "Get this" in any 24 hours (rolling, not a calendar day), across all their devices and households, on top of the limits above. One press counts one, however many seasons it asks for; each film of a collection counts one. It is counted from the saved requests, so it holds across restarts. A request that failed, was declined or was never made does not count. Cancelling a counted request leaves its place used. The cancel call itself uses no daily place. A refused call answers the same `429`, with the seconds until the next one can be made. Whole number from `1` to `1000`; anything else stops startup. |
 | `REQUEST_BACKFILL_SINCE` | No | — | `YYYY-MM-DD` (UTC midnight) or an ISO 8601 date-time with `Z` or an offset, such as `2026-10-15T08:00:00+02:00`. Impossible dates are rejected. Requests created before it are never imported by the backfill. |
 | `REQUEST_BACKFILL_ENABLED` | No | `true` when `REQUEST_BACKFILL_SINCE` is set, otherwise `false` | Grants available Seerr requests that the webhook missed. Requires Seerr configuration and `REQUEST_BACKFILL_SINCE`. |
 | `WS_IDLE_TIMEOUT_MS` | No | `300000` | Closes a proxied household WebSocket after this many milliseconds with no bytes in either direction; `0` disables. Jellyfin drops sockets after 60 s without a client KeepAlive (clients send one every 30 s), so values at or below `60000` log a startup warning. Maximum `86400000`. |
@@ -283,9 +302,38 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `JELLYPASS_IMAGE` | Compose only | `ghcr.io/nicklongmore86/jellypass:latest` | Container tag used by `compose.yaml`. |
 | `JELLYPASS_ENV_FILE` | Compose only | `.env` | Alternate environment-file path used by either Compose file. |
 
-`SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` falls back
-to `WEBHOOK_TOKEN` for backward compatibility, but using different values limits
-the impact of a leaked webhook URL or notification configuration.
+`SEERR_URL` and `SEERR_API_KEY` must be set together. `ADMIN_TOKEN` and
+`WEBHOOK_TOKEN` must be different: Seerr holds the webhook token, so JellyPass
+does not start with one value for both. Neither does it start with a token that
+is an example value from this documentation or shorter than 16 characters. This
+goes for the tokens it actually uses, in setup mode too: also the one in
+`admin-token` and the webhook token the setup wizard stored in `settings.json`.
+The error names the variable or the file to change. Make each with
+`openssl rand -hex 32`. After changing `WEBHOOK_TOKEN`, update the
+authorization header of Seerr's webhook too.
+
+**Upgrading an install that never set `ADMIN_TOKEN`:** the webhook token used to
+be the admin token too; it no longer is. At its first start JellyPass writes a
+random admin token to `admin-token` (next to `settings.json`, by default in the
+state file's directory) and logs a warning naming the file. Scripts, `/metrics`
+scrapers and the setup wizard need that token, or an `ADMIN_TOKEN` you set;
+until then they get `401`. The Seerr webhook and signing in to the admin site
+with a Jellyfin administrator account work as before.
+
+### Redirects
+
+JellyPass sends its Jellyfin and Seerr keys, and members' tokens, only to the
+addresses in `JELLYFIN_URL` and `SEERR_URL`, so no call that carries one follows
+a redirect. An `http://` address that redirects to `https://`, or a missing base
+path (`/jellyfin`), therefore fails with "Jellyfin answered with a redirect to
+…, which JellyPass does not follow" (or "Seerr answered …") in the admin site
+and as the log line `upstream redirect refused`, which names where it points by
+scheme and host only. Household addresses answer `502` meanwhile. Set the
+variable, or the address in the setup wizard, to the one the service itself
+answers on: inside a Docker network usually `http://jellyfin:8096` and
+`http://seerr:5055`. Check it before upgrading:
+`curl -sI "$SEERR_URL/api/v1/status"` must not answer `301`, `302`, `307` or
+`308`.
 
 ### Setup wizard
 
@@ -303,14 +351,14 @@ it is the bearer token for the admin API, `/metrics` and the wizard for as long
 as JellyPass runs, so keep `admin-token` as private as `settings.json`. To
 rotate it, either:
 
-- stop JellyPass, delete `admin-token`, and start it again: an install the
-  wizard configured writes a new random token to the file at startup (read it
-  as above; the old one stops working), or
+- stop JellyPass, delete `admin-token`, and start it again: it writes a new
+  random token to the file at startup (read it as above; the old one stops
+  working), or
 - set `ADMIN_TOKEN` in the environment (`openssl rand -hex 32`), which wins
   over the file from the next start; delete `admin-token` afterwards.
 
-An install whose environment sets every required variable never gets the file
-and keeps its admin token (`ADMIN_TOKEN`, else `WEBHOOK_TOKEN`) as before.
+An install configured only by environment variables gets the file in the same
+way when it does not set `ADMIN_TOKEN`.
 
 While the required settings are missing, or the wizard has stored some of them
 but has not been finished, JellyPass runs in **setup mode**: the
@@ -371,9 +419,12 @@ before, whatever the settings file holds.)
 
 A variable set in the environment locks that field only. With `JELLYFIN_URL`
 set, the Jellyfin step creates the key at that address and stores only the
-key; with `JELLYFIN_API_KEY` set, it checks that key at the address you give
-and stores only the address (no sign-in, no new key). `SEERR_URL` and
-`SEERR_API_KEY` work the same way for the Seerr step. A step whose every field
+key. With `JELLYFIN_API_KEY` set but not `JELLYFIN_URL`, the step is refused: a
+key from the environment is only ever sent to an address from the environment,
+so set both there. `SEERR_URL` and `SEERR_API_KEY` work the same way for the
+Seerr step. (An install set up earlier with such a key and an address stored by
+the wizard keeps running, and logs a warning at each start until the address is
+set in the environment too.) A step whose every field
 the environment sets is shown as locked. The steps:
 
 1. **Jellyfin**: its address and a Jellyfin administrator's name and password.
@@ -453,6 +504,58 @@ and in the state file's `keptRestricted` map. `PUT /v1/grants/{itemId}/groups`
 or `/manual` ends it: with groups or users the title is theirs, and with
 `{"groupIds": []}` and no request or manual user on it, it is released. A later
 request for the title gives its household access as usual.
+
+### Forgetting a person
+
+Deleting someone's account in Jellyfin leaves what JellyPass recorded about
+them: group membership, their requests and access on titles, "Get this"
+requests, hidden titles, Kids settings and sign-in marks, all under their
+Jellyfin user ID (JellyPass never stores names). To remove it:
+
+1. Delete the account in Jellyfin. While it exists, JellyPass refuses
+   (`409 person_account_exists`): the person's next request or household save
+   would only record them again.
+2. Delete the person in Seerr too, if they are to be gone from there. Seerr can
+   otherwise still send JellyPass their ID with a new request.
+3. In the admin site, **Groups → Deleted Jellyfin accounts** lists the accounts
+   Jellyfin no longer has that JellyPass still holds records of. Choose
+   **Forget…**.
+
+No private title becomes visible unless you choose that. Titles **only** that
+person was on are listed first, with the same choice as for
+[deleting a group](#deleting-a-group): **Keep them restricted** (the default) or
+**Release them to everyone**. Every other title keeps its remaining audience.
+What the person had asked for in Seerr and has not arrived yet is held for no
+household when it does (**Requests → Held titles**), except that a household
+following the title in the app still gets it. For that JellyPass reads the
+person's requests from Seerr first, and changes nothing if Seerr cannot be read.
+With no Seerr configured there is nothing to read, so JellyPass notes only the
+time, not the person: a title that a later webhook, or the
+[request backfill](#request-backfill) of a Seerr you set up afterwards, names for
+an account that neither Jellyfin nor a group has, and that was asked for before
+then, is restricted for nobody but Jellyfin administrators rather than left
+public. That includes titles other deleted accounts had asked for; revoke the
+grant in the admin site to release one.
+A household app request of theirs that is still being settled is waited for
+(`409 person_request_in_progress`; try again after a few minutes). A record that
+still decides something for others, such as the request a title was granted for,
+stays without saying whose it was.
+
+It cannot be undone, and it does not reach:
+
+- copies of the state file: your backups, `*.bak` files JellyPass wrote before
+  an upgrade, and volume snapshots;
+- logs already written (see [Log rotation](#log-rotation));
+- Jellyfin (playback history, activity log, devices) and Seerr (the user, their
+  requests, their notification settings);
+- free text an administrator typed, such as a group's name or the label of a
+  Kids device.
+
+Through the API, `GET /v1/people` lists them and `DELETE /v1/people/{userId}`
+forgets one. It answers `409 person_titles_unrestricted` (or
+`person_titles_changed`) with `titles` and a `confirmation`, repeated with
+`?titles=keep` or `?titles=release` and `&confirmation=...`, as for a group;
+`?dryRun=true` only lists. `404` means JellyPass holds nothing about the account.
 
 ### Request backfill
 
@@ -764,10 +867,23 @@ least one second. The exception is the rate limit, a fixed
 `429 too_many_login_attempts` after the same second, reached per client address
 (eight failures in five minutes) or per name from one address (ten in 15
 minutes). Both count whether or not the account exists and are keyed by the
-caller's address, so a `429` reveals no account and only the address that
-caused it sees it. Failures for a name from anywhere never lock it out: past
-five in 15 minutes its sign-ins wait longer (up to five seconds) before
-Jellyfin is asked, and the right password still signs in.
+caller's network. An IPv6 address is counted by its /64 and an IPv4 address
+by itself. In-flight attempts hold a place in both limits. A successful or
+unavailable attempt releases its place. After five failures for a name in
+15 minutes, JellyPass can wait up to five seconds before asking Jellyfin.
+Up to 16 attempts can wait per name and 256 in total. A full queue returns
+`429`. JellyPass keeps the 64 most recently successful administrator sign-in
+networks in memory. Each expires 30 days after the latest successful
+administrator sign-in from it. Restarting JellyPass clears that list. Any
+name from a remembered network skips the wait and remains subject to the
+address-based limits. A disconnect before Jellyfin is asked frees the place
+immediately.
+
+The `administrator sign-in` log records the `outcome` (`signed_in`, `refused`,
+`limited` or `unavailable`) and the `client` address. An address writes at most a few lines of each kind in five
+minutes, and all together at most 60 failures a minute; how many more there
+were is logged afterwards (`notLogged`). Without `TRUSTED_PROXIES`, `client` is
+your reverse proxy.
 
 Browser-session requests that change anything must come from the admin page
 itself (`Sec-Fetch-Site: same-origin`, or an `Origin` naming the admin host),
@@ -883,6 +999,48 @@ docker compose logs --tail=100 jellypass
 
 `/health` (on the admin listener only) reports process liveness. It does not guarantee that Jellyfin or
 Seerr is reachable; use the UI synchronization status and logs for that.
+
+The logs name what failed, not who watches or asks for what. They have:
+
+- Seerr request IDs, and item and household IDs where a title or household needs
+  attention (a failed, moved or orphaned grant). A title's name is on the
+  **Grants** tab.
+- For a call to Jellyfin or Seerr that failed: the method, path without its
+  query, status, and up to 200 characters of the answer's message, without IDs,
+  addresses, file paths, tokens or quoted text.
+- A user only as a hash: `/Users/user:1a2b3c4d5e6f7a8b/Policy`. To find which one,
+  compare it with `printf %s "$USER_ID" | sha256sum | cut -c1-16` for the IDs in
+  `GET /v1/users`, each in lower case.
+
+They still are records of your server: request IDs lead to people in Seerr, and
+times say when it was used. Limit how long they are kept, and look them over
+before posting them anywhere.
+
+#### Log rotation
+
+JellyPass writes its log to standard output and keeps no log file, so how much of
+it is kept is Docker's to say, and by default Docker's `json-file` driver keeps
+all of it for as long as the container exists. Bound it in the Compose file (the
+lines are there, commented out):
+
+```yaml
+services:
+  jellypass:
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+```
+
+Then recreate the container (`docker compose up -d`): a container keeps the
+settings it was created with, and its old log goes with the old container. With
+`docker run`, use `--log-opt max-size=10m --log-opt max-file=5`. To bound every
+container's instead, set `log-driver` and `log-opts` in Docker's
+`/etc/docker/daemon.json` and restart Docker (it applies to containers created
+afterwards). Docker limits by size only; to keep logs for a number of days, use
+the `journald` driver and its `MaxRetentionSec`. Copies sent elsewhere (a log
+collector, a backup of `/var/lib/docker`) have their own retention.
 
 ### Administrative API examples
 
@@ -1074,6 +1232,11 @@ site, API, metrics, health and the Seerr webhook to the admin listener
 cannot read it), takes the Seerr webhook token from the `Authorization: Bearer`
 header only, and refuses household requests on an unconfirmed Jellyfin
 version; follow the [4.0.0 upgrade steps](../CHANGELOG.md#400---2026-10-31).
+In 4.0.0, the build-from-source service in `compose.example.yaml` changed from
+`access-bridge` to `jellypass`. If upgrading from before 4.0.0, run
+`docker compose -f compose.example.yaml up --build -d --remove-orphans` once
+after updating, so the old `access-bridge` container is removed and frees port
+8787.
 Upgrading from 4.0.0 to 4.1.0 changes no setting and needs no CDN purge: it
 migrates the state file to schema 9 (4.0.0 cannot read it; the upgrade writes a
 backup first), seeds the new per-household TV switches from
@@ -1122,11 +1285,14 @@ environment setting has to change. State stays schema 9 with an optional
 `keptRestricted` map. Before rolling back to 4.8.0, give titles marked **kept
 restricted** in **Grants** a group or user. No mobile or TV add-on update is
 needed (`apiVersion` 7). See the [4.9.0 notes](../CHANGELOG.md#490---2026-12-21).
-If you build from source with `compose.example.yaml`, its service is now named
-`jellypass` instead of `access-bridge`: run
-`docker compose -f compose.example.yaml up --build -d --remove-orphans` once
-after updating, so the old `access-bridge` container is removed and frees port
-8787.
+
+4.10.0 refuses upstream redirects. Check the final Jellyfin and Seerr URLs
+and the admin and webhook tokens before upgrading. State stays schema 9.
+Review the rollback guidance if you use **Forget a person** and plan to
+return to 4.9.0. The server serves the updated web app and TV add-on.
+The phone and Samsung app changes require separate app releases. See the
+[4.10.0 notes](../CHANGELOG.md#4100---2026-12-22).
+
 Request cancelling keeps the state file at schema v7, adding `appWithdrawals`
 and a `withdrawn` mark on cancelled records. Before rolling back to 3.4.0 or
 earlier, `GET /v1/app/outstanding` must show no `withdrawals` either: those
@@ -1339,7 +1505,9 @@ since JellyPass started).
 
 To clear the warning, **Edit** the group and save it, which leaves out the
 deleted accounts. Through the API, send `PUT /v1/groups/{groupId}` without them:
-an ID Jellyfin does not have is still refused there.
+an ID Jellyfin does not have is still refused there. That clears only the
+membership; to remove everything JellyPass holds about the person, see
+[Forgetting a person](#forgetting-a-person).
 
 A user list that fails to load, or comes back empty or unreadable, is never read
 as deleted accounts: nothing is written and the grant is retried.
@@ -1367,7 +1535,7 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `PUT` | `/v1/groups/{id}/origin-filter` | Set the household's country filter for Discover rows: `{"countries": ["US", "GB"]}` (ISO 3166-1 alpha-2 codes, at most 100, upper-cased and deduplicated) turns it on with those countries; `{"countries": []}` turns it off. Answers `{"status": "saved", "originCountries": [...]}`. Off by default. Applies to every Discover browse row, trending and top rated included; search, title pages, collections and "Get this" are never filtered. Admin authentication required. See [Country filter](app-design.md#country-filter-discover-rows). |
 | `PUT` | `/v1/jellyfin/version/confirmation` | Allow the untested version Jellyfin runs now: `{"version": "..."}`, exactly as `GET /v1/jellyfin/version` reports it (`409 jellyfin_version_changed` otherwise). |
 | `DELETE` | `/v1/jellyfin/version/confirmation` | Withdraw that confirmation. |
-| `GET` | `/v1/grants` | List grants and synchronization state, with `missingOwners` for owners Jellyfin no longer has and `keptRestricted` for a title kept restricted when its last group was deleted. |
+| `GET` | `/v1/grants` | List grants and synchronization state, with `missingOwners` for owners Jellyfin no longer has and `keptRestricted` for a title kept restricted when its last group was deleted or the last person on it forgotten (`groupId` is then empty). |
 | `GET` | `/v1/grants/{itemId}/plan` | Preview changes for one grant. |
 | `DELETE` | `/v1/grants/{itemId}/requests/{requestId}` | Revoke one request owner; supports `?dryRun=true`. |
 | `PUT` | `/v1/grants/{itemId}/groups` | Replace assigned groups; supports `?dryRun=true`. |
@@ -1386,6 +1554,8 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `DELETE` | `/v1/groups/{groupId}` | Delete a group and reconcile affected grants. `409` with the `titles` and a `confirmation` while only this group restricts some titles; repeat with `?titles=keep` or `?titles=release` and `&confirmation=...`. `?dryRun=true` lists them without deleting. See [Deleting a group](#deleting-a-group). |
 | `GET` | `/v1/users` | List Jellyfin users. |
 | `POST` | `/v1/users` | Create a non-administrator Jellyfin user and assign a group. |
+| `GET` | `/v1/people` | People JellyPass holds records of whose Jellyfin account is gone: `userId`, `groupIds`, and how many `titles` and household app `requests` name them. |
+| `DELETE` | `/v1/people/{userId}` | Forget one: remove those records. `409` while the Jellyfin account exists (`person_account_exists`), a request is being settled (`person_request_in_progress`), or titles only they are on are undecided; repeat with `?titles=keep` or `?titles=release` and `&confirmation=...`. `?dryRun=true` lists them without changing anything. See [Forgetting a person](#forgetting-a-person). |
 | `PUT` | `/v1/users/{userId}/sign-in` | Mark a non-administrator user passwordless (`{"passwordless": true}`) for one-tap household sign-in. |
 | `GET` | `/v1/seerr/permissions` | Seerr's request permissions for new users (`defaults`) and for every Jellyfin user (`users`: `jellyfinUserId`, `name`, `isJellyfinAdministrator`, `seerr`: `null` when not in Seerr, else `{id, canRequest, autoApprove: "on" \| "off" \| "partial_movie" \| "partial_tv", requestMovie, requestTv, implicit?, editable}`). See [Seerr request permissions](#seerr-request-permissions). |
 | `GET` | `/v1/seerr/permissions/defaults` | `{defaults}` alone. |

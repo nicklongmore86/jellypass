@@ -80,6 +80,13 @@ export interface JellyfinUser {
   Policy: JellyfinPolicy;
 }
 
+/** One of Jellyfin's sessions, as far as JellyPass reads it: who is signed in on it. */
+export interface JellyfinSession {
+  Id?: unknown;
+  UserId?: unknown;
+  AdditionalUsers?: unknown;
+}
+
 export interface JellyfinItem {
   Id: string;
   Name: string;
@@ -247,15 +254,21 @@ export interface GrantState {
    * without reading it, and keeps such a grant active (blocked for every non-administrator) until it rebuilds it.
    */
   keptRestricted?: Record<string, KeptRestricted>;
+  /**
+   * When a person was last forgotten with no Seerr configured to say what they had asked for (see
+   * AccessService.forgetPerson). What someone neither Jellyfin nor a household knows asked for until then may be theirs,
+   * so it is held for nobody. Names nobody. Additive in 9: an earlier build keeps the field without reading it.
+   */
+  forgottenWithoutSeerrAt?: string;
 }
 
 /**
- * A grant kept active with nobody on it: its last group was deleted and an administrator chose to keep the title
- * restricted, so it is blocked for every non-administrator. It lasts until an administrator sets the grant's groups or
+ * A grant kept active with nobody on it: its last group was deleted, or the last person on it forgotten, and an
+ * administrator chose to keep the title restricted, so it is blocked for every non-administrator. It lasts until an administrator sets the grant's groups or
  * manual users (none releases the title); nothing automatic ends it, and it follows the grant to another item.
  */
 export interface KeptRestricted {
-  /** The deleted group, for administrators to recognize. */
+  /** The deleted group, for administrators to recognize; '' when it was kept as a person was forgotten (who is not). */
   groupId: string;
   groupName: string;
   at: string;
@@ -339,7 +352,8 @@ export interface AppWithdrawal {
   requesterId?: string;
   /**
    * With `requester`, a genuine request whose requester's Jellyfin ID is not known (an administrator declined or
-   * cancelled the request of a Seerr user no Jellyfin user is linked to): it becomes a title hold all the same (see
+   * cancelled the request of a Seerr user no Jellyfin user is linked to, or the requester was forgotten, see
+   * AccessService.forgetPerson): it becomes a title hold all the same (see
    * GrantStore.becomesTitleHold), its grant recording the request with no requester (UNKNOWN_REQUESTER). A withdrawal
    * with `requesterId` becomes one with or without this.
    */
@@ -431,7 +445,7 @@ export interface AppRequestIntent {
 export interface AppRequestRecord {
   /** The household whose host the call was made on; never changed by membership. */
   householdId: string;
-  /** The member who asked, normalized (32 lowercase hex digits). */
+  /** The member who asked, normalized (32 lowercase hex digits); '' once they were forgotten (AccessService.forgetPerson). */
   jellyfinUserId: string;
   mediaType: 'movie' | 'tv';
   tmdbId: number;

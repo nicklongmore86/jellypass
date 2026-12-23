@@ -372,9 +372,10 @@ export class KidsAdmin {
       devices.push({
         deviceId: known?.Id ?? (here as SeenDevice).deviceId,
         key: deviceHash(key),
-        client: text(here?.client ?? known?.AppName),
-        deviceName: text(here?.deviceName ?? known?.Name),
-        appVersion: text(here?.appVersion ?? known?.AppVersion),
+        // JellyPass's own apps give only their DeviceId with a call, not these: then Jellyfin's are kept.
+        client: text(here?.client || known?.AppName),
+        deviceName: text(here?.deviceName || known?.Name),
+        appVersion: text(here?.appVersion || known?.AppVersion),
         lastUserId,
         lastUserName: typeof known?.LastUserName === 'string' ? known.LastUserName : null,
         lastActivity: at || null,

@@ -1,8 +1,10 @@
 import { createHmac } from 'node:crypto';
 import type { HouseholdJoinResult } from './access-service.js';
 import { getThisEligibility, managesSeerrRequests, readBlocklist, type MediaType } from './app-api.js';
-import type { JellyfinClient } from './jellyfin.js';
+import { normalizedIdKey } from './kids-policy.js';
+import { JellyfinError, type JellyfinClient } from './jellyfin.js';
 import { SeerrError, SeerrUnmappedUserError, type SeerrClient, type SeerrMemberClient, type SeerrTitleRecord } from './seerr.js';
+import { errorMetadata } from './upstream-error.js';
 import type { BackgroundTasks } from './shutdown.js';
 import { becomesTitleHold, type GrantStore } from './store.js';
 import type { AppRequestIntent, AppRequestRecord, AppRequestStatus, AppSafetyTombstone } from './types.js';
@@ -44,6 +46,12 @@ export const DEFAULT_GET_THIS_LIMITS: Readonly<GetThisLimits> = Object.freeze({
   perHousehold: MAX_GET_THIS_PER_HOUSEHOLD,
   windowMs: GET_THIS_WINDOW_MS,
 });
+/**
+ * "Get this" titles one member may ask for in any 24 hours by default (GET_THIS_DAILY_LIMIT_PER_USER), on top of the
+ * budgets above and in every household together (see HouseholdRequests.submit).
+ */
+export const DEFAULT_GET_THIS_DAILY_LIMIT = 30;
+export const GET_THIS_DAY_MS = 24 * 60 * 60 * 1000;
 /** How often a record's Seerr request is read again by {@link HouseholdRequests.refresh}, and a joined title's media. */
 export const REFRESH_REQUEST_EVERY_MS = 10 * 60 * 1000;
 export const REFRESH_MEDIA_EVERY_MS = 6 * 60 * 60 * 1000;
@@ -141,11 +149,27 @@ export class GetThisRefusedError extends Error {
   }
 }
 
+/** The member has asked for as many titles as they may in 24 hours: a fixed wait until the next, nothing about any title. */
+export class GetThisDailyLimitError extends Error {
+  public constructor(public readonly limit: number, public readonly retryAfterSeconds: number) {
+    super('daily get this limit reached');
+    this.name = 'GetThisDailyLimitError';
+  }
+}
+
+/** A call accepted and not recorded yet, counted against its member's daily limit until it is (see #dailyCalls). */
+interface Reservation {
+  callerId: string;
+  at: number;
+  /** The call's title and stamp, as its records carry them, once they are decided. */
+  key?: string;
+}
+
 export interface HouseholdRequestsOptions {
   store: Pick<GrantStore,
     | 'listAppRequests' | 'listAppRequestsForHousehold' | 'writeAppRequests' | 'getAppIdKey' | 'householdEpoch'
     | 'hasHandledRequest' | 'listAppRequestIntents' | 'addAppRequestIntent' | 'isAppRequestIntentDurable' | 'getGroup'
-    | 'hasAppRequestIntent' | 'listAppWithdrawals' | 'getAppRequest' | 'listAppTitleHolds'>;
+    | 'beginAppRequest' | 'hasAppRequestIntent' | 'listAppWithdrawals' | 'getAppRequest' | 'listAppTitleHolds'>;
   /** Jellyfin with JellyPass's own key: the decision input for "Jellyfin already has it". */
   jellyfin: Pick<JellyfinClient, 'findItemsByTmdbId' | 'existingItems' | 'findItemsByName' | 'seasonsWithEpisodes'>;
   /** Seerr with the admin key: the blocklist, a title's requests, and the status of requests JellyPass recorded. */
@@ -165,13 +189,15 @@ export interface HouseholdRequestsOptions {
     serialized<T>(work: () => Promise<T>): Promise<T>;
   };
   /** Runs the branches after the answer; shutdown aborts its signal and waits for them. */
-  background: Pick<BackgroundTasks, 'run'>;
+  background: Pick<BackgroundTasks, 'run' | 'signal'>;
   /** Counts each call's eligibility (`error`: it could not be read), and each branch run; never by title. */
   record?: (result: 'accepted' | 'ineligible' | 'error') => void;
   recordBranch?: (branch: string) => void;
   now?: () => number;
   /** See {@link RECORD_DELAY_MS} (for tests). */
   recordDelayMs?: number;
+  /** Titles a member may ask for in any 24 hours; {@link DEFAULT_GET_THIS_DAILY_LIMIT} unless set. */
+  dailyLimitPerUser?: number;
 }
 
 /** A record's new status (see HouseholdRequests.refresh). */
@@ -232,6 +258,9 @@ export class HouseholdRequests {
   readonly #recordBranch: NonNullable<HouseholdRequestsOptions['recordBranch']>;
   readonly #now: () => number;
   readonly #recordDelayMs: number;
+  readonly #dailyLimit: number;
+  /** Accepted calls whose records are not written yet; memory only (a restart ends them, see #dailyCalls). */
+  readonly #reserved = new Set<Reservation>();
   readonly #titleLocks = new Map<string, Promise<unknown>>();
   /** Intents claimed by calls still running (see Outcome.intents), from before they are in memory; memory only. */
   readonly #live = new Set<string>();
@@ -251,18 +280,67 @@ export class HouseholdRequests {
     this.#recordBranch = options.recordBranch ?? (() => undefined);
     this.#now = options.now ?? Date.now;
     this.#recordDelayMs = options.recordDelayMs ?? RECORD_DELAY_MS;
+    this.#dailyLimit = options.dailyLimitPerUser ?? DEFAULT_GET_THIS_DAILY_LIMIT;
   }
 
   /**
    * Accepts a "Get this" call: starts its work in the background and returns, before anything about the caller or the
    * title is read, so the caller's answer is the same whatever happens next (see #run). Throws GetThisRefusedError
-   * during shutdown.
+   * during shutdown, and GetThisDailyLimitError once the member has asked for as many titles as they may in 24 hours,
+   * which is decided by their own calls alone (see #dailyCalls): never by the title asked for, or anyone else's.
    */
   public async submit(input: GetThisInput): Promise<void> {
+    if (this.#background.signal.aborted) throw new GetThisRefusedError();
     const acceptedAt = performance.now();
     const epoch = this.#store.householdEpoch(input.householdId);
-    const started = this.#background.run((signal) => this.#run(input, epoch, acceptedAt, signal));
-    if (!started) throw new GetThisRefusedError();
+    // Counted and reserved with nothing awaited in between, so calls sent at once cannot pass the limit together.
+    const now = this.#now();
+    const calls = this.#dailyCalls(input.callerId, now);
+    const leave = this.#store.beginAppRequest(input.householdId, input.callerId);
+    if (!leave) return void this.#record('ineligible');
+    if (calls.length >= this.#dailyLimit) {
+      leave();
+      const next = calls[calls.length - this.#dailyLimit] as number;
+      throw new GetThisDailyLimitError(this.#dailyLimit, Math.min(GET_THIS_DAY_MS / 1000, Math.max(1, Math.ceil((next + GET_THIS_DAY_MS - now) / 1000))));
+    }
+    const reservation: Reservation = { callerId: normalizedIdKey(input.callerId), at: now };
+    this.#reserved.add(reservation);
+    const finish = () => {
+      this.#reserved.delete(reservation);
+      leave();
+    };
+    const started = this.#background.run((signal) => this.#run(input, epoch, acceptedAt, signal, reservation).finally(finish));
+    if (!started) {
+      finish();
+      throw new GetThisRefusedError();
+    }
+  }
+
+  /**
+   * When the member made each call of the last 24 hours that counts against their daily limit, oldest first, from what
+   * those calls left in the state file, so the count survives a restart:
+   *
+   * - a call counts once, whatever it covers (one series' seasons are one call) and however it was carried out (its
+   *   records, a requested, followed or joined title, share their title and stamp);
+   * - one still running counts, and so does one whose request may have been made (an intent not yet resolved);
+   * - one that left no record (not eligible, already theirs, refused by Seerr, an error) or whose request failed or was
+   *   declined does not;
+   * - one cancelled since, or whose title was deleted, still does: asking and cancelling in turn is no way round.
+   */
+  #dailyCalls(callerId: string, now: number): number[] {
+    const calls = new Map<unknown, number>();
+    const key = normalizedIdKey(callerId);
+    for (const reservation of this.#reserved) {
+      if (reservation.callerId === key) calls.set(reservation.key ?? reservation, reservation.at);
+    }
+    for (const [, record] of this.#store.listAppRequests()) {
+      if (normalizedIdKey(record.jellyfinUserId) === key && record.status !== 'failed' && record.status !== 'declined') calls.set(callKey(record), Date.parse(record.createdAt));
+    }
+    for (const [id, intent] of this.#store.listAppRequestIntents()) {
+      // A running call's is its reservation, and a `settling` one has its record.
+      if (normalizedIdKey(intent.jellyfinUserId) === key && intent.status === 'submitting' && !this.#live.has(id)) calls.set(callKey(intent), Date.parse(intent.createdAt));
+    }
+    return [...calls.values()].filter((at) => at > now - GET_THIS_DAY_MS).sort((left, right) => left - right);
   }
 
   /**
@@ -310,11 +388,7 @@ export class HouseholdRequests {
     } catch (error) {
       if (error instanceof CancelledError || signal.aborted) return void this.#recordBranch('cancelled');
       this.#recordBranch('cancel_error');
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app cancel failed',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app cancel failed', error);
     }
   }
 
@@ -380,11 +454,7 @@ export class HouseholdRequests {
       if (error instanceof CancelledError) throw error;
       if (error instanceof SeerrUnmappedUserError || (error instanceof SeerrError && error.status === 401)) return void this.#recordBranch('cancel_kept');
       this.#recordBranch('cancel_delete_failed');
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not delete a cancelled request in Seerr',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not delete a cancelled request in Seerr', error);
       return;
     }
     this.#recordBranch('cancel_deleted');
@@ -406,11 +476,7 @@ export class HouseholdRequests {
     try {
       return await ownView(entry.mediaType, entry.tmdbId);
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app own view read failed; its ready seasons are listed as requested',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app own view read failed; its ready seasons are listed as requested', error);
       return { visible: false, seasons: new Set() };
     }
   }
@@ -442,7 +508,7 @@ export class HouseholdRequests {
    * permission and quota, and nothing about the title or other households; if eligible, runs the branches. A failure
    * reading eligibility runs nothing.
    */
-  async #run(input: GetThisInput, epoch: number | undefined, acceptedAt: number, signal: AbortSignal): Promise<void> {
+  async #run(input: GetThisInput, epoch: number | undefined, acceptedAt: number, signal: AbortSignal, reservation: Reservation): Promise<void> {
     // The answer is written before anything is read.
     await new Promise((resolve) => setImmediate(resolve));
     let eligible: boolean;
@@ -453,16 +519,12 @@ export class HouseholdRequests {
     } catch (error) {
       if (error instanceof CancelledError || signal.aborted) return void this.#recordBranch('cancelled');
       this.#record('error');
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app get this eligibility could not be read',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app get this eligibility could not be read', error);
       return;
     }
     if (!eligible) return void this.#record('ineligible');
     this.#record('accepted');
-    await this.#branches(input, epoch as number, acceptedAt, signal);
+    await this.#branches(input, epoch as number, acceptedAt, signal, reservation);
   }
 
   /**
@@ -482,22 +544,18 @@ export class HouseholdRequests {
   }
 
   /** The branches of one call, in the title's turn, written together no sooner than RECORD_DELAY_MS after it was accepted. */
-  async #branches(input: GetThisInput, epoch: number, acceptedAt: number, signal: AbortSignal): Promise<void> {
+  async #branches(input: GetThisInput, epoch: number, acceptedAt: number, signal: AbortSignal, reservation: Reservation): Promise<void> {
     const recordAfter = acceptedAt + this.#recordDelayMs;
     await this.#withLock(this.#titleLocks, `${input.mediaType}:${input.tmdbId}`, async () => {
       const outcome: Outcome = { records: [], settleIntents: [], removeIntents: [], intents: [], tombstones: [], exempt: [] };
       try {
-        await this.#decide(input, epoch, outcome, signal);
+        await this.#decide(input, epoch, outcome, signal, reservation);
         await delay(recordAfter - performance.now(), signal);
       } catch (error) {
         if (error instanceof CancelledError || signal.aborted) this.#recordBranch('cancelled');
         else {
           this.#recordBranch('error');
-          console.error(JSON.stringify({
-            level: 'error',
-            message: 'household app get this failed',
-            detail: error instanceof Error ? error.message : String(error),
-          }));
+          logRequestFailure('household app get this failed', error);
         }
       }
       // Written even after shutdown began: a Seerr request already made must keep its attribution record. The store
@@ -515,13 +573,11 @@ export class HouseholdRequests {
           });
         }
       } catch (error) {
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app get this could not be recorded',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app get this could not be recorded', error);
       } finally {
         for (const id of outcome.intents) this.#live.delete(id);
+        // From here on what was written counts against the member's daily limit, or nothing does.
+        this.#reserved.delete(reservation);
       }
       // A webhook deferred for this call's intent is granted now, by its record's rule.
       if (outcome.removeIntents.length > 0 && !signal.aborted) await this.#retryDeferred(signal);
@@ -532,10 +588,11 @@ export class HouseholdRequests {
    * Decides and runs each branch for the call (see the class comment), adding to `outcome` as it goes. Throws if a
    * lookup fails: what was done until then is still written.
    */
-  async #decide(input: GetThisInput, epoch: number, outcome: Outcome, signal: AbortSignal): Promise<void> {
+  async #decide(input: GetThisInput, epoch: number, outcome: Outcome, signal: AbortSignal, reservation: Reservation): Promise<void> {
     const { mediaType, tmdbId, householdId } = input;
     const stamp = new Date(this.#now()).toISOString();
     const base = { householdId, jellyfinUserId: input.callerId, mediaType, tmdbId, createdAt: stamp, updatedAt: stamp };
+    reservation.key = callKey(base);
     checkSignal(signal);
     // The administrators' blocklist is the same for every household; Seerr would refuse the request.
     if ((await readBlocklist(this.#seerr)).has(`${mediaType}:${tmdbId}`)) return void this.#recordBranch('refused');
@@ -717,11 +774,7 @@ export class HouseholdRequests {
       if (!definitelyNotMade(failure)) {
         // Seerr may have made it: the intent stays, and is reconciled against Seerr's own list.
         this.#recordBranch('request_uncertain');
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app request may not have been made',
-          detail: failure instanceof Error ? failure.message : String(failure),
-        }));
+        logRequestFailure('household app request may not have been made', failure);
         return;
       }
       outcome.removeIntents.push(intentId);
@@ -730,11 +783,7 @@ export class HouseholdRequests {
       // Refused before anything was made (permission, quota, blocklist, or the caller was unlinked).
       this.#recordBranch('request_refused');
       if (!(failure instanceof SeerrUnmappedUserError) && !(failure instanceof SeerrError && failure.status === 403)) {
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app request failed',
-          detail: failure instanceof Error ? failure.message : String(failure),
-        }));
+        logRequestFailure('household app request failed', failure);
       }
       return;
     }
@@ -786,11 +835,7 @@ export class HouseholdRequests {
       if (present.itemIds.length === 0 && !present.unknown) return 'absent';
       return mediaType === 'movie' || seasons.some((season) => holds(present, season)) ? 'present-at-settle' : 'existing-series';
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not settle a request it made',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not settle a request it made', error);
       return undefined;
     }
   }
@@ -806,11 +851,7 @@ export class HouseholdRequests {
     try {
       title = await this.#seerr.titleRequests(input.mediaType, input.tmdbId);
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not read the request it follows',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not read the request it follows', error);
     }
     const followed = new Map<string, number[]>();
     const unmatched: number[] = [];
@@ -881,11 +922,13 @@ export class HouseholdRequests {
   /**
    * The titles (`movie:<id>`, `tv:<id>`) and seasons (`tv:<id>:<n>`) this household has an active record for (a series'
    * seasons until each is ready): its own records only, never derived from membership or from Seerr, read from the
-   * household's own index. The household app's only source of `requested`.
+   * household's own index. The household app's only source of `requested`. With `requesterId`, that member's records only
+   * (a kids profile is never shown anyone else's).
    */
-  public activeKeys(householdId: string): Set<string> {
+  public activeKeys(householdId: string, requesterId?: string): Set<string> {
     const keys = new Set<string>();
     for (const [, record] of this.#store.listAppRequestsForHousehold(householdId)) {
+      if (requesterId !== undefined && record.jellyfinUserId !== requesterId) continue;
       if (!isActive(record) || waitingSeasons(record).length === 0) continue;
       keys.add(`${record.mediaType}:${record.tmdbId}`);
       if (record.mediaType === 'tv') for (const season of waitingSeasons(record)) keys.add(`tv:${record.tmdbId}:${season}`);
@@ -896,11 +939,12 @@ export class HouseholdRequests {
   /**
    * The titles (`movie:<id>`, `tv:<id>`) and seasons (`tv:<id>:<n>`) whose latest record in this household is ready
    * (see #titles). The household app shows them as `requested` unless the caller's own Jellyfin view has them (it
-   * decides `in_library` first): "Ready to watch" is never shown to a member who cannot play the title.
+   * decides `in_library` first): "Ready to watch" is never shown to a member who cannot play the title. `requesterId` as
+   * for activeKeys.
    */
-  public readyKeys(householdId: string): Set<string> {
+  public readyKeys(householdId: string, requesterId?: string): Set<string> {
     const keys = new Set<string>();
-    for (const entry of this.#titles(householdId).values()) {
+    for (const entry of this.#titles(householdId, requesterId, requesterId !== undefined).values()) {
       for (const [season, status] of entry.seasons) {
         if (status !== 'ready') continue;
         keys.add(`${entry.mediaType}:${entry.tmdbId}`);
@@ -925,9 +969,12 @@ export class HouseholdRequests {
    * records, never on whether a title arrived somewhere the caller cannot see. The cost is bounded by
    * {@link MAX_LISTED_TITLES} views (with the caller's library cached, a movie's needs no Jellyfin call and a series'
    * one episode read, only when the caller's own view has the series).
+   *
+   * With `ownOnly` (a kids profile), only the caller's own records are read: a title someone else in the household asked
+   * for is not listed, and says nothing in the caller's own entry for it.
    */
-  public async list(householdId: string, callerId: string, ownView: (mediaType: MediaType, tmdbId: number) => Promise<OwnView>): Promise<RequestsDto> {
-    const listed = [...this.#titles(householdId, callerId).values()]
+  public async list(householdId: string, callerId: string, ownView: (mediaType: MediaType, tmdbId: number) => Promise<OwnView>, ownOnly = false): Promise<RequestsDto> {
+    const listed = [...this.#titles(householdId, callerId, ownOnly).values()]
       .sort((left, right) => right.latest.localeCompare(left.latest) || left.tmdbId - right.tmdbId)
       .slice(0, MAX_LISTED_TITLES);
     for (let index = 0; index < listed.length; index += OWN_VIEW_READS) {
@@ -954,12 +1001,13 @@ export class HouseholdRequests {
 
   /**
    * This household's titles, each season (`0` for a movie) with the coarse status its latest record gives it, from the
-   * household's own records only (see list); `byYou` when `callerId` made any of them.
+   * household's own records only (see list); `byYou` when `callerId` made any of them, and
+   * only those they made with `ownOnly`.
    */
-  #titles(householdId: string, callerId?: string): Map<string, ListedTitle> {
+  #titles(householdId: string, callerId?: string, ownOnly = false): Map<string, ListedTitle> {
     const titles = new Map<string, ListedTitle>();
     const records = this.#store.listAppRequestsForHousehold(householdId).map(([, record]) => record)
-      .filter((record) => !record.detached && !record.withdrawn && record.status !== 'deleted')
+      .filter((record) => !record.detached && !record.withdrawn && record.status !== 'deleted' && (!ownOnly || record.jellyfinUserId === callerId))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
     for (const record of records) {
       const key = `${record.mediaType}:${record.tmdbId}`;
@@ -1021,11 +1069,7 @@ export class HouseholdRequests {
     if (!possible || options.signal?.aborted) return Promise.resolve();
     this.#holdCheck ??= this.#refreshWithdrawals(options.signal).catch((error: unknown) => {
       if (options.signal?.aborted) return;
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app title holds could not be checked',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app title holds could not be checked', error);
     }).finally(() => { this.#holdCheck = undefined; });
     return this.#holdCheck;
   }
@@ -1037,11 +1081,7 @@ export class HouseholdRequests {
       await this.#joins.applyTitleHolds(signal ? { signal } : {});
     } catch (error) {
       if (signal?.aborted) return;
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app title holds could not be applied',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app title holds could not be applied', error);
     }
   }
 
@@ -1060,11 +1100,7 @@ export class HouseholdRequests {
         if (!await this.#seerr.requestState(requestId)) gone.push(requestId);
       } catch (error) {
         if (signal?.aborted) break;
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app withdrawal refresh failed',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app withdrawal refresh failed', error);
       }
     }
     if (gone.length === 0) return;
@@ -1102,11 +1138,7 @@ export class HouseholdRequests {
         }
       } catch (error) {
         if (signal?.aborted) return;
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app record refresh failed',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app record refresh failed', error);
       }
     }
   }
@@ -1133,11 +1165,7 @@ export class HouseholdRequests {
         else await this.#recover(id, intent);
       } catch (error) {
         if (signal?.aborted) return;
-        console.error(JSON.stringify({
-          level: 'error',
-          message: 'household app request intent could not be reconciled',
-          detail: error instanceof Error ? error.message : String(error),
-        }));
+        logRequestFailure('household app request intent could not be reconciled', error);
       }
     }
   }
@@ -1249,11 +1277,7 @@ export class HouseholdRequests {
       const title = await this.#seerr.titleRequests(intent.mediaType, intent.tmdbId);
       settled = await this.#settle(intent.mediaType, intent.tmdbId, intent.seasons, title ?? { names: [], requests: [] });
     } catch (error) {
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not settle a request it made',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not settle a request it made', error);
     }
     if (settled === undefined && this.#now() - Date.parse(intent.createdAt) < APP_SETTLE_DEADLINE_MS) return;
     const rule = settled === undefined ? 'unverified' : settled === 'absent' ? undefined : settled;
@@ -1277,11 +1301,7 @@ export class HouseholdRequests {
       await this.#joins.retryDeferredRequests(signal ? { signal } : {});
     } catch (error) {
       if (signal?.aborted) return;
-      console.error(JSON.stringify({
-        level: 'error',
-        message: 'household app could not grant deferred webhooks',
-        detail: error instanceof Error ? error.message : String(error),
-      }));
+      logRequestFailure('household app could not grant deferred webhooks', error);
     }
   }
 
@@ -1432,6 +1452,17 @@ function activeRequest(title: SeerrTitleRecord, mediaType: MediaType, season: nu
 function cancellable(entry: ListedTitle): boolean {
   const statuses = [...entry.seasons.values()];
   return entry.own && statuses.includes('requested') && !statuses.includes('ready');
+}
+
+/** One call's title and stamp, which all its records share. */
+/** Keep the operation and HTTP status without recording arbitrary error text. */
+function logRequestFailure(message: string, error: unknown): void {
+  const upstream = error instanceof JellyfinError || error instanceof SeerrError;
+  console.error(JSON.stringify({ level: 'error', message, ...(upstream ? { status: error.status } : errorMetadata(error)) }));
+}
+
+function callKey(entry: { mediaType: string; tmdbId: number; createdAt: string }): string {
+  return `${entry.mediaType}:${entry.tmdbId}:${entry.createdAt}`;
 }
 
 function isActive(record: AppRequestRecord): boolean {

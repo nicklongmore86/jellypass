@@ -87,6 +87,20 @@ second after the attempt, so no answer tells a member's name from anyone
 else's. The exception is the sign-in rate limit: `429`
 (`too_many_login_attempts`) still answers at once. See [the household access design](household-access.md).
 
+The limit is 20 sign-ins in five minutes, right or wrong, from one client: an
+IPv4 address, or an IPv6 /64 (a home has at least one, and any device in it can
+take any address there). That is far more than a family signing in on every TV
+at once needs. After five failures for one name from other networks in
+15 minutes, sign-ins for that name on the household address wait up to five
+seconds. Each household keeps the 64 most recently seen networks in memory.
+A network expires 30 days after the latest time Jellyfin accepted a member's
+sign-in from it or the gateway accepted a member's token on a route that
+checks membership. Restarting JellyPass clears the list.
+Any name from a remembered network skips the wait and remains subject to
+the per-network sign-in limit. At most 16 sign-ins wait for one name and 256
+in total across households. A request that needs a place when the queue is
+full gets `429` with `Retry-After`.
+
 Quick Connect is never offered on a household hostname, whatever Jellyfin's
 own setting: it signs in whoever authorizes the code, without the membership
 check above. `GET /QuickConnect/Enabled` answers `false`, and every other
@@ -135,7 +149,10 @@ routes, `/MediaSegments/{id}`, `/Shows/{id}/...`, and the `InstantMix` and
 `Similar` routes of an item, together with any `itemId` query parameter on
 them. Before any of them reaches Jellyfin, Jellyfin is asked, with the caller's
 own credentials, whether the caller may see the item; if not, the answer is a
-fixed `404` (`item_not_found`). Item images are the one exception: Jellyfin
+fixed `404` (`item_not_found`). One request has at most two items looked up,
+the path's and the query's, each once however it is spelled; one that names more
+is answered `404` without asking. Lists (`/Items?ids=...`) are not looked up, so
+they may be as long as Jellyfin takes. Item images are the one exception: Jellyfin
 serves them to anyone and clients load them without credentials. Jellyfin's
 live TV routes for its own transcoder (`/LiveTv/LiveRecordings/...`,
 `/LiveTv/LiveStreamFiles/...`) answer `404` on household hostnames.
@@ -152,6 +169,15 @@ with, and Jellyfin checks the caller's own rights there, so those sharing
 routes are relayed unchanged. Jellyfin 10.11.3 itself fails a first share by
 path (`500`) and keeps a share removed by path (`204`); sharing through the
 playlist body works.
+
+Remote control and casting work within the household only: a request that acts
+on a session by its ID (`/Sessions/{id}/Playing`, `/Command`, `/Message`,
+`/System`, `/User` and `/Viewing`, and the `id` or `sessionId` of
+`/Sessions/Capabilities` and `/Sessions/Viewing`) is relayed when everyone
+signed in on that session is a member, the same sessions `GET /Sessions` lists
+there. Any other session answers `404` (`item_not_found`), as one that does not
+exist does, and `502` answers while Jellyfin cannot list its sessions. The
+household's Kids mode narrows it as it does the listing.
 
 The user objects Jellyfin answers with on a household hostname (sign-in,
 `/Users/Me`, `/Users/{id}`, `/Users` and `/Sessions`) leave out the tags JellyPass
@@ -205,13 +231,13 @@ and nowhere else (on the administrator host they do not exist). The
 | `GET` | `/jellypass/app/v1/discover/network/{id}/films?page=N` | A page of the films the service streams **in the US**, from TMDB's where-to-watch data (JustWatch). |
 | `GET` | `/jellypass/app/v1/discover/network/{id}/all?page=N` | The service's series and films mixed (film, series, …): the "Popular on" rows of the web app's Discover page and the phone app's Home. |
 | `GET` | `/jellypass/app/v1/discover/studio/{id}?page=N` | A page of a listed studio's popular movies. |
-| `GET` | `/jellypass/app/v1/movie/{tmdbId}` | One movie; since `apiVersion` 6 with `collection` (`{"id", "name"}` or `null`), the film series it belongs to. |
+| `GET` | `/jellypass/app/v1/movie/{tmdbId}` | One movie (`404` for a kids profile that may not see it, as for a title that does not exist; the same for a series, a season and a collection); since `apiVersion` 6 with `collection` (`{"id", "name"}` or `null`), the film series it belongs to. |
 | `GET` | `/jellypass/app/v1/collection/{id}` | One collection (a film series, since `apiVersion` 6), reached from a film's page: its name, images and films, each a movie card with the household state, its `releaseDate` and whether it is `released`. Films are asked for one "Get this" at a time (`POST /movie/{tmdbId}/get`), each counted against the budgets. |
 | `GET` | `/jellypass/app/v1/tv/{tmdbId}` | One series, with its seasons. |
 | `GET` | `/jellypass/app/v1/tv/{tmdbId}/season/{n}` | One season, with its episodes. |
 | `POST` | `/jellypass/app/v1/movie/{tmdbId}/get` | ["Get this"](#get-this) for a movie (empty body or `{}`): always `202 {"status":"accepted"}`. |
 | `POST` | `/jellypass/app/v1/tv/{tmdbId}/get` | "Get this" for seasons of a series, `{"seasons": [1, 2]}` (1 to 100 seasons from 1 to 999): always `202 {"status":"accepted"}`. |
-| `GET` | `/jellypass/app/v1/requests` | The household's own titles from "Get this", with a coarse status: `{"results": [{"id", "mediaType", "tmdbId", "status", "seasons", "byYou", "cancellable", "requestedOn"}]}` (`requestedOn` is a day, `YYYY-MM-DD`). |
+| `GET` | `/jellypass/app/v1/requests` | The household's own titles from "Get this" (for a kids profile, only those it asked for itself), with a coarse status: `{"results": [{"id", "mediaType", "tmdbId", "status", "seasons", "byYou", "cancellable", "requestedOn"}]}` (`requestedOn` is a day, `YYYY-MM-DD`). |
 | `POST` | `/jellypass/app/v1/requests/{id}/cancel` | Cancels one of the caller's own requests (an `id` from `/requests`, empty body or `{}`): always `202 {"status":"accepted"}`, whatever becomes of it; see [Cancelling](app-design.md#cancelling-step-2c). |
 | `POST` | `/jellypass/app/v1/hidden/movie/{tmdbId}` | "Not interested" (since 4.0.0, `apiVersion` 3): hides a movie from the caller's own Discover lists, See all, service and studio pages, in this household only (empty body or `{}`). `200 {"hidden":true}` whether or not it was hidden already; `409 {"error":"hidden_limit_reached"}` for a new title once the caller hides 2,000. See [Hidden titles](app-design.md#hidden-titles-not-interested-400). |
 | `POST` | `/jellypass/app/v1/hidden/tv/{tmdbId}` | The same for a series (the whole series; seasons are not hidden one by one). |
@@ -301,7 +327,27 @@ The machine-readable contract is [docs/app-api/v1.openapi.json](app-api/v1.opena
   any DeviceId it carries is bound: every `DeviceId` field of every
   `Authorization` and `X-Emby-Authorization` line, `X-Emby-Device-Id`, and
   every `deviceId` query parameter. A request with no DeviceId is judged by
-  its token alone. The official Jellyfin Tizen app is expected to request
+  its token alone. JellyPass's own apps send theirs with every call: the web
+  app this browser's (its own and Jellyfin web's), the TV add-on Jellyfin
+  web's, the mobile app its own. Mobile apps up to 1.6.1, and web app pages and
+  TV add-ons from server 4.9.0 or earlier that are still open, send none and work as before,
+  so a grown-up's token in one of those is not held to the binding. **A DeviceId
+  is what an app says of itself**: a binding keeps the ordinary apps on a child's
+  device to the kids profiles, but does not stop someone able to change
+  what an app sends, or to clear its storage and get a new DeviceId. Give a
+  child's device no grown-up's password.
+  **After updating from 4.9.0 or earlier**, a grown-up still signed in to the web
+  app on a device bound to Kids mode is signed out there the next time the app is
+  opened or reloaded. Until then the app named no device, so a sign-in made before
+  the binding went on working; now it does, and the binding applies to it as it
+  always has in Jellyfin web. The app then shows its sign-in with "Your sign-in
+  has expired, or can't be used on this device. A device set up for kids takes
+  only kids profiles." and lists only the kids profiles. Choose a kids profile
+  there, and use the grown-up's sign-in on another device. If the device should
+  not be a kids one, unbind it (or turn Kids mode off) under **Kids mode…** on the
+  admin site: the saved sign-in then works again, or, if binding or unbinding signed
+  the device out at Jellyfin, the grown-up signs in again. Nobody else's sign-in
+  changes. The official Jellyfin Tizen app is expected to request
   `/Users/Public` without a DeviceId, so a bound TV may still list grown-ups
   in its picker while sign-in and tokens are refused on requests identifying
   that device. This has not yet been verified on a real TV. A Jellyfin
@@ -377,6 +423,18 @@ and `GET_THIS_WINDOW_SECONDS` (see the
 `429 {"error":"too_many_requests","retryAfterSeconds":N}` with a `Retry-After: N`
 header, the whole seconds until the limit that refused it starts again, and the
 apps say "Too many tries. Try again in N minutes." (rounded up).
+
+**Daily limit.** A member may also ask for at most 30 titles in any 24 hours
+(`GET_THIS_DAILY_LIMIT_PER_USER`), refused with the same `429` and the seconds
+until their next one. One call counts one, whatever seasons it asks for, and
+the same whether the title is requested in Seerr, already requested by someone
+else or already in Jellyfin, so the limit says nothing about other households.
+It is counted from the household's saved requests and holds across restarts. A
+call that leaves no request (not allowed to ask, already in the library or
+asked for, refused by Seerr, an error) does not count, nor does a request that
+failed or was declined. Cancelling a counted request leaves its place used.
+The cancel call itself uses no daily place and is subject to the short-window
+limits above.
 
 **All missing seasons and collections.** A series page has **Get all missing
 seasons**: one press sends the same single call as Select all then Get this,
@@ -523,7 +581,8 @@ switched off (those answer the same fixed `404`).
   the browser's storage for this address), so **the app and Jellyfin web share
   one session**: **Play** opens Jellyfin web already signed in, and signing in on
   `/web/` signs the app in. The only other thing the app stores is a random
-  device ID of its own. **Sign out** (in the Account tab's member card) revokes the session at
+  device ID of its own, sent with its calls beside Jellyfin web's (see Kids mode
+  above). **Sign out** (in the Account tab's member card) revokes the session at
   Jellyfin and clears it from the browser, so it **also signs Jellyfin web out**
   on that address (they are one session). The app API forgets the token as
   the sign-out passes through, so it is refused at once there too. **Open Jellyfin to sign in** stays under the picker as a

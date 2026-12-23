@@ -7,6 +7,7 @@ import type { HouseholdAddressEntry } from './household-addresses.js';
 import { JellyfinError, type JellyfinClient } from './jellyfin.js';
 import { Metrics } from './metrics.js';
 import { RECENT_REQUESTS_LIMIT, SeerrError, type SeerrClient } from './seerr.js';
+import type { ForgetPerson, PersonRecords } from './person-records.js';
 import { normalizeId, TV_ADDON_LOCKED, UNKNOWN_REQUESTER, type GrantMove, type GrantRemainder, type GrantStore, type HiddenTitle, type HideTitleResult } from './store.js';
 import type {
   AccessGroup,
@@ -19,6 +20,7 @@ import type {
   GrantRecord,
   IgnoredWebhook,
   JellyfinItem,
+  JellyfinSession,
   JellyfinUser,
   KeptRestricted,
   LibraryCatalogItem,
@@ -37,6 +39,7 @@ const AVAILABLE_MEDIA_STATUSES = new Set([4, 5]);
 // Seerr (v3.5.0) request statuses: 2 = approved, 5 = completed. Pending (1), declined (3) and failed (4) requests are
 // listed too, and their media can be available through someone else's request.
 const GRANTABLE_REQUEST_STATUSES = new Set([2, 5]);
+const DECLINED_REQUEST_STATUS = 3;
 
 /** What a household app join did: see AccessService.joinHousehold. */
 export type HouseholdJoinResult = 'joined' | 'already' | 'refused' | 'ungranted' | 'error' | 'cancelled';
@@ -116,6 +119,9 @@ export interface GroupDeletion {
   confirmation: string;
 }
 
+/** The titles that only a person is on, which forgetting them would make public (see AccessService.forgetPerson). */
+export type PersonDeletion = Omit<GroupDeletion, 'groupId'>;
+
 export class UserProvisioningError extends Error {
   public constructor(
     public readonly user: { id: string; name: string },
@@ -182,6 +188,8 @@ export class AccessService {
   readonly #backfillMissingItems = new Set<string>();
   /** The owners of each grant (by item ID) Jellyfin did not have when it was last applied (see #noteMissingOwners). */
   readonly #missingOwners = new Map<string, string[]>();
+  /** The accounts found or made blocked from every title private to others, since the start (see #isSettled). */
+  readonly #met = new Set<string>();
   /** Each title hold's last turn in #applyTitleHolds (see #holdTurn), so the least recently checked go first. */
   readonly #holdTurns = new Map<string, number>();
   #holdTurn = 0;
@@ -449,7 +457,7 @@ export class AccessService {
             groupIds: this.#grantGroups(requestId, hold.requesterId ?? UNKNOWN_REQUESTER),
             mediaType: hold.mediaType,
           });
-          console.log(JSON.stringify({ level: 'info', message: 'household app title held: its cancelled request was deleted in Seerr', requestId, itemId: grant.itemId }));
+          console.log(JSON.stringify({ level: 'info', message: 'household app title held: its cancelled request was deleted in Seerr', requestId }));
           await this.#reconcileGrant(grant, signal);
           throwIfAborted(signal);
           await this.#settleAppRequests(grant.itemId, requestId, signal);
@@ -530,6 +538,11 @@ export class AccessService {
     return this.#jellyfin.getUsers();
   }
 
+  /** Every session Jellyfin has now, for a household address to tell its members' own from the rest. */
+  public listJellyfinSessions(): Promise<JellyfinSession[]> {
+    return this.#jellyfin.getSessions();
+  }
+
   public isPasswordless(userId: string): boolean {
     return this.#store.listPasswordlessUserIds().includes(userId.toLowerCase());
   }
@@ -583,8 +596,10 @@ export class AccessService {
       }
       let updatedGroup: AccessGroup;
       try {
-        if (created.Policy.IsHidden !== false) {
-          created.Policy = { ...created.Policy, IsHidden: false };
+        // Blocked from every other household's titles in its first policy change, before anyone is told it exists.
+        const blockedTags = this.#blockedTags(created, group.id);
+        if (created.Policy.IsHidden !== false || blockedTags) {
+          created.Policy = { ...created.Policy, IsHidden: false, ...(blockedTags ? { BlockedTags: blockedTags } : {}) };
           await this.#jellyfin.updatePolicy(created.Id, created.Policy);
         }
         if (!input.password) await this.#store.setUserPasswordless(created.Id, true);
@@ -613,6 +628,88 @@ export class AccessService {
         throw new UserProvisioningError(user, 'seerr', updatedGroup, error);
       }
     });
+  }
+
+  /**
+   * The grants of titles private to others that a user is not blocked from, of `grants`; none for an administrator, who
+   * is never blocked. `joining` is a household they are about to be a member of, whose titles are left out.
+   */
+  #notBlocked(user: JellyfinUser, grants: GrantRecord[], joining?: string): GrantRecord[] {
+    if (user.Policy?.IsAdministrator === true) return [];
+    const userId = normalizeId(user.Id);
+    const present = new Set((user.Policy?.BlockedTags ?? []).map((tag) => tag.toLowerCase()));
+    return grants.filter((grant) => grant.active && !present.has(accessTag(grant.itemId).toLowerCase())
+      && !(joining !== undefined && grant.groupIds.includes(joining)) && !this.#store.resolveOwners(grant).includes(userId));
+  }
+
+  /**
+   * The user's blocked tags with those of every title private to others added, or undefined when none is missing (see
+   * #notBlocked). Adds only: what a user may see again is a reconciliation's to unblock.
+   */
+  #blockedTags(user: JellyfinUser, joining?: string): string[] | undefined {
+    const missing = this.#notBlocked(user, this.#store.list(), joining).map((grant) => accessTag(grant.itemId));
+    return missing.length > 0 ? [...(user.Policy?.BlockedTags ?? []), ...missing] : undefined;
+  }
+
+  /**
+   * Blocks each of these users, as Jellyfin just listed them, from every private title that is not theirs and that they
+   * are not blocked from yet, one policy change each: an account JellyPass has not met before would otherwise see those
+   * titles until each is reconciled. Only within #exclusive, as a policy is written whole.
+   */
+  async #blockUnseen(users: JellyfinUser[], options: { joining?: string; signal?: AbortSignal; repairKids?: boolean } = {}): Promise<void> {
+    for (const user of users) {
+      const blockedTags = this.#blockedTags(user, options.joining);
+      const kids = options.repairKids && !user.Policy?.IsAdministrator ? this.#activeKidsPolicy(user.Id) : undefined;
+      if (blockedTags || kids) throwIfAborted(options.signal);
+      if (kids) {
+        if (await this.#repairKidsPolicy(user, kids.userId, kids.state, blockedTags)) this.#metrics.increment('jfa_policy_updates_total');
+      } else if (blockedTags) {
+        await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: blockedTags });
+        this.#metrics.increment('jfa_policy_updates_total');
+      }
+      this.#met.add(normalizedIdKey(user.Id));
+    }
+  }
+
+  /**
+   * Makes sure a member signing in on a household address is blocked from other households' titles, before they get
+   * their token. `listed` is the member as the user list read for the sign-in has them, some seconds ago: someone
+   * already blocked, as nearly everyone is, costs no call to Jellyfin.
+   *
+   * Only an account JellyPass has not blocked yet waits for the write queue, which a long reconciliation can hold for
+   * minutes. A returning member does not (see #isSettled): a title they are not blocked from yet is one the queue is
+   * still applying, to them as to everyone signed in already.
+   */
+  public async protectMember(listed: { Id: string }): Promise<void> {
+    // As they were before the member is read again: whatever was applied by then is in the policy read.
+    const grants = this.#store.list();
+    if (!this.#activeKidsPolicy(listed.Id) && this.#isSettled(listed as JellyfinUser, grants)) return;
+    const current = await this.#jellyfin.getUser(listed.Id);
+    const kids = current.Policy?.IsAdministrator ? undefined : this.#activeKidsPolicy(current.Id);
+    if (this.#isSettled(current, grants) && (!kids || this.#kidsDrift(current, kids.state).loose.length === 0)) return;
+    await this.#exclusive(async () => this.#blockUnseen([await this.#jellyfin.getUser(listed.Id)], { repairKids: true }));
+  }
+
+  #activeKidsPolicy(userId: string): { userId: string; state: KidsProfilePolicyState } | undefined {
+    const key = normalizedIdKey(userId);
+    const entry = Object.entries(this.#store.getKidsPolicies()).find(([id]) => normalizedIdKey(id) === key);
+    if (!entry?.[1].appliedRevision) return undefined;
+    const [storedId, state] = entry;
+    const kids = this.#store.getHouseholdKids(state.householdId);
+    return kids?.enabled && kids.profileIds.some((id) => normalizedIdKey(id) === key) ? { userId: storedId, state } : undefined;
+  }
+
+  /**
+   * Whether a user is blocked from every title private to others but those still being applied: one never applied to
+   * anyone, and, for an account blocked from everything before (#met), one whose audience changed or that failed and is
+   * to be tried again. A title applied (`synced`) that they are not blocked from means a new account, or a policy reset
+   * in Jellyfin.
+   */
+  #isSettled(user: JellyfinUser, grants: GrantRecord[]): boolean {
+    const key = normalizedIdKey(user.Id);
+    const missing = this.#notBlocked(user, grants).filter(({ sync }) => sync.state !== 'pending' || sync.lastSuccessAt);
+    if (missing.length === 0) this.#met.add(key);
+    return missing.length === 0 || (this.#met.has(key) && missing.every(({ sync }) => sync.state !== 'synced'));
   }
 
   public searchLibrary(query: string): Promise<LibraryItemSummary[]> {
@@ -864,6 +961,41 @@ export class AccessService {
     }
     return { corrected, loose };
   }
+  #validatedKidsSnapshot(user: JellyfinUser): ManagedPolicy {
+    this.#refuseKidsPolicy(user.Policy);
+    const current = snapshot(user.Policy);
+    if (!validateManaged(current)) throw new Error('invalid Kids policy data from Jellyfin');
+    return current;
+  }
+
+  /** Determine the correction without widening a stricter setting already present in Jellyfin. */
+  #kidsDrift(user: JellyfinUser, state: KidsProfilePolicyState) {
+    const { corrected, loose } = this.#correctKidsDrift(this.#validatedKidsSnapshot(user), state.applied);
+    if (!validateManaged(corrected)) throw new Error('invalid Kids drift correction');
+    return { corrected, loose };
+  }
+
+  /** Repairs and records the current drift inside the policy write queue. */
+  async #repairKidsPolicy(user: JellyfinUser, userId: string, state: KidsProfilePolicyState, blockedTags?: string[]): Promise<boolean> {
+    const { corrected, loose } = this.#kidsDrift(user, state);
+    const changed = loose.length > 0 || blockedTags !== undefined;
+    if (changed) {
+      const policy = mergeManaged(user.Policy, corrected);
+      if (blockedTags) policy.BlockedTags = blockedTags;
+      await this.#jellyfin.updatePolicy(user.Id, policy);
+      if (loose.length) {
+        console.warn(JSON.stringify({ level: 'warn', message: 'Kids looser policy drift corrected', profile: deviceHash(userId), fields: loose.map(d => d.field) }));
+      }
+    }
+    const fields = differences(corrected, state.applied).map(d => d.field);
+    if (fields.length) {
+      const detectedAt = JSON.stringify(fields) === JSON.stringify(state.drift?.fields) ? state.drift!.detectedAt : new Date().toISOString();
+      state.drift = { fields, looser: false, detectedAt };
+    } else delete state.drift;
+    await this.#store.setKidsPolicy(userId, state);
+    return changed;
+  }
+
   public async reconcileKidsPolicies(groupId?: string, reapply = false) {
     const tick = reapply ? undefined : ++this.#kidsReconcileTick;
     const missing = new Set<string>();
@@ -873,25 +1005,15 @@ export class AccessService {
         await this.#exclusive(async () => {
           const state = this.#store.getKidsPolicies()[userId];
           if (!state) return;
-          const user = await this.#kidsPolicyUser(userId);
+          let user = await this.#kidsPolicyUser(userId);
           const kids = this.#store.getHouseholdKids(state.householdId);
           if (!state.appliedRevision || !kids?.enabled || !kids.profileIds.includes(userId)) return;
-          this.#refuseKidsPolicy(user.Policy);
-          let current = snapshot(user.Policy);
-          if (!validateManaged(current)) throw new Error('invalid Kids policy data from Jellyfin');
-          if (reapply) { await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, state.applied)); current = snapshot((await this.#kidsPolicyUser(userId)).Policy); }
-          const { corrected, loose } = this.#correctKidsDrift(current, state.applied);
-          if (loose.length) {
-            if (!validateManaged(corrected)) throw new Error('invalid Kids drift correction');
-            await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, corrected)); current = corrected;
-            console.warn(JSON.stringify({ level: 'warn', message: 'Kids looser policy drift corrected', profile: deviceHash(userId), fields: loose.map(d => d.field) }));
+          if (reapply) {
+            this.#validatedKidsSnapshot(user);
+            await this.#jellyfin.updatePolicy(userId, mergeManaged(user.Policy, state.applied));
+            user = await this.#kidsPolicyUser(userId);
           }
-          const fields = differences(current, state.applied).map(d => d.field);
-          if (fields.length) {
-            const sameFields = JSON.stringify(fields) === JSON.stringify(state.drift?.fields);
-            state.drift = { fields, looser: false, detectedAt: sameFields ? state.drift!.detectedAt : new Date().toISOString() };
-          } else delete state.drift;
-          await this.#store.setKidsPolicy(userId, state); // The store skips identical snapshots.
+          await this.#repairKidsPolicy(user, userId, state);
         });
       } catch (error) {
         if (error instanceof JellyfinError && error.status === 404) missing.add(userId);
@@ -1221,8 +1343,8 @@ export class AccessService {
       if (change) {
         joined.push(change.current);
         result = 'joined';
-        const join = change.current.joins?.at(-1);
-        console.log(JSON.stringify({ level: 'info', message: 'household app join', userId, itemId: change.current.itemId, groupIds: join?.groupIds ?? [] }));
+        // Who joined which title, and when, is on the grant (its joins); the log is no second record of it.
+        console.log(JSON.stringify({ level: 'info', message: 'household app join' }));
         continue;
       }
       const grant = this.#store.get(itemId);
@@ -1337,7 +1459,7 @@ export class AccessService {
    */
   async #grantAsJoin(itemId: string, requestId: string, signal?: AbortSignal): Promise<GrantRecord | null> {
     await this.#store.markRequestsHandled([requestId]);
-    console.log(JSON.stringify({ level: 'info', message: 'household app request granted as a join', requestId, itemId: normalizeId(itemId) }));
+    console.log(JSON.stringify({ level: 'info', message: 'household app request granted as a join', requestId }));
     await this.#settleAppRequests(itemId, requestId, signal);
     return this.#store.get(itemId) ?? null;
   }
@@ -1399,7 +1521,34 @@ export class AccessService {
       if (!this.#requesterWithdrew(event.request.id)) throw new Error(`Seerr request ${event.request.id} is missing a Jellyfin user ID`);
       userId = UNKNOWN_REQUESTER;
     }
-    return { itemId, userId, ...(mediaType ? { mediaType } : {}) };
+    const requester = this.#recordedRequester(event.request.id, userId);
+    // Private either way, as nobody is that account; asked only where it may name someone forgotten.
+    const forgotten = requester !== UNKNOWN_REQUESTER && this.#mayBeForgotten()
+      && await this.#listedUsers().then((users) => this.#isUnknownPerson(requester, new Set(users.map((user) => normalizeId(user.Id)))), () => false);
+    return { itemId, userId: forgotten ? UNKNOWN_REQUESTER : requester, ...(mediaType ? { mediaType } : {}) };
+  }
+
+  /**
+   * Whom a grant records for a request: the requester Seerr names, but nobody for one withdrawn with no requester
+   * (AppWithdrawal `requesterId`): it gives them nothing, and they may have been forgotten since (see forgetPerson).
+   */
+  #recordedRequester(requestId: string, userId: string): string {
+    const withdrawal = this.#store.getAppWithdrawal(requestId);
+    return withdrawal?.requester && !withdrawal.requesterId ? UNKNOWN_REQUESTER : userId;
+  }
+
+  /**
+   * Whether a request made at `createdAt` (unknown: whenever) by someone nobody knows (see #isUnknownPerson) may be that
+   * of a person forgotten while no Seerr could say what they had asked for (GrantState.forgottenWithoutSeerrAt).
+   */
+  #mayBeForgotten(createdAt?: string): boolean {
+    const at = this.#store.forgottenWithoutSeerrAt();
+    return at !== undefined && !(Date.parse(createdAt ?? '') > Date.parse(at));
+  }
+
+  /** Whether neither Jellyfin (its users' normalized IDs) nor any household has this requester. */
+  #isUnknownPerson(userId: string, knownUserIds: ReadonlySet<string>): boolean {
+    return userId !== UNKNOWN_REQUESTER && !knownUserIds.has(normalizeId(userId)) && this.#store.listGroupIdsForUser(userId).length === 0;
   }
 
   /**
@@ -1441,7 +1590,8 @@ export class AccessService {
             : await seerr.getRequest(requestId);
           throwIfAborted(signal);
           const itemId = requestItemId(request);
-          const userId = request.requestedBy?.jellyfinUserId || (withdrew ? UNKNOWN_REQUESTER : undefined);
+          const requester = request.requestedBy?.jellyfinUserId || (withdrew ? UNKNOWN_REQUESTER : undefined);
+          let userId = requester && this.#recordedRequester(requestId, requester);
           const existing = itemId ? this.#store.get(itemId) : undefined;
           if (!itemId || userId === undefined || (existing && (Object.keys(existing.requests).length === 0 || requestId in existing.requests))) {
             result.skipped += 1;
@@ -1450,9 +1600,12 @@ export class AccessService {
           knownUserIds ??= new Set((await this.#listedUsers()).map((user) => normalizeId(user.Id)));
           throwIfAborted(signal);
           // A deleted requester a household still lists: the title is that household's, so it is granted all the same.
-          if (userId !== UNKNOWN_REQUESTER && !knownUserIds.has(normalizeId(userId)) && this.#store.listGroupIdsForUser(userId).length === 0) {
-            result.skipped += 1;
-            continue;
+          if (this.#isUnknownPerson(userId, knownUserIds)) {
+            if (!this.#mayBeForgotten(request.createdAt)) {
+              result.skipped += 1;
+              continue;
+            }
+            userId = UNKNOWN_REQUESTER;
           }
           try {
             await this.#jellyfin.getItem(itemId);
@@ -1496,7 +1649,7 @@ export class AccessService {
           throwIfAborted(signal);
           result.granted.push(grant.itemId);
           this.#metrics.increment('jfa_request_backfill_total', { result: 'granted' });
-          console.log(JSON.stringify({ level: 'info', message: 'request backfill granted item', requestId, itemId: grant.itemId, groupIds: grant.groupIds }));
+          console.log(JSON.stringify({ level: 'info', message: 'request backfill granted item', requestId }));
         } catch (error) {
           rethrowIfCancelled(error, signal);
           result.failed += 1;
@@ -1527,6 +1680,12 @@ export class AccessService {
       const plans: ChangePlan[] = [];
       const errors: Error[] = [];
       if (!options.dryRun) await this.#applyTitleHolds(options.signal);
+      if (!options.dryRun && this.#store.list().some((grant) => grant.active && grant.sync.lastSuccessAt && grant.sync.state !== 'orphaned')) {
+        // An account made in Jellyfin since the last run is blocked from every title now, not as each one's turn comes
+        // (which a title not applied yet has in this run).
+        // Should this fail, each title still is reconciled below, and reports its own failure.
+        await this.#listedUsers().then((users) => this.#blockUnseen(users, options)).catch((error: unknown) => rethrowIfCancelled(error, options.signal));
+      }
       for (const { itemId } of this.#store.list()) {
         throwIfAborted(options.signal);
         // Re-read: a grant moved earlier in this run may have been deleted, or merged into this one.
@@ -1730,7 +1889,9 @@ export class AccessService {
 
   public upsertGroup(input: { id: string; name: string; userIds: string[] }): Promise<AccessGroup> {
     return this.#exclusive(async () => {
-      await this.#validateUsers(input.userIds);
+      const members = await this.#validateUsers(input.userIds);
+      // Before the household is stored: a member who cannot be blocked from other households' titles is not added.
+      await this.#blockUnseen(members, { joining: normalizeId(input.id) });
       const group = await this.#store.upsertGroup(input);
       await this.#reconcileReferencingGroup(group.id);
       return group;
@@ -1744,14 +1905,9 @@ export class AccessService {
 
   #groupDeletion(groupId: string): GroupDeletion {
     const id = normalizeId(groupId);
-    const names = new Map(this.#store.getCatalog().items.map((item) => [normalizeId(item.id), item.name]));
-    const titles = this.#store.listItemsOnlyInGroup(id).map((itemId) => {
-      const name = names.get(itemId);
-      return { itemId, ...(name !== undefined ? { name } : {}) };
-    });
+    const titles = this.#titled(this.#store.listItemsOnlyInGroup(id));
     // The group's creation time too, so an answer about a deleted group is none about another made under its ID.
-    const seen = JSON.stringify([id, this.#store.getGroup(id)?.createdAt, titles.map((title) => title.itemId)]);
-    return { groupId: id, titles, confirmation: createHash('sha256').update(seen).digest('hex') };
+    return { groupId: id, titles, confirmation: confirmationOf([id, this.#store.getGroup(id)?.createdAt, titles.map((title) => title.itemId)]) };
   }
 
   /**
@@ -1785,17 +1941,132 @@ export class AccessService {
     });
   }
 
+  /** The people JellyPass holds records of whose Jellyfin account is gone: who can be forgotten (see forgetPerson). */
+  public async listDeletedPeople(): Promise<PersonRecords[]> {
+    const listed = new Set((await this.#listedUsers()).map((user) => normalizedIdKey(user.Id)));
+    return this.#store.listPeople().filter((person) => !listed.has(normalizedIdKey(person.userId)));
+  }
+
+  /** What forgetting a person would leave public (see PersonDeletion), without changing anything. */
+  public previewForgetPerson(userId: string): Promise<PersonDeletion> {
+    return this.#exclusive(() => this.#personDeletion(userId));
+  }
+
+  /**
+   * Refuses a person who cannot be forgotten: one Jellyfin still has (their next sign-in, request or household save
+   * would only record them again), one JellyPass has no records of, and one whose "Get this" request is still being
+   * settled, as its intent says whose request it is.
+   */
+  async #personDeletion(userId: string): Promise<PersonDeletion> {
+    const key = normalizedIdKey(userId);
+    if ((await this.#listedUsers()).some((user) => normalizedIdKey(user.Id) === key)) {
+      throw new ConflictError('Jellyfin still has this account, so JellyPass would record it again; delete it in Jellyfin first', 'person_account_exists');
+    }
+    if (!this.#store.listPeople().some((person) => normalizedIdKey(person.userId) === key)) throw new Error('person not found: JellyPass holds no records of this account');
+    if (this.#store.hasPendingAppRequests(userId)) {
+      throw new ConflictError('a request this person made is still being settled; try again in a few minutes', 'person_request_in_progress');
+    }
+    const titles = this.#titled(this.#store.listItemsOnlyForPerson(userId));
+    return { titles, confirmation: confirmationOf(['person', key, titles.map((title) => title.itemId)]) };
+  }
+
+  /**
+   * Forgets a person whose Jellyfin account is gone: removes them from every record JellyPass keeps (see
+   * forgetPersonIn). As for deleteGroup, titles only they are on need a decision (`keep` restricted for nobody, or
+   * `release`) shown to be made on exactly those titles, or it is refused, listing them, and nothing changes.
+   *
+   * What they requested in Seerr and JellyPass has not granted yet is held for no household should it still arrive (see
+   * AppWithdrawal; a household that followed the title joins it as usual): their account no longer says whose it is, so
+   * it would otherwise be left public. Seerr is read for it before anything changes, and not in the write queue; one that
+   * cannot be read refuses the change. With no Seerr configured nobody can say what they asked for, so the state notes
+   * when that was, and what a later webhook or a Seerr set up since names for someone unknown is held for nobody.
+   */
+  public async forgetPerson(userId: string, choice: { titles?: 'keep' | 'release'; confirmation?: string } = {}): Promise<{ keptRestricted: string[]; released: string[] }> {
+    const decided = async () => {
+      const { titles, confirmation } = await this.#personDeletion(userId);
+      if (titles.length > 0 && (!choice.titles || choice.confirmation !== confirmation)) {
+        const changed = choice.titles !== undefined && choice.confirmation !== undefined;
+        throw new ConflictError(
+          changed
+            ? 'the titles only this person is on have changed since they were listed; nothing was removed, so review them again'
+            : `${titles.length} title(s) are restricted only for this person and would become visible to every user; nothing was removed, so choose whether to keep them restricted or release them`,
+          changed ? 'person_titles_changed' : 'person_titles_unrestricted',
+          { titles, confirmation },
+        );
+      }
+      return titles.map((title) => title.itemId);
+    };
+    await this.#exclusive(decided);
+    const key = normalizedIdKey(userId);
+    const requestsUnknown = this.#seerr === undefined;
+    const requests = (await this.#seerr?.listRequestsSince(new Date(0)) ?? [])
+      .filter((request) => request.status !== DECLINED_REQUEST_STATUS && normalizedIdKey(request.requestedBy?.jellyfinUserId ?? '') === key);
+    return this.#exclusive(async () => {
+      const itemIds = await decided();
+      const outstanding = await this.#outstandingRequests(requests);
+      if (this.#store.hasPendingAppRequests(userId)) {
+        throw new ConflictError('a request this person made is still being settled; try again in a few minutes', 'person_request_in_progress');
+      }
+      const released = await this.#store.forgetPerson(userId, { unrestricted: choice.titles ?? 'keep', ...outstanding, requestsUnknown });
+      for (const [itemId, owners] of this.#missingOwners) {
+        const left = owners.filter((id) => normalizedIdKey(id) !== key);
+        if (left.length > 0) this.#missingOwners.set(itemId, left);
+        else this.#missingOwners.delete(itemId);
+      }
+      this.#met.delete(key);
+      for (const kids of [this.#kidsMissingWarnings, this.#kidsMissingObservations]) for (const id of kids.keys()) if (normalizedIdKey(id) === key) kids.delete(id);
+      console.log(JSON.stringify({ level: 'info', message: 'person forgotten', keptRestricted: released.length > 0 ? 0 : itemIds.length, released: released.length }));
+      for (const grant of released) await this.#reconcileGrant(grant);
+      return choice.titles === 'release' ? { keptRestricted: [], released: itemIds } : { keptRestricted: itemIds, released: [] };
+    });
+  }
+
+  /** What to do with a forgotten person's Seerr requests that are not handled yet (see ForgetPerson); in the write queue. */
+  async #outstandingRequests(requests: SeerrRequest[]): Promise<Pick<ForgetPerson, 'withdraw' | 'covered'>> {
+    const withdraw: ForgetPerson['withdraw'] = [];
+    const covered: ForgetPerson['covered'] = [];
+    const tombstones = this.#store.listAppSafetyTombstones();
+    for (const request of requests) {
+      const requestId = String(request.id);
+      // Handled already, or its grant follows the join rules whoever made it.
+      if (this.#store.hasHandledRequest(requestId) || this.#grantsAsJoin(requestId) || tombstones.some((tombstone) => tombstone.requestIds.includes(requestId))) continue;
+      const facts = await this.#requestFacts(requestId, request);
+      if (!facts) throw new Error(`Seerr request ${requestId} could not be read`);
+      const title = { requestId, mediaType: facts.mediaType, tmdbId: facts.tmdbId };
+      if (tombstones.some((tombstone) => tombstone.jellyfinUserId !== undefined && Date.now() < Date.parse(tombstone.expiresAt) && covers(tombstone, requestId, facts))) {
+        covered.push(title);
+        continue;
+      }
+      // Available already: only the backfill could still grant it, so it is held no longer than a request that old would be.
+      const available = AVAILABLE_MEDIA_STATUSES.has(requestMediaStatus(request) ?? 0);
+      withdraw.push({ ...title, titleHold: !available && request.is4k !== true, createdAt: new Date(available && facts.createdAt !== undefined ? facts.createdAt : Date.now()).toISOString() });
+    }
+    return { withdraw, covered };
+  }
+
+  /** These items with their names, as the synchronized catalog has them. */
+  #titled(itemIds: string[]): GroupDeletion['titles'] {
+    const names = new Map(this.#store.getCatalog().items.map((item) => [normalizeId(item.id), item.name]));
+    return itemIds.map((itemId) => {
+      const name = names.get(itemId);
+      return { itemId, ...(name !== undefined ? { name } : {}) };
+    });
+  }
+
   async #reconcileReferencingGroup(groupId: string): Promise<void> {
     for (const grant of this.#store.list().filter((entry) => entry.groupIds.includes(groupId))) {
       await this.#reconcileGrant(grant);
     }
   }
 
-  async #validateUsers(userIds: string[]): Promise<void> {
+  /** The Jellyfin users with these IDs; throws if Jellyfin does not have one of them. */
+  async #validateUsers(userIds: string[]): Promise<JellyfinUser[]> {
     const users = await this.#jellyfin.getUsers();
     const known = new Set(users.map((user) => normalizeId(user.Id)));
     const missing = userIds.map(normalizeId).filter((id) => !known.has(id));
     if (missing.length > 0) throw new Error(`Jellyfin user not found: ${missing.join(', ')}`);
+    const wanted = new Set(userIds.map(normalizeId));
+    return users.filter((user) => wanted.has(normalizeId(user.Id)));
   }
 
   async #validateManualAudience(userIds: string[], groupIds: string[]): Promise<JellyfinUser[]> {
@@ -2211,7 +2482,7 @@ export class AccessService {
       if (change.action === 'none') continue;
       throwIfAborted(signal);
       const user = context.users.find((entry) => entry.Id === change.userId);
-      if (!user) throw new Error(`Jellyfin user disappeared during reconciliation: ${change.userId}`);
+      if (!user) throw new Error(`Jellyfin user disappeared during reconciliation: ${deviceHash(change.userId)}`);
       await this.#jellyfin.updatePolicy(user.Id, { ...user.Policy, BlockedTags: change.after });
       this.#metrics.increment('jfa_policy_updates_total');
     }
@@ -2309,6 +2580,10 @@ function isDue(grant: GrantRecord): boolean {
 // A 4K request never falls back to the HD item: it must not privatize an HD title that is public.
 function requestItemId(request: SeerrRequest): string | undefined {
   return request.is4k ? request.media?.jellyfinMediaId4k : request.media?.jellyfinMediaId;
+}
+
+function confirmationOf(seen: unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(seen)).digest('hex');
 }
 
 function requestMediaStatus(request: SeerrRequest): number | undefined {

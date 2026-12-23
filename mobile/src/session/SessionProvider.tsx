@@ -37,7 +37,7 @@ import { createRequestFilterStore, type RequestFilterStore } from '../requests/f
 import { createTitleCache, type TitleCache } from '../requests/titleCache';
 import { createAsked, type Asked } from '../title/asked';
 import { clientIdentity } from './identity';
-import { clearSessionIf, readSession, writeSession, type StoredSession } from './store';
+import { clearSessionIf, readSession, storedDeviceId, writeSession, type StoredSession } from './store';
 
 export type Phase =
   | { kind: 'starting' }
@@ -167,6 +167,12 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
     [fetch, identity, now],
   );
 
+  // The device ID this install signs in with, kept here once it has been read. Read only: a call never makes one.
+  const deviceId = useMemo(() => {
+    let known: string | undefined;
+    return async () => (known ??= await storedDeviceId());
+  }, []);
+
   // The phase as of the last move, for an answer that comes back later.
   const phaseRef = useRef<Phase>(phase);
   // The overlay and the titles in use now (below), for the moves that forget them.
@@ -194,7 +200,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
   const check = useCallback(
     async (session: StoredSession) => {
       const mine = move({ kind: 'checking', session });
-      const api = createApiClient({ address: session.address, token: () => session.token, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) });
+      const api = createApiClient({ address: session.address, token: () => session.token, deviceId, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) });
       try {
         const me = await api.me();
         if (generation.current === mine) move({ kind: 'signedIn', session, me });
@@ -209,7 +215,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
         move({ kind: 'stalled', session, problem: stalledKind(error), ...(wait ? { retryAt: clock() + wait * 1000 } : {}) });
       }
     },
-    [fetch, now, clock, move, forget],
+    [fetch, deviceId, now, clock, move, forget],
   );
 
   useEffect(() => {
@@ -270,7 +276,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
   const { api, asked, titles, requestFilters, hideHeld, rowPages, hiddenTitles } = useMemo(
     () => ({
       api: signedIn
-        ? createApiClient({ address: signedIn.address, token: () => signedIn.token, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) })
+        ? createApiClient({ address: signedIn.address, token: () => signedIn.token, deviceId, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) })
         : undefined,
       asked: createAsked(),
       titles: createTitleCache(),
@@ -279,7 +285,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       rowPages: createRowPages(),
       hiddenTitles: createHiddenTitles(),
     }),
-    [signedIn, fetch, now],
+    [signedIn, deviceId, fetch, now],
   );
   useEffect(() => {
     askedRef.current = asked;

@@ -1,0 +1,8 @@
+{
+  "name": "jellypass-eas-cli",
+  "private": true,
+  "description": "EAS CLI and everything it depends on, locked, for .github/workflows/mobile-release.yaml. To change the version: mobile/README.md, Release builds.",
+  "dependencies": {
+    "eas-cli": "25.3.0"
+  }
+}

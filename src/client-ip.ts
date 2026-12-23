@@ -35,6 +35,22 @@ export function canonicalIp(value: string): string | undefined {
 }
 
 /**
+ * What a client's sign-ins are counted under, from its canonical address (see {@link canonicalIp}): an IPv4 address
+ * itself, and an IPv6 address's /64, as a /64 is one network whose every address one client can use. An address in
+ * NAT64's well-known prefix (64:ff9b::/96), a /64 that holds every IPv4 client, is the IPv4 address it stands for.
+ * Anything else (`unknown`) is kept as it is.
+ */
+export function clientNetwork(address: string): string {
+  if (isIP(address) !== 6) return address;
+  const [head = '', tail] = address.split('::');
+  const left = head.split(':').filter(Boolean);
+  const right = (tail ?? '').split(':').filter(Boolean);
+  const groups = [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right];
+  if (groups.slice(0, 6).join(':') === '64:ff9b:0:0:0:0') return canonicalIp(`::ffff:${groups[6]}:${groups[7]}`) ?? address;
+  return `${groups.slice(0, 4).join(':')}::/64`;
+}
+
+/**
  * Canonical address (see {@link canonicalIp}) from a socket or a forwarding-header entry, which may also be written as
  * `[ipv6]`, `[ipv6]:port` or `ipv4:port`. Returns undefined for anything else, including an invalid port.
  */

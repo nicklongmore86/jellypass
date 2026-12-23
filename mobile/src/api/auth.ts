@@ -2,9 +2,12 @@
 // (contract)"). Values are percent-encoded, as the PWA does for the token, and Jellyfin decodes them. Neither header
 // is ever logged.
 
-/** Every API call (and sign-out): the token, and nothing else that identifies the caller. */
-export function tokenAuthorization(token: string): string {
-  return `MediaBrowser Token="${encodeValue(token)}"`;
+/**
+ * Every API call: the token and, when it is known, the device ID the sign-in was made with, so the server can tell which
+ * device the token is used on. Sign-out sends the token alone.
+ */
+export function tokenAuthorization(token: string, deviceId?: string): string {
+  return `MediaBrowser Token="${encodeValue(token)}"${deviceId ? `, DeviceId="${encodeValue(deviceId)}"` : ''}`;
 }
 
 /** Who is signing in, as Jellyfin lists the session. All four are required and non-empty, or the gateway answers 400. */

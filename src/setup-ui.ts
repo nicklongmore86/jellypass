@@ -180,6 +180,11 @@ export const SETUP_APP_JS = `
     return 'Set by environment (' + lockedBy.join(', ') + '), which wins over the wizard.';
   }
 
+  // The wizard never sends a key from the environment to an address entered here.
+  function addressNeededText(fields, key, url) {
+    return fields.apiKey && !fields.url ? ' ' + key + ' only goes to an address from the environment: set ' + url + ' there too.' : '';
+  }
+
   function render() {
     const steps = status.steps;
     const running = status.mode === 'running';
@@ -195,17 +200,17 @@ export const SETUP_APP_JS = `
     lockFields(byId('jellyfin-form'), jellyfin.locked, [['jellyfin-url', jellyfinFields.url], ['jellyfin-username', jellyfinFields.apiKey], ['jellyfin-password', jellyfinFields.apiKey]]);
     if (jellyfin.url && (jellyfinFields.url || !byId('jellyfin-url').value)) byId('jellyfin-url').value = jellyfin.url;
     byId('jellyfin-submit').textContent = jellyfinFields.apiKey ? 'Check and save' : 'Connect and create API key';
-    setState('jellyfin', (jellyfin.locked ? '' : jellyfin.apiKey === 'set'
+    setState('jellyfin', (jellyfin.locked ? '' : jellyfin.apiKey === 'set' && jellyfin.url
       ? 'Connected to ' + jellyfin.url + (jellyfin.createdByJellyPass ? ' with JellyPass\\'s own API key.' : '.')
-      : 'Not connected yet.') + (jellyfin.lockedBy.length ? ' ' + lockedText(jellyfin.lockedBy) : ''), jellyfin.apiKey === 'set');
+      : 'Not connected yet.') + (jellyfin.lockedBy.length ? ' ' + lockedText(jellyfin.lockedBy) : '') + addressNeededText(jellyfinFields, 'JELLYFIN_API_KEY', 'JELLYFIN_URL'), jellyfin.apiKey === 'set' && Boolean(jellyfin.url));
 
     const seerr = steps.seerr;
     const seerrFields = seerr.fields || {};
     lockFields(byId('seerr-form'), seerr.locked, [['seerr-url', seerrFields.url], ['seerr-key', seerrFields.apiKey]]);
     if (seerr.url && (seerrFields.url || !byId('seerr-url').value)) byId('seerr-url').value = seerr.url;
     byId('seerr-key').placeholder = seerrFields.apiKey ? 'Set in the environment' : seerr.apiKey === 'set' ? 'Stored: leave empty to keep it' : '';
-    setState('seerr', (seerr.locked ? '' : seerr.apiKey === 'set' ? 'Connected to ' + seerr.url + '.' : 'Not connected (requests and the household app need it).')
-      + (seerr.lockedBy.length ? ' ' + lockedText(seerr.lockedBy) : ''), seerr.apiKey === 'set');
+    setState('seerr', (seerr.locked ? '' : seerr.apiKey === 'set' && seerr.url ? 'Connected to ' + seerr.url + '.' : 'Not connected (requests and the household app need it).')
+      + (seerr.lockedBy.length ? ' ' + lockedText(seerr.lockedBy) : '') + addressNeededText(seerrFields, 'SEERR_API_KEY', 'SEERR_URL'), seerr.apiKey === 'set' && Boolean(seerr.url));
 
     const webhook = seerr.webhook;
     byId('webhook-form').querySelectorAll('input, button').forEach((input) => { input.disabled = seerr.apiKey !== 'set' || seerr.webhookChecked === false; });

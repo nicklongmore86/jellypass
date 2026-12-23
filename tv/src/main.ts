@@ -12,7 +12,7 @@ import { HiddenPage } from './hidden-page.js';
 import { SourcePage } from './discover-source.js';
 import { DiscoverPage } from './discover.js';
 import { HistoryTrail } from './history-trail.js';
-import { isSearchShown } from './jellyfin-web.js';
+import { isSearchShown, withDeviceId } from './jellyfin-web.js';
 import { PageHost } from './page-host.js';
 import { RequestsPage } from './requests.js';
 import { REQUESTS_PATH } from './requests-model.js';
@@ -58,7 +58,7 @@ function start(): void {
   stylesheet.setAttribute(MARKER, '');
   document.head.appendChild(stylesheet);
 
-  const api = { get ApiClient() { return (window as unknown as { ApiClient?: unknown }).ApiClient; }, fetch: (url: string, init: RequestInit) => window.fetch(url, init) };
+  const api = { get ApiClient() { return (window as unknown as { ApiClient?: unknown }).ApiClient; }, fetch: (url: string, init: RequestInit) => window.fetch(url, withDeviceId(window as unknown as { ApiClient?: unknown }, init)) };
   // What the member just asked for: in memory only, shared by the pages and the Search row.
   const asked = new Asked(() => performance.now(), () => Date.now(), () => {
     safely(() => search.overlayChanged());

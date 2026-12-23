@@ -2,6 +2,11 @@ services:
   jellypass:
     image: ${JELLYPASS_IMAGE:-ghcr.io/nicklongmore86/jellypass:latest}
     restart: unless-stopped
+    # Docker keeps a container's log without limit unless its daemon is set otherwise. To bound JellyPass's (see "Log
+    # rotation" in docs/server-reference.md), uncomment:
+    # logging:
+    #   driver: json-file
+    #   options: { max-size: 10m, max-file: "5" }
     # Optional: without it (or without the required settings in it), JellyPass starts its setup wizard.
     env_file:
       - path: ${JELLYPASS_ENV_FILE:-.env}

@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import type { RecentSeerrRequest, SeerrRequest } from './types.js';
+import { upstreamDetail, upstreamPath } from './upstream-error.js';
+import { redirectRefusal } from './upstream-redirect.js';
 
 interface SeerrRequestList {
   pageInfo?: { results?: number };
@@ -422,13 +424,13 @@ export class SeerrClient {
 
   public async getPoster(posterPath: string): Promise<{ body: Uint8Array; contentType: string }> {
     if (!validPosterPath(posterPath)) throw new Error('posterPath is invalid');
+    // Carries no credential, so TMDB's image host may redirect it.
     const response = await fetch(`https://image.tmdb.org/t/p/w342${posterPath}`, {
       signal: AbortSignal.timeout(15_000),
       headers: { Accept: 'image/avif,image/webp,image/jpeg' },
     });
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
-      throw new Error(`TMDB poster returned ${response.status}${detail ? `: ${detail}` : ''}`);
+      throw new Error(`TMDB poster returned ${response.status}${await upstreamDetail(response)}`);
     }
     return {
       body: new Uint8Array(await response.arrayBuffer()),
@@ -436,28 +438,35 @@ export class SeerrClient {
     };
   }
 
+  /** The admin-key calls: none follows a redirect, which would take the key along (see redirectRefusal). */
+  async #fetch(path: string, init: RequestInit): Promise<Response> {
+    const url = `${this.#baseUrl}${path}`;
+    const response = await fetch(url, { ...init, redirect: 'manual' });
+    const refusal = redirectRefusal('Seerr', response, url);
+    if (refusal) throw new SeerrError(refusal, response.status);
+    return response;
+  }
+
   async #getJson<T>(path: string): Promise<T> {
-    const response = await fetch(`${this.#baseUrl}${path}`, {
+    const response = await this.#fetch(path, {
       signal: AbortSignal.timeout(15_000),
       headers: { Accept: 'application/json', 'X-Api-Key': this.#apiKey },
     });
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
-      throw new SeerrError(`Seerr GET ${path} returned ${response.status}${detail ? `: ${detail}` : ''}`, response.status);
+      throw new SeerrError(`Seerr GET ${upstreamPath(path)} returned ${response.status}${await upstreamDetail(response)}`, response.status);
     }
     return (await response.json()) as T;
   }
 
   async #postJson<T>(path: string, body: unknown): Promise<T> {
-    const response = await fetch(`${this.#baseUrl}${path}`, {
+    const response = await this.#fetch(path, {
       method: 'POST',
       signal: AbortSignal.timeout(15_000),
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Api-Key': this.#apiKey },
       body: JSON.stringify(body),
     });
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 500);
-      throw new Error(`Seerr POST ${path} returned ${response.status}${detail ? `: ${detail}` : ''}`);
+      throw new Error(`Seerr POST ${upstreamPath(path)} returned ${response.status}${await upstreamDetail(response)}`);
     }
     return (await response.json()) as T;
   }
@@ -745,7 +754,8 @@ async function guardedSeerrBytes(
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
-    // Includes an unfollowed redirect, which Node's fetch hands back as the 3xx itself.
+    // Includes an unfollowed redirect, which Node's fetch hands back as the 3xx itself; where it points is only logged.
+    redirectRefusal('Seerr', response, `${baseUrl}${path}`);
     throw new SeerrError(`Seerr ${method} ${route} returned ${response.status}`, response.status);
   }
   const bytes = await readCappedBody(response, limit);
