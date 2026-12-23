@@ -179,8 +179,9 @@ describe('cancelling', () => {
   it.each([
     ['the header and the body', { error: 'too_many_requests', retryAfterSeconds: 125 }, { 'Retry-After': '125' }, 'Too many tries. Try again in 3 minutes.'],
     ['the body alone', { error: 'too_many_requests', retryAfterSeconds: 60 }, {}, 'Too many tries. Try again in 1 minute.'],
+    ['a daily limit of 5 hours', { error: 'too_many_requests', retryAfterSeconds: 18_000 }, { 'Retry-After': '18000' }, 'Too many tries. Try again in 5 hours.'],
     ['neither (an older server)', { error: 'too_many_requests' }, {}, CANCEL_TEXT.rate_limited],
-  ])('says how long to wait for a 429 that says it in %s, in whole minutes rounded up', async (_what, body, headers, text) => {
+  ])('says how long to wait for a 429 that says it in %s, in whole minutes rounded up, or hours past two', async (_what, body, headers, text) => {
     cancelAs = { status: 429, body, headers };
     await openSheet();
     await pressNode(first('cancel-confirm'));

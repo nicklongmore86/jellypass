@@ -19,23 +19,34 @@ build.
 
 A patch release: the app now tells the household's server which device it is, so
 a household's Kids mode applies on a phone or tablet the administrator has set
-to Kids mode. It still works with **JellyPass server 3.2.0 or later** (app API
-`v1`), as 1.0.0 to 1.6.1 do; an older server ignores the extra detail and the
-app works as before. Kids mode on this phone or tablet needs **JellyPass server
-4.10.0 or later** (`apiVersion` 7); the other server requirements of each
+to Kids mode, and it says so plainly when Kids mode doesn't allow something. It
+still works with **JellyPass server 3.2.0 or later** (app API `v1`), as 1.0.0 to
+1.6.1 do; an older server ignores the device ID and the app works as before.
+Kids mode on a phone or tablet needs **JellyPass server 4.7.0 or later**
+(`apiVersion` 7). A Kids profile that sees only the titles its Jellyfin account
+allows, and only its own requests, needs **JellyPass server 4.10.0 or later**,
+as does the daily limit on Request. The other server requirements of each
 feature are unchanged from 1.6.1. Members update by installing the new
 TestFlight build, or the new APK over the old one.
 
 ### Changed
 
-- **Kids mode follows the device.** Every call to the household now carries this
-  install's device ID once you have signed in, so a household whose
-  administrator has bound this phone or tablet to Kids mode applies it here, not
-  only on a Kids profile. The app has no Kids settings of its own: the
-  household's administrator sets them. Needs JellyPass server 4.10.0 or later.
-- The app reads the server's Kids information and its "kids restricted" answer,
-  so a Kids-mode refusal is no longer taken for an unknown error. Needs
-  JellyPass server 4.10.0 or later.
+- **Kids mode follows the device.** Once you have signed in, every call to the
+  household carries this install's device ID, so a household whose administrator
+  has bound this phone or tablet to Kids mode applies it here, not only on a
+  Kids profile. The administrator sets this up; the app has no Kids settings of
+  its own. Needs JellyPass server 4.7.0 or later.
+- **A refusal by Kids mode says so.** Where Kids mode doesn't allow something,
+  Request says "Kids mode doesn't allow requests here.", and a page, search or
+  list says "Not available in Kids mode" with "Kids mode doesn't allow this here."
+  and no Try again, as trying again won't change it. It was "We couldn't send
+  that just now. Try again in a moment." and "Can't load this right now". Needs
+  JellyPass server 4.7.0 or later.
+- **A long wait says how long.** When Request or Cancel is refused for too many
+  tries, the wait is now in whole hours past two hours ("Too many tries. Try
+  again in 5 hours.") and up to a day, as in the web app, where the app used to
+  say at most "60 minutes". The daily limit of 30 titles in 24 hours needs JellyPass server
+  4.10.0 or later; the wait itself needs 4.3.0, as before.
 
 ## [1.6.1] - 2026-11-24
 

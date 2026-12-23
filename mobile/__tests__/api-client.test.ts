@@ -274,6 +274,11 @@ describe('error answers', () => {
     [401, { error: 'unavailable' }, 'unauthorized'],
     [403, { error: 'forbidden' }, 'unavailable'],
     [403, { error: 'app_access_disabled' }, 'app_access_disabled'],
+    [403, { error: 'kids_restricted' }, 'kids_restricted'],
+    [403, '', 'unavailable'],
+    [401, { error: 'kids_restricted' }, 'unauthorized'],
+    [404, { error: 'kids_restricted' }, 'not_found'],
+    [429, { error: 'kids_restricted' }, 'too_many_requests'],
     [500, 'Internal Server Error', 'unavailable'],
     [503, { error: 'unavailable' }, 'unavailable'],
     [504, '', 'unavailable'],
@@ -291,7 +296,7 @@ describe('error answers', () => {
     expect((await failure(api.requests())).householdNotFound).toBe(false);
   });
 
-  it('carries a 429\'s Retry-After, in seconds or as a date, capped at an hour', async () => {
+  it('carries a 429\'s Retry-After, in seconds or as a date, capped at a day', async () => {
     const now = Date.UTC(2026, 9, 26, 12, 0, 0);
     const retryAfter = async (header: string | undefined) => {
       const { api } = clientWith(() => answer(429, { error: 'too_many_requests' }, header === undefined ? {} : { 'Retry-After': header }), { now: () => now });
@@ -300,7 +305,14 @@ describe('error answers', () => {
     expect(await retryAfter(undefined)).toBeUndefined();
     expect(await retryAfter('30')).toBe(30);
     expect(await retryAfter(' 0 ')).toBe(0);
-    expect(await retryAfter('999999')).toBe(3600);
+    expect(await retryAfter('3599')).toBe(3599);
+    expect(await retryAfter('3600')).toBe(3600);
+    expect(await retryAfter('18000')).toBe(18_000);
+    expect(await retryAfter('86400')).toBe(86_400);
+    expect(await retryAfter('86401')).toBe(86_400);
+    expect(await retryAfter('999999')).toBe(86_400);
+    expect(await retryAfter(new Date(now + 5 * 3_600_000).toUTCString())).toBe(18_000);
+    expect(await retryAfter(new Date(now + 3 * 86_400_000).toUTCString())).toBe(86_400);
     expect(await retryAfter(new Date(now + 90_500).toUTCString())).toBe(90);
     expect(await retryAfter(new Date(now - 60_000).toUTCString())).toBe(0);
     expect(await retryAfter('soon')).toBeUndefined();
@@ -317,7 +329,9 @@ describe('error answers', () => {
     };
     expect(await retryAfter({ error: 'too_many_requests', retryAfterSeconds: 90 })).toBe(90);
     expect(await retryAfter({ error: 'too_many_requests', retryAfterSeconds: 90 }, { 'Retry-After': '120' })).toBe(120);
-    expect(await retryAfter({ error: 'too_many_requests', retryAfterSeconds: 999999 })).toBe(3600);
+    expect(await retryAfter({ error: 'too_many_requests', retryAfterSeconds: 999999 })).toBe(86_400);
+    expect(await retryAfter({ error: 'too_many_requests', retryAfterSeconds: 18_000 })).toBe(18_000);
+    expect(await retryAfter({ error: 'too_many_requests', retryAfterSeconds: 0 })).toBe(0);
     for (const value of [1.5, -1, '90', null]) expect(await retryAfter({ error: 'too_many_requests', retryAfterSeconds: value })).toBeUndefined();
     expect(await retryAfter({ error: 'too_many_requests' })).toBeUndefined();
     const { api } = clientWith(() => answer(502, { error: 'unavailable', retryAfterSeconds: 30 }));

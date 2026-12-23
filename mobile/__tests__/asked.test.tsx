@@ -478,7 +478,10 @@ describe('in the session', () => {
     const set = jest.spyOn(global, 'setTimeout');
     const clear = jest.spyOn(global, 'clearTimeout');
     try {
-      const timers = () => set.mock.results.filter((_result, index) => set.mock.calls[index]![1] === ASKED_TTL_MS).map((result) => result.value);
+      // The overlay's timer waits what is left of the TTL, which is a millisecond (jest's performance.now is Date.now) short
+      // when the clock ticks between a key being stamped and its timer being set: so a delay within a second of the TTL.
+      const isOverlayTimer = (ms: unknown) => typeof ms === 'number' && ms <= ASKED_TTL_MS && ms > ASKED_TTL_MS - 1000;
+      const timers = () => set.mock.results.filter((_result, index) => isOverlayTimer(set.mock.calls[index]![1])).map((result) => result.value);
       const view = await start(() => answer(202, { status: 'accepted' }));
       await act(async () => session!.getThis('movie', 7, []));
       await act(async () => session!.signOut());

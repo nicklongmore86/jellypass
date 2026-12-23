@@ -561,6 +561,17 @@ describe("a 429's Retry-After at start", () => {
     expect(gateway.routes()).toEqual(['GET /jellypass/app/v1/me', 'GET /jellypass/app/v1/me']);
   });
 
+  it('holds Try again for no more than an hour, whatever a day-long Retry-After says', async () => {
+    jest.useFakeTimers();
+    keepSession(TOKEN, ORIGIN);
+    await start({ ...HOUSEHOLD, 'GET /jellypass/app/v1/me': () => answer(429, { error: 'too_many_requests' }, { 'Retry-After': '86400' }) }, () => Date.now());
+    expect(isDisabled('Try again')).toBe(true);
+    await act(async () => jest.advanceTimersByTime(3_599_000));
+    expect(isDisabled('Try again')).toBe(true);
+    await act(async () => jest.advanceTimersByTime(1000));
+    expect(isDisabled('Try again')).toBe(false);
+  });
+
   it('without one, holds nothing', async () => {
     keepSession(TOKEN, ORIGIN);
     await start({ ...HOUSEHOLD, 'GET /jellypass/app/v1/me': () => answer(429, { error: 'too_many_requests' }) });

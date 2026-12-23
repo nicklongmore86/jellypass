@@ -164,6 +164,14 @@ describe('a movie page', () => {
     expect(gateway.routes().filter((route) => route === `GET ${API}/movie/7`)).toHaveLength(2);
   });
 
+  it('says Kids mode does not allow a page, with no Try again', async () => {
+    useHousehold({ override: (call) => (call.route === `GET ${API}/movie/7` ? answer(403, { error: 'kids_restricted' }) : undefined) });
+    await open('/home/movie/7');
+    expect(shows('Not available in Kids mode')).toBe(true);
+    expect(shows("Kids mode doesn't allow this here.")).toBe(true);
+    expect(screen.queryAllByRole('button', { name: 'Try again' })).toHaveLength(0);
+  });
+
   it('makes no call for an address that names no title', async () => {
     await open('/home/movie/07');
     expect(shows('Not found')).toBe(true);
@@ -207,6 +215,12 @@ describe('Request', () => {
     ['a 429', () => answer(429, { error: 'too_many_requests' }), GET_THIS_TEXT.rate_limited],
     ['a 429 that says how long (Retry-After)', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 30 }, { 'Retry-After': '30' }), 'Too many tries. Try again in 1 minute.'],
     ['a 429 that says how long in its body alone', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 481 }), 'Too many tries. Try again in 9 minutes.'],
+    ['a daily-limit 429 of 5 hours', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 18_000 }, { 'Retry-After': '18000' }), 'Too many tries. Try again in 5 hours.'],
+    ['a daily-limit 429 of 59 minutes', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 3540 }, { 'Retry-After': '3540' }), 'Too many tries. Try again in 59 minutes.'],
+    ['a 429 of over a day', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 200_000 }, { 'Retry-After': '200000' }), 'Too many tries. Try again in 24 hours.'],
+    ['a 429 with an invalid Retry-After', () => answer(429, { error: 'too_many_requests' }, { 'Retry-After': 'tomorrow' }), GET_THIS_TEXT.rate_limited],
+    ['a 403 kids_restricted', () => answer(403, { error: 'kids_restricted' }), "Kids mode doesn't allow requests here."],
+    ['an unknown 403', () => answer(403, { error: 'forbidden' }), GET_THIS_TEXT.unavailable],
     ['no answer', offline, GET_THIS_TEXT.offline],
     ['a 502', () => answer(502, { error: 'unavailable' }), GET_THIS_TEXT.unavailable],
     ['a 404', () => answer(404, { error: 'not_found' }), GET_THIS_TEXT.unavailable],

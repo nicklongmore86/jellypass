@@ -627,7 +627,7 @@ export function ErrorNotice({ error, onRetry, secondary = true }: { error: Error
     <View accessibilityRole="alert" style={styles.notice}>
       <Text style={styles.noticeTitle}>{text.title}</Text>
       <Text style={styles.noticeBody}>{text.body}</Text>
-      <Button label={RETRY_TEXT} onPress={onRetry} secondary={secondary} />
+      {error === 'kids_restricted' ? null : <Button label={RETRY_TEXT} onPress={onRetry} secondary={secondary} />}
     </View>
   );
 }

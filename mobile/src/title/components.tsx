@@ -285,7 +285,7 @@ export function DetailSkeleton() {
   );
 }
 
-/** The page could not be read: the fixed words for the kind of failure, and Try again (not for Not found). */
+/** The page could not be read: the fixed words for the kind of failure, and Try again (not for Not found or Kids mode). */
 export function DetailFailure({ error, onRetry }: { error: ErrorText; onRetry: () => void }) {
   const text = ERROR_TEXT[error];
   return (
@@ -294,7 +294,7 @@ export function DetailFailure({ error, onRetry }: { error: ErrorText; onRetry: (
         {text.title}
       </Text>
       <Text style={styles.noticeBody}>{text.body}</Text>
-      {error === 'not_found' ? null : <Button label={RETRY_TEXT} onPress={onRetry} secondary />}
+      {error === 'not_found' || error === 'kids_restricted' ? null : <Button label={RETRY_TEXT} onPress={onRetry} secondary />}
     </View>
   );
 }

@@ -13,8 +13,16 @@ const render = readFileSync(path.join(__dirname, '..', '..', 'app', 'src', 'rend
 const inPwa = (text: string) => render.includes(JSON.stringify(text)) || render.includes(`'${text}'`);
 
 describe("the title pages' words", () => {
-  it.each([...Object.values(GET_THIS_TEXT), ...Object.values(STATE_NOTES), ...Object.values(SEASONS_TEXT)])('has %j word for word as the PWA', (text) => {
+  // GET_THIS_TEXT.kids_restricted is the app's own: the PWA has no wording for that refusal yet.
+  const { kids_restricted: kidsWords, ...pwaGetThis } = GET_THIS_TEXT;
+  it.each([...Object.values(pwaGetThis), ...Object.values(STATE_NOTES), ...Object.values(SEASONS_TEXT)])('has %j word for word as the PWA', (text) => {
     expect(inPwa(text)).toBe(true);
+  });
+
+  it('says Kids mode does not allow it, calmly and without "try again"', () => {
+    expect(getThisError('kids_restricted' as never)).toBe('kids_restricted');
+    expect(getThisErrorText('kids_restricted', undefined)).toBe("Kids mode doesn't allow requests here.");
+    expect(kidsWords).not.toMatch(/try again/i);
   });
 
   it('says the same confirmation whatever happened, and maps every failure to the PWA\'s three', () => {
@@ -44,6 +52,19 @@ describe('too many tries', () => {
     ]);
   });
 
+  it('says the wait in whole hours, rounded up, past two hours (the PWA\'s wording), up to a day', () => {
+    const words = (seconds: number) => rateLimitedText(seconds, 'fallback');
+    expect(words(3599)).toBe('Too many tries. Try again in 60 minutes.');
+    expect(words(7200)).toBe('Too many tries. Try again in 120 minutes.');
+    expect(words(7201)).toBe('Too many tries. Try again in 3 hours.');
+    expect(words(10_800)).toBe('Too many tries. Try again in 3 hours.');
+    expect(words(10_801)).toBe('Too many tries. Try again in 4 hours.');
+    expect(words(18_000)).toBe('Too many tries. Try again in 5 hours.');
+    expect(words(86_399)).toBe('Too many tries. Try again in 24 hours.');
+    expect(words(86_400)).toBe('Too many tries. Try again in 24 hours.');
+    expect(cancelErrorText('rate_limited', 18_000)).toBe('Too many tries. Try again in 5 hours.');
+  });
+
   it('keeps the fixed words when the server did not say (an older server), or said nothing usable', () => {
     for (const seconds of [undefined, 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) expect(rateLimitedText(seconds, GET_THIS_TEXT.rate_limited)).toBe(GET_THIS_TEXT.rate_limited);
     expect(getThisErrorText('rate_limited', undefined)).toBe(GET_THIS_TEXT.rate_limited);
@@ -58,6 +79,7 @@ describe('too many tries', () => {
   it('is word for word the PWA\'s', () => {
     expect(render).toContain("return `Too many tries. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;");
     expect(render).toContain('const minutes = Math.ceil(retryAfterSeconds / 60);');
+    expect(render).toContain("if (minutes > 120) return `Too many tries. Try again in ${Math.ceil(minutes / 60)} hours.`;");
   });
 });
 

@@ -17,18 +17,22 @@ export const GET_THIS_TEXT = {
   rate_limited: 'Too many tries, try again in a few minutes.',
   offline: "You're offline. Check your connection, then try again.",
   unavailable: "We couldn't send that just now. Try again in a moment.",
+  // Not in the PWA yet: its wording for a 403 kids_restricted is the generic one, which says to try again.
+  kids_restricted: "Kids mode doesn't allow requests here.",
 } as const;
 
-export type GetThisError = 'rate_limited' | 'offline' | 'unavailable';
+export type GetThisError = 'rate_limited' | 'offline' | 'unavailable' | 'kids_restricted';
 
 /**
  * What a Get this or Cancel refused for too many tries says, as the PWA's rateLimitedText (app/src/render.ts): the wait
- * the server gave (Retry-After), rounded up to whole minutes ("Too many tries. Try again in 2 minutes."), or `fallback`
+ * the server gave (Retry-After), rounded up to whole minutes ("Too many tries. Try again in 2 minutes.") and past two hours to whole hours, or `fallback`
  * (the fixed words) when it gave none, as a server before it does not.
  */
 export function rateLimitedText(retryAfterSeconds: number | undefined, fallback: string): string {
   if (retryAfterSeconds === undefined || !Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) return fallback;
   const minutes = Math.ceil(retryAfterSeconds / 60);
+  // Past two hours, whole hours (rounded up), as the PWA says it: a daily limit's wait can be most of a day.
+  if (minutes > 120) return `Too many tries. Try again in ${Math.ceil(minutes / 60)} hours.`;
   return `Too many tries. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
 }
 
@@ -41,6 +45,7 @@ export function getThisErrorText(error: GetThisError, retryAfterSeconds: number 
 export function getThisError(kind: ApiErrorKind): GetThisError {
   if (kind === 'too_many_requests') return 'rate_limited';
   if (kind === 'network') return 'offline';
+  if (kind === 'kids_restricted') return 'kids_restricted';
   return 'unavailable';
 }
 

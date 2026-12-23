@@ -367,6 +367,8 @@ describe('failures', () => {
   it.each([
     ['a 502', () => answer(502, { error: 'unavailable' }), "Can't load this right now", 'Something went wrong. Try again in a moment.'],
     ['a 429', () => answer(429, { error: 'too_many_requests' }, { 'Retry-After': '30' }), 'Too many requests', 'Wait a minute, then try again.'],
+    ['a 403 kids_restricted (no Try again)', () => answer(403, { error: 'kids_restricted' }), 'Not available in Kids mode', "Kids mode doesn't allow this here."],
+    ['an unknown 403', () => answer(403, { error: 'forbidden' }), "Can't load this right now", 'Something went wrong. Try again in a moment.'],
     ['no answer', offline, "You're offline", 'Check your connection, then try again.'],
   ] as const)('show %s on that row alone, with fixed words, and never try again by themselves', async (_what, respond, title, body) => {
     useHousehold((call) => (call.route === `GET ${API}/discover/popular-tv` ? respond(call) : undefined));
