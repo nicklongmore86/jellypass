@@ -35,6 +35,8 @@ export const REQUEST_LABELS: Record<CoarseStatus, string> = {
 export const ERROR_TEXT = {
   app_access_disabled: { title: 'App access is off', body: 'Your administrator has turned off app access for this household. Contact them for help.' },
   rate_limited: { title: 'Too many requests', body: 'Wait a minute, then try again.' },
+  // Not in the PWA yet (see GET_THIS_TEXT.kids_restricted). No "try again": it would be refused again.
+  kids_restricted: { title: 'Not available in Kids mode', body: "Kids mode doesn't allow this here." },
   unavailable: { title: "Can't load this right now", body: 'Something went wrong. Try again in a moment.' },
   not_found: { title: 'Not found', body: "We couldn't find that title." },
   offline: { title: "You're offline", body: 'Check your connection, then try again.' },
@@ -46,11 +48,14 @@ export function errorText(kind: ApiErrorKind): ErrorText {
   if (kind === 'app_access_disabled') return 'app_access_disabled';
   if (kind === 'too_many_requests') return 'rate_limited';
   if (kind === 'network') return 'offline';
+  if (kind === 'kids_restricted') return 'kids_restricted';
   if (kind === 'not_found') return 'not_found';
   return 'unavailable';
 }
 
 export const RETRY_TEXT = 'Try again';
+/** The same action where the failure is Kids mode: trying again won't help by itself, but the restriction may have been lifted. */
+export const CHECK_AGAIN_TEXT = 'Check again';
 export const EMPTY_ROW_TEXT = 'Nothing to show here right now.';
 
 /** Home's filter: everything, only films, or only series. */

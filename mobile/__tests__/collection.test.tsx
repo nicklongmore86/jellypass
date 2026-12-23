@@ -231,6 +231,32 @@ describe('a collection page', () => {
     expect(checkboxes()).toEqual(['Film 3 ✓', 'Film 5 ✓', 'Film 6']);
   });
 
+  it('says how long in hours when a daily limit stops it, and that Kids mode does not allow it without a wait', async () => {
+    useHousehold({ getThis: () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 18_000 }, { 'Retry-After': '18000' }) });
+    await open(`/home/collection/${COLLECTION_ID}`);
+    await pressNode(getButton(COLLECTION_TEXT.getAll));
+    expect(message()).toEqual(['Not asked for: Film 2, Film 3, Film 5.', 'Too many tries. Try again in 5 hours.']);
+  });
+
+  it('says Kids mode does not allow the collection page, offers Check again, and shows it once allowed', async () => {
+    let restricted = true;
+    useHousehold({ collectionRead: () => (restricted ? answer(403, { error: 'kids_restricted' }) : answer(200, collectionAnswer())) });
+    await open(`/home/collection/${COLLECTION_ID}`);
+    expect(shows('Not available in Kids mode')).toBe(true);
+    expect(screen.queryAllByRole('button', { name: 'Try again' })).toHaveLength(0);
+    restricted = false;
+    await pressNode(buttonNamed('Check again'));
+    expect(shows('Not available in Kids mode')).toBe(false);
+    expect(collectionReads()).toBe(2);
+  });
+
+  it('says Kids mode does not allow it, with no wait or "try again"', async () => {
+    useHousehold({ getThis: () => answer(403, { error: 'kids_restricted' }) });
+    await open(`/home/collection/${COLLECTION_ID}`);
+    await pressNode(getButton(COLLECTION_TEXT.getAll));
+    expect(message()).toEqual(['Not asked for: Film 2, Film 3, Film 5.', "Kids mode doesn't allow requests here."]);
+  });
+
   it('says nothing was asked for when the first is refused, and does not read the collection again', async () => {
     useHousehold({ getThis: () => answer(429, { error: 'too_many_requests' }) });
     await open(`/home/collection/${COLLECTION_ID}`);

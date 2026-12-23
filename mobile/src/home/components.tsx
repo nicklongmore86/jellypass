@@ -48,6 +48,7 @@ import {
   ratingLabel,
   ratingText,
   REQUEST_LABELS,
+  CHECK_AGAIN_TEXT,
   RETRY_TEXT,
   shortOverview,
   networkLinkName,
@@ -627,7 +628,7 @@ export function ErrorNotice({ error, onRetry, secondary = true }: { error: Error
     <View accessibilityRole="alert" style={styles.notice}>
       <Text style={styles.noticeTitle}>{text.title}</Text>
       <Text style={styles.noticeBody}>{text.body}</Text>
-      <Button label={RETRY_TEXT} onPress={onRetry} secondary={secondary} />
+      <Button label={error === 'kids_restricted' ? CHECK_AGAIN_TEXT : RETRY_TEXT} onPress={onRetry} secondary={secondary} />
     </View>
   );
 }

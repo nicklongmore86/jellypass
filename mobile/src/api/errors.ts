@@ -5,6 +5,8 @@
 export type ApiErrorKind =
   /** 403 app_access_disabled: the administrator turned off this household's app access. */
   | 'app_access_disabled'
+  /** 403 kids_restricted: Kids mode (a kids profile, or a device set up for kids) doesn't allow this here. Retrying won't help. */
+  | 'kids_restricted'
   /** 400: the call was not one the API takes. */
   | 'invalid_request'
   /** 401: the token is no longer good; drop it and show the profile picker. */
@@ -68,11 +70,13 @@ export function kindOfStatus(status: number): ApiErrorKind {
   }
 }
 
-/** The longest `Retry-After` taken at its word; a longer one is capped. */
-const MAX_RETRY_AFTER_SECONDS = 3600;
+/** The longest `Retry-After` the sign-in and the stalled screen take at its word; a longer one is capped. */
+export const MAX_RETRY_AFTER_SECONDS = 3600;
+/** The longest wait a Get this 429 is taken at its word for: a day, the longest the server's limits ask (the PWA's cap too). */
+export const MAX_GET_THIS_RETRY_AFTER_SECONDS = 86_400;
 
 /** A `Retry-After` header (seconds, or an HTTP date) in whole seconds from `now`, or undefined if it is not one. */
-export function retryAfterSeconds(header: string | null | undefined, now: number): number | undefined {
+export function retryAfterSeconds(header: string | null | undefined, now: number, max = MAX_RETRY_AFTER_SECONDS): number | undefined {
   const value = header?.trim();
   if (!value) return undefined;
   let seconds: number;
@@ -84,27 +88,28 @@ export function retryAfterSeconds(header: string | null | undefined, now: number
     if (Number.isNaN(at)) return undefined;
     seconds = Math.ceil((at - now) / 1000);
   }
-  return Math.min(Math.max(seconds, 0), MAX_RETRY_AFTER_SECONDS);
+  return Math.min(Math.max(seconds, 0), max);
 }
 
 /**
  * A 429 body's `retryAfterSeconds` (the "Get this" budgets send it with the same seconds as `Retry-After`), capped as the
  * header is; undefined when it has none, as from a server before it.
  */
-export function retryAfterInBody(body: unknown): number | undefined {
+export function retryAfterInBody(body: unknown, max = MAX_RETRY_AFTER_SECONDS): number | undefined {
   const value = typeof body === 'object' && body !== null && Object.hasOwn(body, 'retryAfterSeconds') ? (body as { retryAfterSeconds: unknown }).retryAfterSeconds : undefined;
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return undefined;
-  return Math.min(value, MAX_RETRY_AFTER_SECONDS);
+  return Math.min(value, max);
 }
 
 /** The error a non-2xx answer stands for. `body` is the parsed answer, or undefined when it was not JSON. */
 export function errorForAnswer(status: number, body: unknown, retryAfter: string | null, now: number): ApiError {
   const kind = kindOfStatus(status);
   const code = typeof body === 'object' && body !== null && Object.hasOwn(body, 'error') ? (body as { error: unknown }).error : undefined;
-  return new ApiError(status === 403 && code === 'app_access_disabled' ? 'app_access_disabled' : kind, {
+  const known = status === 403 && (code === 'app_access_disabled' || code === 'kids_restricted') ? code : kind;
+  return new ApiError(known, {
     status,
     householdNotFound: kind === 'not_found' && code === 'household_not_found',
-    ...(kind === 'too_many_requests' ? { retryAfterSeconds: retryAfterSeconds(retryAfter, now) ?? retryAfterInBody(body) } : {}),
+    ...(kind === 'too_many_requests' ? { retryAfterSeconds: retryAfterSeconds(retryAfter, now, MAX_GET_THIS_RETRY_AFTER_SECONDS) ?? retryAfterInBody(body, MAX_GET_THIS_RETRY_AFTER_SECONDS) } : {}),
   });
 }
 

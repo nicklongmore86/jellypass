@@ -39,7 +39,8 @@ describe("Home's words", () => {
   it.each([
     ...Object.values(STATE_LABELS),
     ...Object.values(REQUEST_LABELS),
-    ...Object.values(ERROR_TEXT).flatMap((text) => [text.title, text.body]),
+    // kids_restricted is the app's own: the PWA has no wording for that refusal yet (tested below).
+    ...Object.entries(ERROR_TEXT).filter(([kind]) => kind !== 'kids_restricted').map(([, text]) => text).flatMap((text) => [text.title, text.body]),
     ...Object.values(HOME_TEXT.filters),
     ...Object.values(HOME_TEXT.shown),
     HOME_TEXT.label,
@@ -60,6 +61,12 @@ describe("Home's words", () => {
   it('has the five status words, and an unknown state reads as "Can\'t request"', () => {
     expect(new Set([...Object.values(STATE_LABELS), ...Object.values(REQUEST_LABELS)]).size).toBe(5);
     expect(stateLabel('surprise' as never)).toBe("Can't request");
+  });
+
+  it('says calmly that Kids mode does not allow it, with no "try again"', () => {
+    expect(errorText('kids_restricted')).toBe('kids_restricted');
+    expect(ERROR_TEXT.kids_restricted).toEqual({ title: 'Not available in Kids mode', body: "Kids mode doesn't allow this here." });
+    expect(JSON.stringify(ERROR_TEXT.kids_restricted)).not.toMatch(/try again/i);
   });
 
   it('maps every failure to the PWA\'s wording', () => {

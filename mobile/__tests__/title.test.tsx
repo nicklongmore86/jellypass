@@ -164,6 +164,33 @@ describe('a movie page', () => {
     expect(gateway.routes().filter((route) => route === `GET ${API}/movie/7`)).toHaveLength(2);
   });
 
+  it.each([
+    ['a film', '/home/movie/7', `GET ${API}/movie/7`, 'Film 7'],
+    ['a season', '/home/tv/9/season/2', `GET ${API}/tv/9/season/2`, 'Season 2'],
+  ])('says Kids mode does not allow %s, offers Check again (not Try again), and a lifted restriction shows the page', async (_what, path, route, heading) => {
+    let restricted = true;
+    useHousehold({ seasons: { '9:2': seasonAnswer(9, 2, 'get_this') }, override: (call) => (call.route === route && restricted ? answer(403, { error: 'kids_restricted' }) : undefined) });
+    await open(path);
+    expect(shows('Not available in Kids mode')).toBe(true);
+    expect(shows("Kids mode doesn't allow this here.")).toBe(true);
+    expect(screen.queryAllByRole('button', { name: 'Try again' })).toHaveLength(0);
+    await wait(60_000);
+    expect(gateway.routes().filter((r) => r === route)).toHaveLength(1);
+    restricted = false;
+    await pressNode(buttonNamed('Check again'));
+    expect(shows('Not available in Kids mode')).toBe(false);
+    expect(headings().some((h) => h.startsWith(heading))).toBe(true);
+    expect(gateway.routes().filter((r) => r === route)).toHaveLength(2);
+  });
+
+  it('keeps Check again while Kids mode still refuses', async () => {
+    useHousehold({ override: (call) => (call.route === `GET ${API}/movie/7` ? answer(403, { error: 'kids_restricted' }) : undefined) });
+    await open('/home/movie/7');
+    await pressNode(buttonNamed('Check again'));
+    expect(shows('Not available in Kids mode')).toBe(true);
+    expect(buttonNamed('Check again').props.accessibilityState?.disabled).not.toBe(true);
+  });
+
   it('makes no call for an address that names no title', async () => {
     await open('/home/movie/07');
     expect(shows('Not found')).toBe(true);
@@ -207,6 +234,12 @@ describe('Request', () => {
     ['a 429', () => answer(429, { error: 'too_many_requests' }), GET_THIS_TEXT.rate_limited],
     ['a 429 that says how long (Retry-After)', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 30 }, { 'Retry-After': '30' }), 'Too many tries. Try again in 1 minute.'],
     ['a 429 that says how long in its body alone', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 481 }), 'Too many tries. Try again in 9 minutes.'],
+    ['a daily-limit 429 of 5 hours', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 18_000 }, { 'Retry-After': '18000' }), 'Too many tries. Try again in 5 hours.'],
+    ['a daily-limit 429 of 59 minutes', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 3540 }, { 'Retry-After': '3540' }), 'Too many tries. Try again in 59 minutes.'],
+    ['a 429 of over a day', () => answer(429, { error: 'too_many_requests', retryAfterSeconds: 200_000 }, { 'Retry-After': '200000' }), 'Too many tries. Try again in 24 hours.'],
+    ['a 429 with an invalid Retry-After', () => answer(429, { error: 'too_many_requests' }, { 'Retry-After': 'tomorrow' }), GET_THIS_TEXT.rate_limited],
+    ['a 403 kids_restricted', () => answer(403, { error: 'kids_restricted' }), "Kids mode doesn't allow requests here."],
+    ['an unknown 403', () => answer(403, { error: 'forbidden' }), GET_THIS_TEXT.unavailable],
     ['no answer', offline, GET_THIS_TEXT.offline],
     ['a 502', () => answer(502, { error: 'unavailable' }), GET_THIS_TEXT.unavailable],
     ['a 404', () => answer(404, { error: 'not_found' }), GET_THIS_TEXT.unavailable],

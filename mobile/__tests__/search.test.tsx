@@ -212,6 +212,7 @@ describe('Load more', () => {
 describe('failures', () => {
   it.each([
     ['429', () => answer(429, { error: 'too_many_requests' }), 'Too many requests', 'Wait a minute, then try again.'],
+    ['an unknown 403', () => answer(403, { error: 'forbidden' }), "Can't load this right now", 'Something went wrong. Try again in a moment.'],
     ['502', () => answer(502, { error: 'unavailable' }), "Can't load this right now", 'Something went wrong. Try again in a moment.'],
     ['no connection', offline, "You're offline", 'Check your connection, then try again.'],
     ['an answer of the wrong shape', () => answer(200, { results: 'canary' }), "Can't load this right now", 'Something went wrong. Try again in a moment.'],
@@ -230,6 +231,21 @@ describe('failures', () => {
     expect(made()).toEqual(['dune@1', 'dune@1']);
     expect(resultNames()).toHaveLength(20);
     expect(shows(title)).toBe(false);
+  });
+
+  it('says Kids mode does not allow search, offers Check again (not Try again), and searches again once it is allowed', async () => {
+    let restricted = true;
+    serveHousehold({ search: (q, page) => (restricted ? answer(403, { error: 'kids_restricted' }) : answer(200, searchAnswer(q, page))) });
+    await openSearch();
+    await typeQuery('dune');
+    await submitQuery();
+    expect(shows('Not available in Kids mode')).toBe(true);
+    expect(shows("Kids mode doesn't allow this here.")).toBe(true);
+    expect(screen.queryAllByRole('button', { name: 'Try again' })).toHaveLength(0);
+    restricted = false;
+    await pressNode(buttonNamed('Check again'));
+    expect(resultNames()).toHaveLength(20);
+    expect(shows('Not available in Kids mode')).toBe(false);
   });
 
   it('keeps the results when Load more fails, and Try again asks for that page alone', async () => {

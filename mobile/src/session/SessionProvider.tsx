@@ -23,7 +23,7 @@ import { AppState } from 'react-native';
 import type { HouseholdAddress } from '../api/address';
 import type { ClientIdentity } from '../api/auth';
 import { createApiClient, type ApiClient, type FetchLike } from '../api/client';
-import { ApiError } from '../api/errors';
+import { ApiError, MAX_RETRY_AFTER_SECONDS } from '../api/errors';
 import type { MediaType, Me, Request } from '../api/types';
 import { createHiddenTitles, type HiddenTitles, type HideTarget } from '../hidden/store';
 import { HIDE_API_VERSION } from '../hidden/text';
@@ -211,7 +211,8 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
           if (generation.current === mine) move({ kind: 'signin', address: session.address, expired: true });
           return;
         }
-        const wait = error instanceof ApiError ? error.retryAfterSeconds : undefined;
+        // A wait longer than the sign-in's own cap holds the stalled screen's Try again for no longer than that.
+        const wait = error instanceof ApiError && error.retryAfterSeconds !== undefined ? Math.min(error.retryAfterSeconds, MAX_RETRY_AFTER_SECONDS) : undefined;
         move({ kind: 'stalled', session, problem: stalledKind(error), ...(wait ? { retryAt: clock() + wait * 1000 } : {}) });
       }
     },
