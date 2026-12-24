@@ -34,7 +34,9 @@ listed at the top of the release notes.
   members, addresses or password signs out all its devices, at once, with
   their open connections. See
   [Household sign-in](docs/household-access.md#household-sign-in) for the API,
-  the unlock limits and the known limits.
+  the unlock limits and the known limits. On a household that requires it,
+  token credentials are read strictly: a repeated or malformed carrier is
+  refused.
 
 ### Changed
 
@@ -49,6 +51,9 @@ listed at the top of the release notes.
   `/jellypass/household/` is JellyPass's own on every household address.
 - A request whose household address moved to another household (or to none)
   while it waited for the Jellyfin version check gets `421`.
+- The household app's web client sends its cookies with `/Users/Public` (same
+  origin only), which a household that requires sign-in needs to list its
+  profiles. Earlier releases sent none there.
 
 ## [4.10.0] - 2026-12-22
 

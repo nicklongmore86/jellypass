@@ -120,6 +120,14 @@ export class KidsAdmin {
     return kidsScope(memberIds, this.#store.getHouseholdKids(householdId), deviceIds, administrators);
   }
 
+  /**
+   * The scope as it is now, without waiting: the household's Kids mode as stored, with the administrators last known.
+   * What a protected household sign-in rechecks as it commits (scope() waited for the administrators when it began).
+   */
+  public scopeNow(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): KidsScope {
+    return kidsScope(memberIds, this.#store.getHouseholdKids(householdId), deviceIds, this.#knownAdministrators ?? []);
+  }
+
   /** Whether the last lookup of Jellyfin's administrators (a success or a failure) may still be reused. */
   #fresh(): boolean {
     return this.#administrators !== undefined && this.#now().getTime() < this.#administrators.expires;

@@ -201,20 +201,37 @@ closed); it answers `503` with `code: "not_saved"`, and JellyPass keeps retrying
 A device unlocks with `POST /jellypass/household/v1/unlock` `{"password": "…"}` from the address's own page, and gets a
 host-only, `Secure`, `HttpOnly` cookie, `__Host-jellypass_device`. A device without cookies can unlock with
 `POST /jellypass/household/v1/devices` `{"password": "…", "label": "…"}`: its device secret comes back once (`201`) and
-goes in the `X-JellyPass-Device` header from then on. A device secret never goes in a URL: any request whose target
-holds one is refused (`400`), on every household. `GET /jellypass/household/v1/status` says `{required, available,
-unlocked, device}`, and `POST /jellypass/household/v1/sign-out` signs the device out and clears its cookie. Every answer
-here is `no-store`, and neither the cookie nor the header is relayed to Jellyfin.
+goes in the `X-JellyPass-Device` header from then on. A device secret never goes in a URL: a request or WebSocket
+upgrade whose target holds something shaped like one (`jpd_` and 43 URL-safe base64 characters), as sent or
+percent-decoded (a malformed escape elsewhere in it hides nothing), is refused (`400`) before anything else, on every
+household. `GET /jellypass/household/v1/status` says `{required, available, unlocked, device}`, and
+`POST /jellypass/household/v1/sign-out` signs the device out and clears its cookie (from the address's own pages when it
+carries the cookie). Every answer here is `no-store`, and neither the cookie nor the header is relayed to Jellyfin.
+
+An unlock is decided against the household as it was when its request arrived, before its body was read: if the
+password changed, the household's access ended or the device's own session (which it replaces) was signed out
+meanwhile, it unlocks nothing (`401` for a password that does not match the one it began under, otherwise `409`). The
+cookie or device secret is handed out only once the new session is saved.
 
 On a household that requires it:
 
 - A Jellyfin token works only if it was issued through this household's address to a signed-in device, and the device
   session is still live. It then works on its own (players and casting devices that are handed it).
-- A request carries at most one token. Copies of the same token in several places are fine. Two different tokens, a
-  field Jellyfin might read in another way, or two different device secrets are refused. jellyfin-web 12's
-  `Token="null"` counts as no token.
-- A profile sign-in needs a live device session. When the cookie is what proves the session, the sign-in must come from
-  the address's own pages.
+- A request carries at most one token, read once and strictly: the token the check finds is the one Jellyfin is asked
+  about and the one relayed, on requests and WebSockets alike. Every place Jellyfin 10.11 or 12 reads one is accepted:
+  `Token` in `Authorization` or `X-Emby-Authorization` (`MediaBrowser` or `Emby`), `Bearer`, `X-Emby-Token`,
+  `X-MediaBrowser-Token`, and `api_key`, `ApiKey` or `access_token` in the query (media URLs). Copies of the same token
+  in several of them are fine. Refused (`401`): any of those headers sent twice, another scheme, a `Bearer` that is not
+  one token, unbalanced quotes, a field given twice, a lower-case `token` field, a token header holding more than a
+  token, a token query key given twice (in any case or encoding), a `%` in the query not followed by two hex digits,
+  two different tokens, and two different device secrets. jellyfin-web 12's `Token="null"` counts as no token.
+- A profile sign-in needs a live device session. A sign-in that carries the device cookie must come from the address's
+  own pages, whatever else it carries. The profile must still be a member, and on a device bound to Kids mode one of
+  its kids profiles, as the token is recorded and again before it is handed out; otherwise the token is signed out.
+- A household app request whose device or token is signed out while it is answered changes nothing from then on: no
+  "Get this", cancel or hide is accepted, and no further call to Jellyfin or Seerr is made for it. Work already
+  accepted (a "Get this" or cancel that answered `202`) still writes its records, and a Seerr request already sent
+  completes.
 - Without a token, only this public allowlist is relayed: `GET` or `HEAD` of `/`, Jellyfin web's files under `/web/`,
   `/System/Info/Public`, `/Branding/Css`, `/Branding/Configuration` (with a link to the sign-in page), item images, the
   household app's files, the TV add-on's files where it is on, and the sign-in page. Quick Connect and password recovery
@@ -239,17 +256,21 @@ file is written:
 
 Renaming the household, reordering its members or spelling an address another way ends nothing. A device signs out
 only itself (or one device in the admin site), and a profile's sign-out ends that profile's token before it is
-relayed. A device session ends 90 days after its last use, and 400 days after it was created in any case. Expired
+relayed; if that cannot be saved, the token is still refused and signed out at Jellyfin, and the answer is `503` with
+`code: "not_saved"`. A device session ends 90 days after its last use, and 400 days after it was created in any case. Expired
 sessions end within a minute, and their connections close too. A household keeps at most 50 device sessions (the
 least recently used ends first), and a device at most 16 profile tokens. Last use is saved at most hourly.
 
 An unlock or profile sign-in in progress when its household's access ends is refused. A profile sign-in that is refused
-after Jellyfin issued its token signs that token out at Jellyfin once, unless that token is recorded for another device.
+after Jellyfin issued its token signs that token out at Jellyfin once, unless that token is recorded for a signed-in
+device of any household. A new session or token is written marked as not yet decided; it works only once its final
+check passed and that was saved, and a file holding a mark (JellyPass stopped in between) is loaded without it.
 
 At startup, JellyPass compares each household's members, the addresses that reach it (the address map and the
 `HOUSEHOLD_DOMAIN` rule) and the Jellyfin it relays to with what its device sessions were made under. Where any of them
 changed while it was stopped, or the household listener is off, it ends that household's sessions. The household then
-answers `503` until that is saved.
+answers `503` until that is saved. Sessions that expired while it was stopped end too, whatever else changed. A failed
+write, including one that cannot create the state file's directory, is retried.
 
 ### Limits
 

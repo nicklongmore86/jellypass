@@ -251,7 +251,8 @@ export function loginStateProblem(value: unknown, groupIds: ReadonlySet<string>)
     for (const [sessionId, session] of sessions) {
       if (!hex(sessionId, 32) || !record(session) || typeof session.secretHash !== 'string' || !hex(session.secretHash, 64)
         || (session.carrier !== 'cookie' && session.carrier !== 'device') || typeof session.label !== 'string' || session.label.length > MAX_LABEL_LENGTH
-        || typeof session.origin !== 'string' || !instant(session.createdAt) || !instant(session.lastSeenAt) || !record(session.tokens)) {
+        || typeof session.origin !== 'string' || !instant(session.createdAt) || !instant(session.lastSeenAt) || !record(session.tokens)
+        || (session.pending !== undefined && (typeof session.pending !== 'string' || !hex(session.pending, 32)))) {
         return `householdLogins.${householdId}.sessions.${sessionId} is malformed`;
       }
       try {
@@ -262,7 +263,8 @@ export function loginStateProblem(value: unknown, groupIds: ReadonlySet<string>)
       const tokens = Object.entries(session.tokens);
       if (tokens.length > MAX_TOKENS_PER_SESSION) return `householdLogins.${householdId}.sessions.${sessionId} has too many tokens`;
       for (const [hash, token] of tokens) {
-        if (!hex(hash, 64) || !record(token) || typeof token.userId !== 'string' || !token.userId || !instant(token.at)) return `householdLogins.${householdId} has a malformed token`;
+        if (!hex(hash, 64) || !record(token) || typeof token.userId !== 'string' || !token.userId || !instant(token.at)
+          || (token.pending !== undefined && (typeof token.pending !== 'string' || !hex(token.pending, 32)))) return `householdLogins.${householdId} has a malformed token`;
         if (owners.has(hash)) return 'householdLogins records one token twice';
         owners.add(hash);
       }
@@ -389,8 +391,9 @@ export class UnlockLimiter {
       };
       const waiter: Waiter = { household, start: () => leave(undefined) };
       const onAbort = () => leave({ status: 'left' });
+      // Not unref'd: a waiter is always someone's open request, and the deadline is its answer. (Unref'd, nothing else may
+      // keep the event loop alive while the queue is all there is, and the answer is never given.)
       const timer = setTimeout(() => leave({ status: 'busy' }), QUEUE_DEADLINE_MS);
-      timer.unref();
       if (signal?.aborted) return resolve({ status: 'left' });
       signal?.addEventListener('abort', onAbort, { once: true });
       this.#waiting.push(waiter);
@@ -458,6 +461,15 @@ export interface HouseholdLoginOptions {
  * Household sign-in's asynchronous work around the store's synchronous records: checking passwords within the unlock
  * limits, and the administrator's controls. Every decision to grant is the store's (addLoginSession, addLoginToken).
  */
+/** What an unlock began under (see HouseholdLogin.begin). */
+export interface UnlockStart {
+  readonly householdId: string;
+  readonly origin: string;
+  readonly generation: string;
+  readonly stored: HouseholdPasswordHash;
+  readonly replaces: string | undefined;
+}
+
 export class HouseholdLogin {
   public readonly connections = new Connections();
   /** Settles once the endings found at startup were saved, or their first write failed (see GrantStore.configureLogin). */
@@ -486,16 +498,24 @@ export class HouseholdLogin {
   }
 
   /**
-   * Checks the password within the unlock limits, then asks the store to record a session (see addLoginSession), which
-   * decides against the state then. `presented`: the device's own secrets, whose live session it replaces.
+   * What an unlock is decided against, captured when its request arrives, before its body is read: the household's
+   * generation, the password it must match, and the device's live session it replaces (from `presented`, the device's
+   * own secrets in the carrier it unlocks for). Undefined when the household has no sign-in to unlock.
    */
-  public async unlock(householdId: string, origin: string, input: { password: unknown; carrier: 'cookie' | 'device'; label: string; network: string; signal?: AbortSignal; presented: readonly string[] }): Promise<UnlockResult> {
+  public begin(householdId: string, origin: string, presented: readonly string[]): UnlockStart | undefined {
     const login = this.store.householdLogin(householdId);
-    if (!login?.required || !login.password) return { status: 'not_set_up' };
-    // Captured before anything waits: what this unlock is decided against.
-    const generation = this.store.loginGeneration(householdId);
-    const stored = login.password;
-    const replaces = input.presented.map((secret) => this.store.loginSession(householdId, origin, secretHash(secret))?.id).find(Boolean);
+    if (!login?.required || !login.password) return undefined;
+    const replaces = presented.map((secret) => this.store.loginSession(householdId, origin, secretHash(secret))?.id).find(Boolean);
+    return { householdId, origin, generation: this.store.loginGeneration(householdId), stored: login.password, replaces };
+  }
+
+  /**
+   * Checks the password within the unlock limits, then asks the store to record a session (see addLoginSession), which
+   * decides against what begin() captured: a change since (the password, an ending, the replaced session signed out)
+   * commits nothing.
+   */
+  public async unlock(start: UnlockStart, input: { password: unknown; carrier: 'cookie' | 'device'; label: string; network: string; signal?: AbortSignal }): Promise<UnlockResult> {
+    const { householdId, origin, generation, stored, replaces } = start;
     const valid = passwordProblem(input.password) === undefined;
     const checked = await this.#limiter.run(input.network, householdId, input.signal, async () => valid && verifyPassword(input.password as string, stored));
     if (!('value' in checked)) return checked;
@@ -523,7 +543,7 @@ export class HouseholdLogin {
       required: login?.required ?? false,
       passwordSet: login?.password !== undefined,
       passwordChangedAt: login?.passwordChangedAt ?? null,
-      devices: Object.entries(login?.sessions ?? {}).filter(([id]) => !this.store.loginPending(id)).map(([id, session]) => deviceView(id, session))
+      devices: Object.entries(login?.sessions ?? {}).filter(([, session]) => session.pending === undefined).map(([id, session]) => deviceView(id, session))
         .sort((left, right) => right.lastSeenAt.localeCompare(left.lastSeenAt)),
     };
   }

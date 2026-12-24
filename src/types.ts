@@ -312,7 +312,19 @@ export interface HouseholdDeviceSession {
   /** Last use, saved at most hourly. */
   lastSeenAt: string;
   /** Jellyfin tokens issued to it on the household address, by SHA-256 hash (hex). */
-  tokens: Record<string, { userId: string; at: string }>;
+  tokens: Record<string, HouseholdLoginToken>;
+  /**
+   * Set while the unlock that records it is not yet decided: that attempt's ID (32 hex). It authorizes nothing, and a
+   * file holding it (a restart before the unlock's final check) is loaded without it.
+   */
+  pending?: string;
+}
+
+export interface HouseholdLoginToken {
+  userId: string;
+  at: string;
+  /** As HouseholdDeviceSession.pending, for the sign-in that records the token. */
+  pending?: string;
 }
 
 /**

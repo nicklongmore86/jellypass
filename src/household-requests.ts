@@ -102,6 +102,8 @@ export interface GetThisInput {
   seasons: number[];
   /** What the caller's own Jellyfin view holds of the title, read with their own credentials. */
   ownView: () => Promise<OwnView>;
+  /** See HouseholdAppRequest.alive: once false, no Seerr request is sent for this call (its bookkeeping completes). */
+  alive?: (() => boolean) | undefined;
 }
 
 export interface OwnView {
@@ -139,6 +141,8 @@ export interface CancelInput {
   id: string;
   /** What the caller's own Jellyfin view holds of a title, read with their own credentials (as for GET /requests). */
   ownView: (mediaType: MediaType, tmdbId: number) => Promise<OwnView>;
+  /** See HouseholdAppRequest.alive: once false, Seerr is asked nothing more for this cancel (its withdrawal stands). */
+  alive?: (() => boolean) | undefined;
 }
 
 /** The background branch work was refused because shutdown has begun. */
@@ -382,7 +386,7 @@ export class HouseholdRequests {
         const withdrawn = await this.#joins.serialized(() => this.#withdraw(input, epoch, title));
         for (const requestId of withdrawn) {
           checkSignal(signal);
-          await this.#deleteUnfollowed(input.callerId, title, requestId, signal);
+          await this.#deleteUnfollowed(input.callerId, title, requestId, signal, input.alive);
         }
       });
     } catch (error) {
@@ -438,17 +442,21 @@ export class HouseholdRequests {
    * to Radarr or Sonarr for a pending request, so nothing downloads. Otherwise, or if the delete fails, the request
    * stays and its withdrawal decides its grant.
    */
-  async #deleteUnfollowed(callerId: string, title: { mediaType: MediaType; tmdbId: number }, requestId: string, signal: AbortSignal): Promise<void> {
+  async #deleteUnfollowed(
+    callerId: string, title: { mediaType: MediaType; tmdbId: number }, requestId: string, signal: AbortSignal, alive: (() => boolean) | undefined,
+  ): Promise<void> {
+    // Each Seerr call is made only while the call's admission holds (see CancelInput.alive); otherwise the request stays.
+    const ended = () => alive?.() === false;
     const followed = this.#store.hasAppRequestIntent(title.mediaType, title.tmdbId) || this.#store.listAppRequests().some(([, record]) =>
       !record.detached && record.status === 'pending' && record.mediaType === title.mediaType && record.tmdbId === title.tmdbId);
     const member = this.#members.member(callerId);
-    if (followed || !member) return void this.#recordBranch('cancel_kept');
+    if (followed || !member || ended()) return void this.#recordBranch('cancel_kept');
     try {
-      if (managesSeerrRequests(await member.ownUser())) return void this.#recordBranch('cancel_kept');
+      if (managesSeerrRequests(await member.ownUser()) || ended()) return void this.#recordBranch('cancel_kept');
       checkSignal(signal);
       const state = await this.#seerr.requestState(requestId);
       checkSignal(signal);
-      if (state?.status !== PENDING) return void this.#recordBranch('cancel_kept');
+      if (state?.status !== PENDING || ended()) return void this.#recordBranch('cancel_kept');
       await member.cancelRequest(requestId);
     } catch (error) {
       if (error instanceof CancelledError) throw error;
@@ -744,7 +752,9 @@ export class HouseholdRequests {
     const requested = seasons.filter((season) => !late.includes(season));
     let created: unknown;
     let failure: unknown;
-    if (requested.length > 0 && !signal.aborted) {
+    // Stopped by shutdown, or by the call's admission ending (see GetThisInput.alive): nothing is sent.
+    const stopped = signal.aborted || input.alive?.() === false;
+    if (requested.length > 0 && !stopped) {
       // The intent must be in the state file before the request leaves (step 1): checked here, with nothing awaited
       // between this check and the request, so a regression that stops awaiting its write sends nothing.
       if (!this.#store.isAppRequestIntentDurable(intentId)) {
@@ -765,7 +775,7 @@ export class HouseholdRequests {
       this.#recordBranch('request_late');
       await this.#join(input, base, epoch, title, recheck.itemIds, late, outcome, signal);
     }
-    if (requested.length === 0 || (signal.aborted && created === undefined && failure === undefined)) {
+    if (requested.length === 0 || (stopped && created === undefined && failure === undefined)) {
       outcome.removeIntents.push(intentId);
       if (requested.length > 0) this.#recordBranch('cancelled');
       return;

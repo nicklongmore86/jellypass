@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { connect } from 'node:net';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ADMIN_HOST, ALICE, ANN, BOB, HOST_A, ITEMS, get, startApp, world } from './household-app.mjs';
 
@@ -158,14 +159,17 @@ export function streaming(app, headers, host = HOST_A) {
 
 /**
  * Controls the store's state file writes (the temporary file each write starts with): `mode` is `pass`, `hold` (each
- * write waits for release()) or `fail` (each write throws ENOSPC). `writes` counts them. `stateFile` may be a pattern of
- * temporary file names instead, for a store not started yet.
+ * write waits for release()) or `fail` (each write throws ENOSPC). `writes` counts them and `contents` keeps what each
+ * wrote. `stateFile` may be a pattern of temporary file names instead, for a store not started yet. With `stage: 'mkdir'`
+ * a failing write fails earlier, creating the state file's directory (EACCES), and holds nothing.
  */
-export function controlWrites(t, stateFile) {
+export function controlWrites(t, stateFile, { stage = 'write' } = {}) {
   const original = fsp.writeFile;
+  const originalMkdir = fsp.mkdir;
   const control = {
     mode: 'pass',
     writes: 0,
+    contents: [],
     waiting: [],
     release() { for (const resolve of this.waiting.splice(0)) resolve(); },
   };
@@ -173,14 +177,23 @@ export function controlWrites(t, stateFile) {
     const matches = stateFile instanceof RegExp ? stateFile.test(String(file)) : String(file).startsWith(`${stateFile}.`) && String(file).endsWith('.tmp');
     if (typeof file === 'string' && matches) {
       control.writes += 1;
-      if (control.mode === 'fail') throw Object.assign(new Error('no space left (test)'), { code: 'ENOSPC' });
+      if (stage === 'write' && control.mode === 'fail') throw Object.assign(new Error('no space left (test)'), { code: 'ENOSPC' });
       if (control.mode === 'hold') await new Promise((resolve) => control.waiting.push(resolve));
+      control.contents.push(String(rest[0]));
     }
     return original.call(this, file, ...rest);
   };
+  if (stage === 'mkdir') {
+    fsp.mkdir = async function mkdir(directory, ...rest) {
+      const matches = stateFile instanceof RegExp ? true : String(directory) === path.dirname(stateFile);
+      if (control.mode === 'fail' && matches) throw Object.assign(new Error('permission denied (test)'), { code: 'EACCES' });
+      return originalMkdir.call(this, directory, ...rest);
+    };
+  }
   syncBuiltinESMExports();
   t.after(() => {
     fsp.writeFile = original;
+    fsp.mkdir = originalMkdir;
     syncBuiltinESMExports();
     control.release();
   });

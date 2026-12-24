@@ -1182,6 +1182,7 @@ export async function startApp(t, state = world(), options = {}) {
     ...(kids ? { kids } : {}),
     ...(options.trustedProxies ? { trustedProxies: options.trustedProxies } : {}),
     ...(options.memberWebhook ? { memberWebhook: true } : {}),
+    ...(options.jellyfinVersion ? { jellyfinVersion: options.jellyfinVersion } : {}),
     // `householdGateway: false`: HOUSEHOLD_GATEWAY_ENABLED=false, the admin listener alone.
     ...(options.householdGateway === false ? {} : { householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: options.hostPrefix ?? 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...options.gateway, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) } }),
     ...(options.seerrPermissions === false ? {} : { seerrPermissions: new SeerrPermissions({ seerr: admin, users: () => service.listUsers() }) }),

@@ -249,6 +249,12 @@ export interface HouseholdAppRequest {
    * is already the request's scope.
    */
   kids?: { profileIds: readonly string[]; deviceBound: boolean; refused(path: 'app_get_this' | 'app_search' | 'app_discover'): void };
+  /**
+   * Set for a request household sign-in let in: whether what let it in still holds. Checked synchronously right before
+   * a change is accepted and before each later upstream call made for it; once false, nothing new is accepted or sent
+   * (answered `unauthorized`), while work already accepted or sent completes with its bookkeeping.
+   */
+  alive?: () => boolean;
 }
 
 export interface HouseholdAppHandler {
@@ -1321,6 +1327,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     const seasons = getThisSeasons(mediaType, await readBody(request));
     const callerId = normalizedUserId(caller.id);
     this.#spendGetThisBudgets('get', callerId, context);
+    stillAdmitted(context);
     try {
       await requests.submit({
         householdId: context.householdId,
@@ -1329,6 +1336,7 @@ export class HouseholdApp implements HouseholdAppHandler {
         tmdbId,
         seasons,
         ownView: () => this.#ownView(caller, context, mediaType, tmdbId),
+        alive: context.alive,
       });
     } catch (error) {
       if (error instanceof GetThisDailyLimitError) throw getThisRefused('get', 'daily', error.limit, error.retryAfterSeconds);
@@ -1369,11 +1377,13 @@ export class HouseholdApp implements HouseholdAppHandler {
     getThisSeasons('movie', await readBody(request));
     const callerId = normalizedUserId(caller.id);
     this.#spendGetThisBudgets('cancel', callerId, context);
+    stillAdmitted(context);
     await requests.cancel({
       householdId: context.householdId,
       callerId,
       id,
       ownView: (mediaType, tmdbId) => this.#ownView(caller, context, mediaType, tmdbId),
+      alive: context.alive,
     });
     return GET_THIS_ACCEPTED;
   }
@@ -1389,6 +1399,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     const hidden = this.#hidden as HiddenTitles;
     const tmdbId = tmdbParameter(input);
     getThisSeasons('movie', await readBody(request));
+    stillAdmitted(context);
     const result = await hidden.hide({
       householdId: context.householdId,
       userId: normalizedUserId(caller.id),
@@ -1406,6 +1417,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     const hidden = this.#hidden as HiddenTitles;
     const tmdbId = tmdbParameter(input);
     getThisSeasons('movie', await readBody(request));
+    stillAdmitted(context);
     const result = await hidden.unhide({ householdId: context.householdId, userId: normalizedUserId(caller.id), mediaType, tmdbId });
     if (result === 'not_member') throw new AppAnswer('unauthorized');
     return { hidden: false };
@@ -1906,6 +1918,11 @@ function getThisSeasons(mediaType: MediaType, body: Buffer): number[] {
 }
 
 /** A request body of at most MAX_GET_THIS_BODY_BYTES bytes; a larger one is `invalid`. */
+/** Refuses a change once what let the request in has ended (see HouseholdAppRequest.alive): checked synchronously. */
+function stillAdmitted(context: HouseholdAppRequest): void {
+  if (context.alive?.() === false) throw new AppAnswer('unauthorized');
+}
+
 async function readBody(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;

@@ -124,7 +124,7 @@ export interface ServerOptions {
    * Kids mode (kids-admin.ts): household hosts scope requests from bound devices to the kids profiles, and root manages
    * it at /v1/groups/{id}/kids on the admin listener. Without it, no request is scoped and those paths are 404.
    */
-  kids?: Pick<KidsAdmin, 'scope' | 'seen' | 'refused' | 'renderMetrics' | 'summary' | 'get' | 'update' | 'recentDevices' | 'bindRecentDevice' | 'unbind'>;
+  kids?: Pick<KidsAdmin, 'scope' | 'scopeNow' | 'seen' | 'refused' | 'renderMetrics' | 'summary' | 'get' | 'update' | 'recentDevices' | 'bindRecentDevice' | 'unbind'>;
   /**
    * Household sign-in (household-login.ts): its page and API on household addresses, the check in front of households
    * that require it, and root's controls at /v1/groups/{id}/household-login on the admin listener. Given with or without

@@ -112,7 +112,6 @@ export class GrantStore {
   /** Each household's generation: process-local, new at startup and at every household-wide ending. */
   readonly #generations = new Map<string, string>();
   /** Recorded sessions (by ID) and tokens (by hash) not yet activated: they authorize nothing. */
-  readonly #pendingLogins = new Set<string>();
   /** The ending being collected by the transaction in progress (see #loginTransaction). */
   #ending: (LoginEnding & { bumped: Set<string> }) | undefined;
   /** Endings made, and the latest of them a completed write contained: anything after it is retried until saved. */
@@ -185,6 +184,8 @@ export class GrantStore {
     const prunedKids = this.#pruneHouseholdKids();
     const prunedOrigin = this.#pruneOriginFilters();
     const prunedKept = this.#pruneKeptRestricted();
+    // A record still pending was written before its attempt's final check (a restart came first): it was never live.
+    dropPendingLogins(this.#state, () => true);
     let tvSynced = false;
     for (const group of Object.values(this.#state.groups)) {
       const selected = this.#tvAddonSelected(group.id);
@@ -1795,17 +1796,12 @@ export class GrantStore {
     return generation;
   }
 
-  /** Whether a session (by ID) or token (by hash) is recorded but not activated yet. */
-  public loginPending(key: string): boolean {
-    return this.#pendingLogins.has(key);
-  }
-
   /** The live, activated session a device secret's hash names on this household address. */
   public loginSession(householdId: string, origin: string, hash: string): { id: string; session: Readonly<HouseholdDeviceSession> } | undefined {
     const login = own(this.#state.householdLogins, householdId);
     if (!login?.required) return undefined;
     for (const [id, session] of Object.entries(login.sessions)) {
-      if (session.secretHash === hash && session.origin === origin && this.#live(id, session)) return { id, session };
+      if (session.secretHash === hash && session.origin === origin && this.#live(session)) return { id, session };
     }
     return undefined;
   }
@@ -1813,10 +1809,10 @@ export class GrantStore {
   /** The live, activated session a token's hash is recorded under on this household address, and whose token it is. */
   public loginToken(householdId: string, origin: string, hash: string): { sessionId: string; userId: string } | undefined {
     const login = own(this.#state.householdLogins, householdId);
-    if (!login?.required || this.#pendingLogins.has(hash)) return undefined;
+    if (!login?.required) return undefined;
     for (const [id, session] of Object.entries(login.sessions)) {
       const token = own(session.tokens, hash);
-      if (token) return session.origin === origin && this.#live(id, session) ? { sessionId: id, userId: token.userId } : undefined;
+      if (token) return session.origin === origin && this.#live(session) && token.pending === undefined ? { sessionId: id, userId: token.userId } : undefined;
     }
     return undefined;
   }
@@ -1912,8 +1908,8 @@ export class GrantStore {
    * Records a new device session for an unlock whose password was checked: only if the switch is still on, the
    * household's generation is the one the unlock began under and the password is the one it checked, and, when it
    * replaces the device's live session, that session is still live (so one of two concurrent replacements commits). It
-   * is pending (authorizes nothing) until a write that contains it succeeded and those checks hold again; a failed write
-   * removes it. Beyond MAX_SESSIONS_PER_HOUSEHOLD the least recently used session ends.
+   * is pending (authorizes nothing, marked with this attempt's ID) until a write that contains it succeeded and those
+   * checks hold again; a failed write removes it. Beyond MAX_SESSIONS_PER_HOUSEHOLD the least recently used session ends.
    */
   public async addLoginSession(candidate: {
     householdId: string; origin: string; generation: string; passwordHash: string; replaces?: string;
@@ -1922,6 +1918,7 @@ export class GrantStore {
     this.#assertOpen();
     const { householdId } = candidate;
     const id = randomBytes(16).toString('hex');
+    const attempt = randomBytes(16).toString('hex');
     const valid = () => {
       const login = own(this.#state.householdLogins, householdId);
       return login?.required === true && login.password?.hash === candidate.passwordHash && this.loginGeneration(householdId) === candidate.generation;
@@ -1931,21 +1928,21 @@ export class GrantStore {
       if (!login || !valid()) return undefined;
       if (candidate.replaces !== undefined) {
         const replaced = own(login.sessions, candidate.replaces);
-        if (!replaced || !this.#live(candidate.replaces, replaced)) return undefined;
+        if (!replaced || !this.#live(replaced)) return undefined;
         this.#endSession(householdId, candidate.replaces);
       }
       const byUse = Object.entries(login.sessions).sort(([, left], [, right]) => left.lastSeenAt.localeCompare(right.lastSeenAt));
       while (byUse.length >= MAX_SESSIONS_PER_HOUSEHOLD) this.#endSession(householdId, (byUse.shift() as [string, HouseholdDeviceSession])[0]);
       const now = new Date().toISOString();
-      const created: HouseholdDeviceSession = { secretHash: candidate.secretHash, carrier: candidate.carrier, label: candidate.label, origin: candidate.origin, createdAt: now, lastSeenAt: now, tokens: {} };
+      const created: HouseholdDeviceSession = { secretHash: candidate.secretHash, carrier: candidate.carrier, label: candidate.label, origin: candidate.origin, createdAt: now, lastSeenAt: now, tokens: {}, pending: attempt };
       login.sessions[id] = created;
       login.fingerprint = this.#fingerprint(householdId);
-      this.#pendingLogins.add(id);
       return created;
     });
     if (!session) return 'changed';
-    const activated = await this.#activate(id, () => valid() && own(own(this.#state.householdLogins, householdId)?.sessions, id) === session);
-    return activated === 'ok' ? { id, session: clone(session) } : activated;
+    const record = () => own(own(this.#state.householdLogins, householdId)?.sessions, id);
+    const activated = await this.#activate(attempt, record, valid);
+    return activated === 'ok' ? { id, session: clone(record() as HouseholdDeviceSession) } : activated;
   }
 
   /**
@@ -1966,66 +1963,69 @@ export class GrantStore {
     };
     const valid = () => {
       const session = sessionOf();
-      return session !== undefined && this.#live(sessionId, session) && this.loginGeneration(householdId) === candidate.generation
-        && (candidate.viaToken === undefined || (own(session.tokens, candidate.viaToken) !== undefined && !this.#pendingLogins.has(candidate.viaToken)))
+      return session !== undefined && this.#live(session) && this.loginGeneration(householdId) === candidate.generation
+        && (candidate.viaToken === undefined || (own(session.tokens, candidate.viaToken) ?? { pending: '' }).pending === undefined)
         && candidate.allowed();
     };
+    const attempt = randomBytes(16).toString('hex');
     const { result: outcome } = this.#loginTransaction((): 'inserted' | 'owned' | 'conflict' | 'changed' => {
       const session = sessionOf();
       if (!session || !valid()) return 'changed';
       const owner = this.#tokenOwner(hash);
-      if (owner) return owner.sessionId === sessionId && sameUserId(owner.userId, candidate.userId) && !this.#pendingLogins.has(hash) ? 'owned' : 'conflict';
+      if (owner) return owner.sessionId === sessionId && sameUserId(owner.userId, candidate.userId) && !owner.pending ? 'owned' : 'conflict';
       const byAge = Object.entries(session.tokens).sort(([, left], [, right]) => left.at.localeCompare(right.at));
       while (byAge.length >= MAX_TOKENS_PER_SESSION) this.#endToken(householdId, sessionId, (byAge.shift() as [string, { at: string }])[0]);
-      session.tokens[hash] = { userId: candidate.userId, at: new Date().toISOString() };
-      this.#pendingLogins.add(hash);
+      session.tokens[hash] = { userId: candidate.userId, at: new Date().toISOString(), pending: attempt };
       return 'inserted';
     });
     if (outcome !== 'inserted') return outcome;
-    const activated = await this.#activate(hash, () => valid() && own(sessionOf()?.tokens, hash) !== undefined);
+    const activated = await this.#activate(attempt, () => own(sessionOf()?.tokens, hash), valid);
     return activated === 'ok' ? 'recorded' : activated;
   }
 
   /**
-   * Activates a pending record once a write that contains it succeeded and `recheck` holds; otherwise it is removed
-   * (a failed write already removed it, see #write).
+   * Activates the record `attempt` made once a write that contains it succeeded, if `record()` (where it was put) is
+   * still that attempt's and `recheck` holds: its mark is removed and that is saved before the caller hands anything
+   * out; if that write fails, the record is ended (`not_saved`), so it is live nowhere, in memory or after a restart.
+   * Otherwise it is removed (a failed write already removed it, see #write). The attempt ID is in the record, so a
+   * change that rebuilds the state (#atomically) keeps it; a restart drops a record still marked (see load).
    */
-  async #activate(key: string, recheck: () => boolean): Promise<'ok' | 'changed' | 'not_saved'> {
+  async #activate(attempt: string, record: () => { pending?: string } | undefined, recheck: () => boolean): Promise<'ok' | 'changed' | 'not_saved'> {
     try {
       await this.#save();
     } catch {
       return 'not_saved';
     }
-    if (!this.#pendingLogins.has(key) || !recheck()) {
-      this.#discard(key);
+    const current = record();
+    if (current?.pending !== attempt || !recheck()) {
+      this.#discard(attempt);
       return 'changed';
     }
-    this.#pendingLogins.delete(key);
+    delete current.pending;
+    try {
+      await this.#save();
+    } catch {
+      const again = record();
+      if (again) again.pending = attempt;
+      this.#discard(attempt);
+      return 'not_saved';
+    }
     return 'ok';
   }
 
-  /** Removes a record that is on disk but was never activated, and saves that like any ending. */
-  #discard(key: string): void {
+  /** Removes the record `attempt` made if it is on disk but was never activated, and saves that like any ending. */
+  #discard(attempt: string): void {
     const { ended } = this.#loginTransaction(() => {
       for (const [householdId, login] of Object.entries(this.#state.householdLogins ?? {})) {
-        if (own(login.sessions, key)) return this.#endSession(householdId, key);
-        const owner = Object.entries(login.sessions).find(([, session]) => own(session.tokens, key));
-        if (owner) return this.#endToken(householdId, owner[0], key);
+        for (const [sessionId, session] of Object.entries(login.sessions)) {
+          if (session.pending === attempt) return this.#endSession(householdId, sessionId);
+          const hash = Object.keys(session.tokens).find((key) => session.tokens[key]?.pending === attempt);
+          if (hash !== undefined) return this.#endToken(householdId, sessionId, hash);
+        }
       }
       return undefined;
     });
     if (ended) this.#save().catch(() => undefined);
-  }
-
-  /** Removes the pending records a failed write contained, before any later write can serialize them. */
-  #dropCandidates(keys: readonly string[]): void {
-    for (const key of keys) {
-      if (!this.#pendingLogins.delete(key)) continue;
-      for (const login of Object.values(this.#state.householdLogins ?? {})) {
-        delete login.sessions[key];
-        for (const session of Object.values(login.sessions)) delete session.tokens[key];
-      }
-    }
   }
 
   /**
@@ -2053,7 +2053,6 @@ export class GrantStore {
     for (const householdId of ending.bumped) this.#generations.set(householdId, randomUUID());
     const ended = ending.households.size + ending.sessions.size + ending.tokens.size > 0;
     if (!ended) return { result, ended };
-    for (const key of [...ending.sessions, ...ending.tokens]) this.#pendingLogins.delete(key);
     this.#endingSerial += 1;
     try {
       this.#onLoginEnded(ending);
@@ -2102,18 +2101,34 @@ export class GrantStore {
     }
   }
 
-  #live(id: string, session: Readonly<HouseholdDeviceSession>): boolean {
-    return !this.#pendingLogins.has(id) && sessionExpiresAt(session) > Date.now();
+  /** Activated (not pending) and not expired. */
+  #live(session: Readonly<HouseholdDeviceSession>): boolean {
+    return session.pending === undefined && sessionExpiresAt(session) > Date.now();
   }
 
-  #tokenOwner(hash: string): { sessionId: string; userId: string } | undefined {
+  #tokenOwner(hash: string): { sessionId: string; userId: string; pending: boolean } | undefined {
     for (const login of Object.values(this.#state.householdLogins ?? {})) {
       for (const [sessionId, session] of Object.entries(login.sessions)) {
         const token = own(session.tokens, hash);
-        if (token) return { sessionId, userId: token.userId };
+        if (token) return { sessionId, userId: token.userId, pending: token.pending !== undefined || session.pending !== undefined };
       }
     }
     return undefined;
+  }
+
+  /**
+   * Whether a token is recorded on a live, activated session of a household that requires sign-in: one a cleanup must
+   * never sign out at Jellyfin, whichever household's request presented it.
+   */
+  public loginTokenHeld(hash: string): boolean {
+    for (const login of Object.values(this.#state.householdLogins ?? {})) {
+      if (!login.required) continue;
+      for (const session of Object.values(login.sessions)) {
+        const token = own(session.tokens, hash);
+        if (token) return token.pending === undefined && this.#live(session);
+      }
+    }
+    return false;
   }
 
   #fingerprint(householdId: string): string {
@@ -2194,14 +2209,14 @@ export class GrantStore {
   }
 
   async #write(): Promise<void> {
-    await mkdir(path.dirname(this.#file), { recursive: true });
     // A unique name per write, so a stray concurrent writer can never rename another's file.
     const temporary = `${this.#file}.${randomUUID()}.tmp`;
     // The intents this write holds, taken with the state it serializes; so are the endings and pending sign-in records.
     const intents = Object.keys(this.#state.appRequestIntents ?? {});
     const serial = this.#endingSerial;
-    const pending = [...this.#pendingLogins];
+    const pending = pendingAttempts(this.#state);
     try {
+      await mkdir(path.dirname(this.#file), { recursive: true });
       // The invariants the loader holds a file to hold for every write too.
       const problem = this.#state.householdLogins === undefined ? undefined : loginStateProblem(this.#state.householdLogins, new Set(Object.keys(this.#state.groups)));
       if (problem) throw new Error(`refusing to write invalid household sign-in state: ${problem}`);
@@ -2212,10 +2227,35 @@ export class GrantStore {
       this.#retryMs = 0;
     } catch (error) {
       // Synchronously, before any later write can serialize them: pending records this write held were never saved.
-      this.#dropCandidates(pending);
+      dropPendingLogins(this.#state, (attempt) => pending.has(attempt));
       await rm(temporary, { force: true }).catch(() => undefined);
       this.#scheduleRetry();
       throw error;
+    }
+  }
+}
+
+/** The attempt IDs of every pending household sign-in record (see HouseholdDeviceSession.pending). */
+function pendingAttempts(state: GrantState): Set<string> {
+  const attempts = new Set<string>();
+  for (const login of Object.values(state.householdLogins ?? {})) {
+    for (const session of Object.values(login.sessions)) {
+      if (session.pending !== undefined) attempts.add(session.pending);
+      for (const token of Object.values(session.tokens)) if (token.pending !== undefined) attempts.add(token.pending);
+    }
+  }
+  return attempts;
+}
+
+/** Deletes the pending records whose attempt `drop` names: never activated, they authorized nothing, so nothing closes. */
+function dropPendingLogins(state: GrantState, drop: (attempt: string) => boolean): void {
+  for (const login of Object.values(state.householdLogins ?? {})) {
+    for (const [sessionId, session] of Object.entries(login.sessions)) {
+      if (session.pending !== undefined && drop(session.pending)) {
+        delete login.sessions[sessionId];
+        continue;
+      }
+      for (const [hash, token] of Object.entries(session.tokens)) if (token.pending !== undefined && drop(token.pending)) delete session.tokens[hash];
     }
   }
 }
