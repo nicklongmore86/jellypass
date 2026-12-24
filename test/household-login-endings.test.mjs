@@ -469,4 +469,3 @@ describe('household sign-in: restart', { timeout: 60_000 }, () => {
     await until(async () => (await member(changed, 'GET', '/Users/Public', { host: HOST_A })).status === 200, 'the retry', 10_000);
   });
 });
-

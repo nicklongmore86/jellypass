@@ -2151,8 +2151,8 @@ export class GrantStore {
   /**
    * Whether what let a request in is still valid (see Admission): for a household with the switch off, that the switch
    * was not turned on since; otherwise that the household still requires sign-in under the same generation, and the
-   * request's device session and token, if any, are still recorded and published. So work a request started (the
-   * household app's, in the background) can stop once its admission ended, after its connection closed too.
+   * request's device session and token, if any, are still recorded and published. Used only for the household app's
+   * acceptance check (HouseholdAppRequest.alive): work already accepted is never stopped by it.
    */
   public loginAdmissionLive(admission: Readonly<Admission>): boolean {
     if (admission.ended) return false;

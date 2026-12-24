@@ -901,7 +901,8 @@ export class HouseholdGateway {
     // answered not_saved once Jellyfin was asked to sign the token out too.
     const signedOut = signingOut ? store.endLoginToken(householdId, hash as string).then(() => true, () => false) : undefined;
     // From the moment its record ends until Jellyfin answered the sign-out (see handle), no sign-in records that token;
-    // for at most the sign-out limit, as Jellyfin may keep a relayed answer open.
+    // for at most the sign-out limit, as Jellyfin may keep a relayed answer open. The limit starts here, as the record
+    // ends, so a slow save or request body uses some of it before Jellyfin is even asked.
     if (signingOut) {
       const release = this.#reserveLogout([hash as string]);
       const limit = setTimeout(release, this.#signOutTimeoutMs);

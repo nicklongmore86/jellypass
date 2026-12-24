@@ -243,9 +243,13 @@ On a household that requires it:
   limits count it); one not yet accepted when the device or profile is signed out changes nothing. A request or
   cancellation already accepted still finishes, exactly as it would without household sign-in: its Seerr request or
   delete is made, a join is applied to every item, and its records are written, whoever signs out meanwhile. A read
-  still under way for a signed-out device may finish at Jellyfin, but its answer is not delivered, and a read shared
-  with another device of the same profile still answers that device. On a household with the switch off, turning the
-  switch on does the same.
+  still under way for a signed-out device may finish at Jellyfin, but its answer is not delivered. A device's sign-out
+  leaves its tokens valid at Jellyfin, so a read shared with another device of the same profile (the library read is
+  shared by profile) still answers that device. A profile's own sign-out revokes its token at Jellyfin, so such a shared
+  read still using that token can fail once for the profile's other devices (`502`, not kept; the next try works), as
+  on main. On a household with the switch off, turning the switch on does the same. Should a client or proxy pipeline
+  requests of two devices on one HTTP/1.1 connection, an ended answer queued behind another is never delivered, but the
+  connection closes only once the earlier answer has finished.
 - Without a token, only this public allowlist is relayed: `GET` or `HEAD` of `/`, Jellyfin web's files under `/web/`,
   `/System/Info/Public`, `/Branding/Css`, `/Branding/Configuration` (with a link to the sign-in page), item images, the
   household app's files, the TV add-on's files where it is on, and the sign-in page. Quick Connect and password recovery
@@ -279,7 +283,8 @@ An unlock or profile sign-in in progress when its household's access ends is ref
 after Jellyfin issued its token signs that token out at Jellyfin once, unless a record of that token (one still being
 saved included) is kept for a device of any household, or a logout of it is under way already. While a token's logout
 is under way (that one, or a profile's own sign-out, from the moment its record ends until Jellyfin answered, and for
-at most 15 seconds, as Jellyfin may keep a relayed answer open), no sign-in records that token, and one refused for
+at most 15 seconds, as Jellyfin may keep a relayed answer open; the 15 seconds start as the record ends, so a slow save
+or request body uses some of them), no sign-in records that token, and one refused for
 that is not signed out a second time. A logout that took longer than 15 seconds here may still reach Jellyfin later, and should the logout under way fail, the token a refused sign-in was
 handed stays valid at Jellyfin's own address (it works on no household address, where it is not recorded).
 
