@@ -12,7 +12,24 @@ export const SIGNIN_ERROR_TEXT: Record<SignInErrorKind, string> = {
   // The app's own: the PWA is always on its household's address, so never meets these two.
   not_found: "There's no JellyPass household at this address. Check it, then try again.",
   storage: "Can't keep your sign-in on this device. Try again in a moment.",
+  // Household password (the household asks for one before its profiles):
+  household_password: "That isn't the household password. Check it and try again.",
+  busy: "The household couldn't finish that. Try again in a moment.",
+  changed: 'The household changed while you were unlocking. Try again.',
+  not_set_up: "The household password isn't set up yet. Ask whoever runs your household's server.",
+  locked: 'This phone needs the household password.',
 };
+
+/** The household password step's fixed text. */
+export const HOUSEHOLD_TEXT = {
+  title: 'Household password',
+  intro: 'This phone needs the household password. Enter it once, then choose your profile.',
+  introAgain: 'This phone needs the household password again. Enter it, then choose your profile.',
+  field: 'Household password',
+  submit: 'Unlock',
+  submitting: 'Unlocking…',
+  signOutDevice: 'Sign this phone out of the household',
+} as const;
 
 /** The name form's own fixed text: its refusal cannot say whether the name or the password was wrong. */
 export const SIGNIN_NAME_TEXT = {

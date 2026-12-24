@@ -80,6 +80,21 @@ The PWA's sign-in (`app/src/signin.ts`) with an address step in front, as `docs/
 7. **Sign-out** sends `POST /Sessions/Logout` with the token (best effort, five seconds; the gateway forgets the session
    at once), then deletes the sign-in from the device whatever came of that.
 
+**Household password.** On a household whose administrator turned on household sign-in, `GET /Users/Public` answers
+with `X-JellyPass-Household-Sign-In: required` (and lists no one until the phone is unlocked). Only then does the app ask
+`GET /jellypass/household/v1/status`; without that marker (an older server, or the switch off) it makes no further call,
+keeps no further item and shows nothing new. A phone that is not unlocked shows a **Household password** step, and
+`POST /jellypass/household/v1/devices` `{password, label}` (the label is the device model the sign-in already uses)
+answers once with a device secret. The password is never stored or logged; the field is emptied as it is read. The
+secret is kept in its own `expo-secure-store` item (same options as the session), bound to the household's exact origin,
+and sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a profile sign-in, a
+repeat unlock and the device sign-out, never in a URL and never on the app API or a profile's sign-out. Profile
+sign-out, a profile's 401, being offline, a 429, a 5xx or a malformed answer keep it. It is deleted by **Sign this phone
+out of the household** (on the picker), by changing household (profile sign-out first, then a bounded device sign-out),
+or when the household says this phone is not unlocked while it requires sign-in. An unlock that finishes after the app
+moved on, or whose secret cannot be kept, is signed out at the address it came from. It needs a JellyPass server release
+that includes household sign-in. The app shows no profile pictures, so none is fetched with the secret.
+
 Signed in, the Account tab shows "name · household" from `/me`, **Sign out** and **Change household** (below).
 
 ### Household addresses

@@ -17,10 +17,27 @@ import type { HouseholdAddress } from '../api/address';
 import { signInAuthorization, tokenAuthorization, type ClientIdentity } from '../api/auth';
 import type { FetchLike, ResponseLike } from '../api/client';
 import { retryAfterSeconds } from '../api/errors';
+import { DEVICE_SECRET_PATTERN } from '../session/store';
 import { householdFetch, offHousehold } from '../api/transport';
 
 /** The only sign-in failures the app tells apart (as the PWA's, plus `not_found` for an address no household has). */
-export type SignInErrorKind = 'invalid' | 'rate_limited' | 'unavailable' | 'offline' | 'not_found' | 'storage';
+export type SignInErrorKind =
+  | 'invalid'
+  | 'rate_limited'
+  | 'unavailable'
+  | 'offline'
+  | 'not_found'
+  | 'storage'
+  /** Household sign-in: the household password was wrong (401 invalid_household_password). */
+  | 'household_password'
+  /** Household sign-in: 503 busy, not saved or unavailable; nothing was kept. */
+  | 'busy'
+  /** Household sign-in: 409 household_sign_in_changed; the household changed meanwhile. */
+  | 'changed'
+  /** Household sign-in: 409 household_sign_in_not_set_up; the administrator has to finish setting it up. */
+  | 'not_set_up'
+  /** A profile sign-in refused 401 household_sign_in_required: this phone may no longer be unlocked. */
+  | 'locked';
 
 export class SignInError extends Error {
   public readonly kind: SignInErrorKind;
@@ -43,6 +60,19 @@ export interface Profile {
   hasPassword: boolean;
 }
 
+/** What `GET /Users/Public` gave, and whether the household asks for its password first. */
+export interface Directory {
+  profiles: Profile[];
+  /** The answer carried `X-JellyPass-Household-Sign-In: required`. */
+  householdSignIn: boolean;
+}
+
+/** `GET /jellypass/household/v1/status`, as far as the app reads it. */
+export interface HouseholdStatus {
+  required: boolean;
+  unlocked: boolean;
+}
+
 export interface SignInResult {
   token: string;
   userId: string;
@@ -52,6 +82,14 @@ export interface SignInResult {
 
 export interface SignInApi {
   profiles(signal?: AbortSignal): Promise<Profile[]>;
+  /** The profile list with what the answer says of household sign-in. */
+  directory(signal?: AbortSignal): Promise<Directory>;
+  /** Asks whether this device is unlocked. Only after `directory` said the household requires sign-in. */
+  status(signal?: AbortSignal): Promise<HouseholdStatus>;
+  /** Unlocks this phone with the household password; resolves to the device secret, which only the caller keeps. */
+  unlock(password: string, signal?: AbortSignal): Promise<string>;
+  /** Signs this device out of the household with `secret`, best effort and bounded: never throws. */
+  signOutDevice(secret: string): Promise<void>;
   signIn(username: string, password: string, signal?: AbortSignal): Promise<SignInResult>;
   /** Revokes `token` at Jellyfin through the gateway, which forgets the session at once. Best effort: never throws. */
   signOut(token: string): Promise<void>;
@@ -60,6 +98,11 @@ export interface SignInApi {
 export interface SignInApiOptions {
   address: HouseholdAddress;
   identity: () => Promise<ClientIdentity>;
+  /**
+   * The device secret for this address, read for each call that needs it (profile list, status, profile sign-in, a repeat
+   * unlock). Never for the app API, a profile's sign-out or any other address.
+   */
+  deviceSecret?: () => string | undefined;
   fetch?: FetchLike;
   timeoutMs?: number;
   /** The clock for Retry-After dates. */
@@ -70,6 +113,10 @@ export const SIGN_IN_TIMEOUT_MS = 20_000;
 /** Sign-out waits this long at most, then the app forgets the sign-in anyway (as the PWA). */
 export const SIGN_OUT_TIMEOUT_MS = 5000;
 const MAX_PROFILES = 200;
+const HOUSEHOLD_PATH = '/jellypass/household/v1';
+/** The household sign-in answers' marker on the profile list. */
+const SIGN_IN_HEADER = 'X-JellyPass-Household-Sign-In';
+export const DEVICE_HEADER = 'X-JellyPass-Device';
 const MAX_NAME_LENGTH = 256;
 const MAX_ANSWER_CHARS = 1024 * 1024;
 
@@ -146,9 +193,13 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
     return new SignInError(kind, kind === 'rate_limited' ? retryAfterSeconds(response.headers.get('Retry-After'), now()) : undefined);
   }
 
-  return {
-    async profiles(signal) {
-      const { response, text } = await call('GET', '/Users/Public', { Accept: 'application/json' }, undefined, timeoutMs, signal);
+  /** The device header for a call that needs it, from whatever is kept for this address now. */
+  function deviceHeader(secret = options.deviceSecret?.()): Record<string, string> {
+    return secret ? { [DEVICE_HEADER]: secret } : {};
+  }
+
+  async function directory(signal?: AbortSignal): Promise<Directory> {
+      const { response, text } = await call('GET', '/Users/Public', { Accept: 'application/json', ...deviceHeader() }, undefined, timeoutMs, signal);
       const ok = response.status >= 200 && response.status < 300;
       if (!ok) {
         // 404 household_not_found: no household has this address (removed, or mistyped).
@@ -163,7 +214,62 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
         if (typeof id !== 'string' || !id || typeof name !== 'string' || !name || name.length > MAX_NAME_LENGTH) continue;
         profiles.push({ id, name, hasPassword: hasPassword !== false });
       }
-      return profiles;
+      return { profiles, householdSignIn: response.headers.get(SIGN_IN_HEADER)?.trim().toLowerCase() === 'required' };
+  }
+
+  return {
+    directory,
+    async profiles(signal) {
+      return (await directory(signal)).profiles;
+    },
+
+    async status(signal) {
+      const { response, text } = await call('GET', `${HOUSEHOLD_PATH}/status`, { Accept: 'application/json', ...deviceHeader() }, undefined, timeoutMs, signal);
+      if (response.status < 200 || response.status >= 300) {
+        const notFound = response.status === 404 && record(parse(text))['error'] === 'household_not_found';
+        throw refused(response, notFound ? 'not_found' : response.status === 429 ? 'rate_limited' : 'unavailable');
+      }
+      const answer = record(parse(text));
+      if (typeof answer['required'] !== 'boolean' || typeof answer['unlocked'] !== 'boolean') throw new SignInError('unavailable');
+      return { required: answer['required'], unlocked: answer['unlocked'] };
+    },
+
+    async unlock(password, signal) {
+      let label: string;
+      try {
+        label = (await options.identity()).device.trim();
+        if (!label) throw new TypeError('device is required');
+      } catch {
+        throw new SignInError('storage');
+      }
+      const { response, text } = await call(
+        'POST',
+        `${HOUSEHOLD_PATH}/devices`,
+        { Accept: 'application/json', 'Content-Type': 'application/json', ...deviceHeader() },
+        JSON.stringify({ password, label }),
+        timeoutMs,
+        signal,
+      );
+      if (response.status === 201) {
+        const secret = record(parse(text))['deviceSecret'];
+        if (typeof secret !== 'string' || !DEVICE_SECRET_PATTERN.test(secret)) throw new SignInError('unavailable');
+        return secret;
+      }
+      const code = record(parse(text))['error'];
+      if (response.status === 401 && code === 'invalid_household_password') throw new SignInError('household_password');
+      if (response.status === 409 && code === 'household_sign_in_changed') throw new SignInError('changed');
+      if (response.status === 409 && code === 'household_sign_in_not_set_up') throw new SignInError('not_set_up');
+      if (response.status === 429) throw refused(response, 'rate_limited');
+      if (response.status === 503) throw new SignInError('busy');
+      throw new SignInError('unavailable');
+    },
+
+    async signOutDevice(secret) {
+      try {
+        await call('POST', `${HOUSEHOLD_PATH}/sign-out`, { Accept: 'application/json', 'Content-Type': 'application/json', ...deviceHeader(secret) }, '{}', SIGN_OUT_TIMEOUT_MS);
+      } catch {
+        // Offline or the household is down: the secret is deleted from this device anyway.
+      }
     },
 
     async signIn(username, password, signal) {
@@ -176,11 +282,12 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
       const { response, text } = await call(
         'POST',
         '/Users/AuthenticateByName',
-        { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: authorization },
+        { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: authorization, ...deviceHeader() },
         JSON.stringify({ Username: username, Pw: password }),
         timeoutMs,
         signal,
       );
+      if (response.status === 401 && record(parse(text))['error'] === 'household_sign_in_required') throw new SignInError('locked');
       if (response.status !== 200) throw refused(response, signInKind(response.status));
       const answer = record(parse(text));
       const user = record(answer['User']);

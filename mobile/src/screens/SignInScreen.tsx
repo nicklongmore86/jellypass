@@ -11,7 +11,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import type { HouseholdAddress } from '../api/address';
 import { useSession } from '../session/SessionProvider';
 import { SignInError, type Profile, type SignInErrorKind } from '../signin/signin-api';
-import { initials, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT } from '../signin/wording';
+import { HOUSEHOLD_TEXT, initials, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT } from '../signin/wording';
 import { Body, Button, Field, Heading, Message, Page } from '../ui';
 import { colors, layout, radii, spacing, typography } from '@/theme';
 
@@ -19,6 +19,8 @@ type Step =
   | { kind: 'loading' }
   | { kind: 'failed'; problem: SignInErrorKind }
   | { kind: 'picker' }
+  /** The household asks for its password and this phone has not entered it (`again`: it had, or the sign-in expired). */
+  | { kind: 'household'; again: boolean }
   | { kind: 'password'; profile: Profile }
   | { kind: 'name' };
 
@@ -28,13 +30,16 @@ function failureOf(error: unknown): SignInError {
 
 export function SignInScreen({ address, expired }: { address: HouseholdAddress; expired: boolean }) {
   const session = useSession();
-  const { signInApi, completeSignIn, changeHousehold, epoch } = session;
+  const { signInApi, completeSignIn, completeUnlock, forgetDevice, signOutDevice, changeHousehold, epoch } = session;
   const [api] = useState(() => signInApi(address));
   const [step, setStep] = useState<Step>({ kind: 'loading' });
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [held, setHeld] = useState(false);
+  // Whether the household asks for its password (the picker then offers to sign this phone out of it).
+  const [householdSignIn, setHouseholdSignIn] = useState(false);
+  const unlocking = useRef(false);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const mounted = useRef(true);
@@ -62,12 +67,26 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
   /** Loads the profiles: the picker, the name step when it lists nobody, or the failure. */
   const load = useCallback(
     (signal?: AbortSignal) =>
-      api.profiles(signal).then(
-        (list) => {
+      (async () => {
+        const { profiles: list, householdSignIn: asked } = await api.directory(signal);
+        // Only a household that says so is asked more: no other call, no other screen.
+        const status = asked ? await api.status(signal) : undefined;
+        if (signal?.aborted || !mounted.current) return;
+        const required = status?.required === true;
+        setHouseholdSignIn(required);
+        if (required && !status?.unlocked) {
+          // The household says this phone is not unlocked: whatever secret it kept is no good.
+          const had = await forgetDevice(address);
           if (signal?.aborted || !mounted.current) return;
-          setProfiles(list);
-          setStep(list.length ? { kind: 'picker' } : { kind: 'name' });
-        },
+          setPassword('');
+          setMessage('');
+          setStep({ kind: 'household', again: had || expired });
+          return;
+        }
+        setProfiles(list);
+        setStep(list.length ? { kind: 'picker' } : { kind: 'name' });
+      })().then(
+        undefined,
         (error: unknown) => {
           if (signal?.aborted || !mounted.current) return;
           const failure = failureOf(error);
@@ -75,7 +94,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
           setStep({ kind: 'failed', problem: failure.kind });
         },
       ),
-    [api, hold],
+    [api, hold, forgetDevice, address, expired],
   );
 
   useEffect(() => {
@@ -97,8 +116,36 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
     } catch (error) {
       const failure = failureOf(error);
       if (mounted.current) hold(failure);
+      // The household no longer has this phone unlocked: ask it again which screen this is.
+      if (failure.kind === 'locked' && mounted.current) {
+        setStep({ kind: 'loading' });
+        void load();
+      }
       return failure;
     } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  /** Unlocks with the household password and keeps the secret it hands back; resolves to the failure, if any. */
+  async function unlock(secret: string): Promise<SignInError | undefined> {
+    if (unlocking.current) return undefined;
+    unlocking.current = true;
+    setBusy(true);
+    setMessage('');
+    const sentAt = epoch();
+    try {
+      const deviceSecret = await api.unlock(secret);
+      if (!(await completeUnlock(address, deviceSecret, sentAt)) || !mounted.current) return undefined;
+      setStep({ kind: 'loading' });
+      void load();
+      return undefined;
+    } catch (error) {
+      const failure = failureOf(error);
+      if (mounted.current) hold(failure);
+      return failure;
+    } finally {
+      unlocking.current = false;
       if (mounted.current) setBusy(false);
     }
   }
@@ -131,6 +178,45 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
             void load();
           }}
         />
+        {changeLink}
+      </Page>
+    );
+  }
+
+  if (step.kind === 'household') {
+    const submit = () => {
+      if (blocked || unlocking.current) return;
+      // Emptied as it is read: the password is held by nothing but the one call that sends it.
+      const secret = password;
+      setPassword('');
+      if (!secret) {
+        setMessage(SIGNIN_ERROR_TEXT.household_password);
+        return;
+      }
+      void unlock(secret).then((failure) => {
+        if (failure && mounted.current) setMessage(SIGNIN_ERROR_TEXT[failure.kind]);
+      });
+    };
+    return (
+      <Page>
+        <Heading title={HOUSEHOLD_TEXT.title} intro={step.again ? HOUSEHOLD_TEXT.introAgain : HOUSEHOLD_TEXT.intro} />
+        {where}
+        <Field
+          label={HOUSEHOLD_TEXT.field}
+          value={password}
+          onChangeText={setPassword}
+          onSubmitEditing={submit}
+          secureTextEntry
+          autoComplete="current-password"
+          textContentType="password"
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="go"
+          maxLength={256}
+          autoFocus
+        />
+        <Message text={message} />
+        <Button label={busy ? HOUSEHOLD_TEXT.submitting : HOUSEHOLD_TEXT.submit} disabled={blocked} onPress={submit} />
         {changeLink}
       </Page>
     );
@@ -194,6 +280,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
             setStep({ kind: 'name' });
           }}
         />
+        {householdSignIn ? <Button label={HOUSEHOLD_TEXT.signOutDevice} secondary disabled={busy} onPress={() => void signOutDevice()} /> : null}
         {changeLink}
       </Page>
     );
