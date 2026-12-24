@@ -24,10 +24,11 @@ const page = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LG session check</title>
 <style>
-body { background: #101217; color: #fff; font: 30px/1.35 sans-serif; margin: 4vh 5vw; }
+body { background: #101217; color: #fff; font: 30px/1.35 sans-serif; margin: 2vh 4vw; }
 h1 { font-size: 1.6em; margin: 0 0 .3em; }
-p { margin: .5em 0; }
-li { margin: .25em 0; }
+p { margin: .25em 0; }
+ul { margin: .25em 0; }
+li { margin: .1em 0; }
 #verdict { color: #ffdf78; font-weight: bold; }
 #engine, #instructions { font-size: .8em; }
 button { font: inherit; padding: .3em .8em; color: #101217; background: #fff; }
@@ -57,6 +58,7 @@ button:focus { outline: 4px solid #ffdf78; }
     window.top.postMessage({ type: 'selectServer' }, '*');
   };
   returnButton.focus();
+  var visitId = '__VISIT_ID__';
   var secure = window.location.protocol === 'https:';
   var engine = navigator.userAgent.match(/(?:AppleWebKit|Chrome|Chromium|Firefox|Safari)\\/[\\d.]+/g);
   show('engine', 'Browser engine: ' + (engine ? engine.join(' · ') : navigator.userAgent));
@@ -72,7 +74,9 @@ button:focus { outline: 4px solid #ffdf78; }
     xhr.setRequestHeader('X-LG-Session-Check', header);
     xhr.onload = function () {
       if (xhr.status !== 200) {
-        failed();
+        failed(xhr.status === 429 && path.indexOf('session?') === 0
+          ? 'Visit limit reached. Wait for the run to expire or restart the test server.'
+          : null);
         return;
       }
       var data;
@@ -94,12 +98,13 @@ button:focus { outline: 4px solid #ffdf78; }
     xhr.send();
   }
 
-  function failed() {
+  function failed(message) {
     var index;
     for (index = 0; index < unfinished.length; index += 1) {
       show(unfinished[index], 'Not tested');
     }
-    show('verdict', 'Check did not finish. Reopen the test server and try again.');
+    show('verdict', message || 'Check did not finish. Reopen the test server and try again.');
+    returnButton.focus();
   }
 
   function result(returned, saved) {
@@ -109,11 +114,11 @@ button:focus { outline: 4px solid #ffdf78; }
     return saved ? 'Saved now only' : 'Unavailable';
   }
 
-  request('session?visit=__VISIT_ID__', 'start', function (visit) {
+  request('session?visit=' + visitId, 'start', function (visit) {
     var storageReturned = false;
     var storageSaved = false;
     try {
-      storageReturned = window.localStorage.getItem('${storageKey}') === visit.storage;
+      storageReturned = visit.hasBaseline && window.localStorage.getItem('${storageKey}') === visit.storage;
       window.localStorage.setItem('${storageKey}', visit.storage);
       storageSaved = window.localStorage.getItem('${storageKey}') === visit.storage;
     } catch (error) {
@@ -127,7 +132,7 @@ button:focus { outline: 4px solid #ffdf78; }
     show('storage', result(storageReturned, storageSaved));
     unfinished = cookieNames.concat(['header']);
 
-    request('verify?run=' + visit.run, visit.secret, function (verified) {
+    request('verify?run=' + visit.run + '&visit=' + visitId, visit.secret, function (verified) {
       var returnedCount = storageReturned ? 1 : 0;
       var index;
       var name;
@@ -136,15 +141,16 @@ button:focus { outline: 4px solid #ffdf78; }
         if (!secure && (name === 'none' || name === 'partitioned')) {
           show(name, 'Invalid over plain HTTP');
         } else {
-          show(name, result(visit.cookies[name], verified.cookies[name]));
-          if (visit.cookies[name]) {
+          var cookieReturned = visit.hasBaseline && visit.cookies[name];
+          show(name, result(cookieReturned, verified.cookies[name]));
+          if (cookieReturned) {
             returnedCount += 1;
           }
         }
       }
       show('header', verified.header ? 'Reached server on this page' : 'Secret was not verified');
-      var verdict = 'First visit. Close and reopen the app to check what comes back.';
-      if (visit.number > 1) {
+      var verdict = 'First completed check. Close and reopen the app to check what comes back.';
+      if (visit.hasBaseline) {
         if (returnedCount === cookieNames.length + 1) {
           verdict = 'All storage methods came back.';
         } else if (returnedCount > 0) {
@@ -154,6 +160,7 @@ button:focus { outline: 4px solid #ffdf78; }
         }
       }
       show('verdict', verdict + (secure ? '' : ' Secure cookie results require HTTPS.'));
+      returnButton.focus();
     });
   }, true);
 
@@ -178,6 +185,7 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
         storage: makeSecret(),
         cookies: Object.fromEntries(cookieTests.map(([name]) => [name, makeSecret()])),
         visits: new Map(),
+        hasBaseline: false,
         lastVisitAt: null,
         expires: time + ttlMs,
       };
@@ -254,6 +262,7 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
         const time = now();
         visit = {
           number: activeRun.visits.size + 1,
+          hasBaseline: activeRun.hasBaseline,
           previousMs: activeRun.lastVisitAt === null ? null : Math.max(0, time - activeRun.lastVisitAt),
           cookies: readCookies(req, activeRun),
         };
@@ -266,8 +275,9 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
       return;
     }
     if (req.method === 'POST' && url.pathname === '/web/verify') {
+      const visitId = url.searchParams.get('visit');
       if (!randomValue.test(header) || !randomValue.test(url.searchParams.get('run'))
-          || url.searchParams.size !== 1) {
+          || !randomValue.test(visitId) || url.searchParams.size !== 2) {
         send(400, { error: 'Invalid verification request' });
         return;
       }
@@ -275,7 +285,13 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
         send(409, { error: 'Run expired or changed' });
         return;
       }
-      send(200, { cookies: readCookies(req, run), header: header === run.secret });
+      if (!run.visits.has(visitId)) {
+        send(409, { error: 'Visit not found' });
+        return;
+      }
+      const verified = header === run.secret;
+      if (verified) run.hasBaseline = true;
+      send(200, { cookies: readCookies(req, run), header: verified });
       return;
     }
     send(404, { error: 'Not found' });

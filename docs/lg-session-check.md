@@ -17,7 +17,7 @@ Plain HTTP results are invalid for both Secure cookie tests. Use the proxy's HTT
 ## On the TV
 
 1. Have your normal server address handy. If Jellyfin auto-connects to it, use **Select Server** in the normal Jellyfin client's user menu to open the app's server picker. In the picker, enter the private HTTPS test server address and leave **Automatically connect on app launch** unchecked for the test entry.
-2. Photograph the completed first visit. Include the run code, visit number, all results, and browser engine.
+2. Photograph the first completed check. Include the run code, visit number, all results, and browser engine.
 3. Fully close Jellyfin using the TV's app controls. Launch it again, select the same test server, and photograph the completed result.
 4. Switch the TV off and then on. Quick Start+ can resume a suspended app. For a cold-start test, temporarily disable Quick Start+ if available and restore your setting afterward. Open Jellyfin, select the same test server, and photograph the completed result.
 5. Choose **Return to server list** on the diagnostic page. You can also fully close and reopen the app with test auto-connect disabled. Remove the test entry if the installed app offers that action, then select your normal server and restore your usual auto-connect choice. On wrapper build 407a130, the disabled test address may remain in recents until it ages out. Stop the script and remove the temporary proxy mapping.
@@ -26,7 +26,7 @@ Each successive photo must show the **same run code and a higher visit number**.
 
 ## Read the results
 
-**Saved now only** means the value was readable immediately after saving it. On a repeat visit, this means the earlier value did not come back. **Came back** means the iframe presented a matching value before any new write on that visit. **Unavailable** means the check ran but found neither a matching previous value nor a readable newly saved value. **Not tested** means the check stopped before that row could be evaluated. Reconnect and photograph a completed check.
+**Saved now only** means the value was readable immediately after saving it. Once a check reaches server verification, it establishes the baseline. A visit without successful verification can advance the visit number, and the next successful check still serves as the first completed check if there is no baseline yet. After a baseline exists, **Saved now only** means the earlier value did not come back. **Came back** means the iframe presented a matching value before any new write on that visit. **Unavailable** means the check ran but found neither a matching previous value nor a readable newly saved value. **Not tested** means the check stopped before that row could be evaluated. Reconnect and photograph a completed check.
 
 Chromium 51–66 rejects cookies with an explicit `SameSite=None` in cross-site use. This includes Chromium 53 on webOS 4.x and affects both Secure rows. The cookie without a SameSite attribute tests the engine's default behavior. [Chromium compatibility notes](https://www.chromium.org/updates/same-site/incompatible-clients/)
 

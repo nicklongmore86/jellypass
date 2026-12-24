@@ -31,13 +31,14 @@ async function visit(base, cookie, id = randomBytes(16).toString('hex')) {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('access-control-allow-origin'), null);
   return {
+    id,
     body: await response.json(),
     cookies: response.headers.getSetCookie(),
   };
 }
 
-function verify(base, run, secret, cookie) {
-  return fetch(base + '/web/verify?run=' + run, {
+function verify(base, id, run, secret, cookie) {
+  return fetch(base + '/web/verify?run=' + run + '&visit=' + id, {
     method: 'POST',
     headers: { 'X-LG-Session-Check': secret, ...(cookie && { cookie }) },
   });
@@ -75,7 +76,7 @@ test('wrapper can probe and resolve the frame URL and the page script parses as 
 
 test('first visit writes independent cookie values and verifies cookies and custom header', async (t) => {
   const base = await listen(t);
-  const { body, cookies } = await visit(base);
+  const { id, body, cookies } = await visit(base);
   assert.equal(body.number, 1);
   assert.deepEqual(body.cookies, emptyCookies);
   assert.match(body.storage, /^[a-f\d]{32}$/);
@@ -86,9 +87,9 @@ test('first visit writes independent cookie values and verifies cookies and cust
   assert.match(cookies[2], /^lg_check_none=[a-f\d]{32}; Path=\/web\/; HttpOnly; Max-Age=\d+; SameSite=None; Secure$/);
   assert.match(cookies[3], /^lg_check_partitioned=[a-f\d]{32}; Path=\/web\/; HttpOnly; Max-Age=\d+; SameSite=None; Secure; Partitioned$/);
   assert.equal(new Set(cookies.map((cookie) => cookie.match(/=([^;]+)/)[1])).size, 4);
-  const verified = await verify(base, body.run, body.secret, cookieHeader(cookies));
+  const verified = await verify(base, id, body.run, body.secret, cookieHeader(cookies));
   assert.deepEqual(await verified.json(), { cookies: allCookies, header: true });
-  const wrongSecret = await verify(base, body.run, '0'.repeat(32));
+  const wrongSecret = await verify(base, id, body.run, '0'.repeat(32));
   assert.deepEqual(await wrongSecret.json(), { cookies: emptyCookies, header: false });
   const preflight = await fetch(base + '/web/session', {
     method: 'OPTIONS',
@@ -140,13 +141,15 @@ test('the visit cache is bounded and the run expires without renewal', async (t)
     method: 'POST', headers: { 'X-LG-Session-Check': 'start' },
   });
   assert.equal(overflow.status, 429);
+  const limited = await executePage(base);
+  assert.match(limited.nodes.verdict.textContent, /Wait for the run to expire or restart the test server/);
   time = 3000;
-  assert.equal((await verify(base, first.body.run, first.body.secret)).status, 409);
+  assert.equal((await verify(base, first.id, first.body.run, first.body.secret)).status, 409);
   const fresh = await visit(base, cookieHeader(first.cookies));
   assert.equal(fresh.body.number, 1);
   assert.notEqual(fresh.body.run, first.body.run);
   assert.deepEqual(fresh.body.cookies, emptyCookies);
-  assert.equal((await verify(base, first.body.run, first.body.secret)).status, 409);
+  assert.equal((await verify(base, first.id, first.body.run, first.body.secret)).status, 409);
 });
 
 test('malformed requests leave the first visit uncounted', async (t) => {
@@ -193,13 +196,13 @@ test('CLI defaults to the loopback bind address', { timeout: 5000 }, async (t) =
 });
 
 async function executePage(base, {
-  protocol = 'https:', storage = new Map(), blocked = false, loseResponse = false,
+  protocol = 'https:', storage = new Map(), blocked = false, lostResponses = 0,
   failPhase, jar = { cookie: '' },
 } = {}) {
   const html = await (await fetch(base + '/web/index.html')).text();
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const nodes = Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(([, id]) => [
-    id, { textContent: '', focus() { this.focused = true; } },
+    id, { textContent: '', focusRequests: 0, focus() { this.focusRequests++; } },
   ]));
   const messages = [];
   const pending = [];
@@ -225,7 +228,7 @@ async function executePage(base, {
         if (cookies.length) jar.cookie = cookieHeader(cookies);
         this.status = response.status;
         this.responseText = await response.text();
-        if (loseResponse && paths.length === 1) this.ontimeout();
+        if (paths.length <= lostResponses) this.ontimeout();
         else this.onload();
       });
     }
@@ -257,7 +260,7 @@ test('ES5 page shows first and repeat visits, elapsed time, and returns to the w
   assert.match(first.nodes.engine.textContent, /Chrome\/53\.0/);
   assert.equal(first.nodes.default.textContent, 'Saved now only');
   assert.equal(first.nodes.header.textContent, 'Reached server on this page');
-  assert.equal(first.nodes.return.focused, true);
+  assert.equal(first.nodes.return.focusRequests, 2);
   first.nodes.return.onclick();
   assert.deepEqual(first.messages, [['selectServer', '*']]);
   time = 4200;
@@ -286,7 +289,7 @@ test('ES5 page handles blocked storage, partial returns, and HTTP', async (t) =>
 test('ES5 page retries a lost first response without advancing the visit or taking a new cookie snapshot', async (t) => {
   const base = await listen(t);
   const jar = { cookie: '' };
-  const retried = await executePage(base, { jar, loseResponse: true });
+  const retried = await executePage(base, { jar, lostResponses: 1 });
   assert.equal(retried.paths[0], retried.paths[1]);
   assert.match(retried.nodes.run.textContent, /Visit 1 · First visit/);
   assert.equal(retried.nodes.default.textContent, 'Saved now only');
@@ -300,9 +303,33 @@ test('ES5 page marks only unfinished rows Not tested on failure', async (t) => {
   for (const failPhase of ['session', 'verify']) {
     const { nodes } = await executePage(base, { failPhase });
     assert.match(nodes.verdict.textContent, /Check did not finish/);
+    assert.equal(nodes.return.focusRequests, 2);
     for (const id of ['default', 'lax', 'none', 'partitioned', 'header']) {
       assert.equal(nodes[id].textContent, 'Not tested');
     }
     assert.equal(nodes.storage.textContent, failPhase === 'session' ? 'Not tested' : 'Saved now only');
   }
+});
+
+test('ES5 page starts its baseline only after verification and still counts lost visits', async (t) => {
+  const base = await listen(t);
+  const lost = await executePage(base, { lostResponses: 2 });
+  assert.equal(lost.paths.length, 2);
+  assert.equal(lost.paths[0], lost.paths[1]);
+  assert.match(lost.nodes.verdict.textContent, /Check did not finish/);
+
+  const context = { jar: { cookie: '' }, storage: new Map() };
+  const incomplete = await executePage(base, { ...context, failPhase: 'verify' });
+  assert.match(incomplete.nodes.run.textContent, /Visit 2/);
+  assert.match(incomplete.nodes.verdict.textContent, /Check did not finish/);
+
+  const baseline = await executePage(base, context);
+  assert.match(baseline.nodes.run.textContent, /Visit 3/);
+  assert.match(baseline.nodes.verdict.textContent, /^First completed check/);
+  assert.equal(baseline.nodes.default.textContent, 'Saved now only');
+  assert.equal(baseline.nodes.storage.textContent, 'Saved now only');
+
+  const repeat = await executePage(base, context);
+  assert.match(repeat.nodes.run.textContent, /Visit 4/);
+  assert.equal(repeat.nodes.verdict.textContent, 'All storage methods came back.');
 });
