@@ -333,9 +333,9 @@ describe('review: a protected app request whose device was signed out while it w
     assert.equal((await adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices')).status, 200);
     const before = app.jellyfin.requests.length;
     release();
-    await call;
+    const result = await call;
     await new Promise((resolve) => setTimeout(resolve, 200));
-    return { app, after: app.jellyfin.requests.slice(before) };
+    return { app, result, after: app.jellyfin.requests.slice(before) };
   }
 
   it('hides nothing', async (t) => {
@@ -374,9 +374,10 @@ describe('review: a protected app request whose device was signed out while it w
     assert.deepEqual(changes, []);
   });
 
-  it('starts no later Jellyfin call', async (t) => {
-    const { after } = await waitingAppCall(t, 'GET', `${APP}/movie/${T_MOVIE}`);
-    assert.deepEqual(after.filter((request) => !request.path.startsWith('/Users/Me')).map((request) => request.path), []);
+  it('a read under way may finish upstream, but its answer never reaches the signed-out device', async (t) => {
+    const { result } = await waitingAppCall(t, 'GET', `${APP}/movie/${T_MOVIE}`);
+    // The ending closed its connection: no answer at all.
+    assert.ok(result instanceof Error, `no answer, not ${result?.status} ${result?.text}`);
   });
 });
 
@@ -833,11 +834,11 @@ describe('review 2: Kids scope at commit fails closed without Jellyfin\'s admini
   });
 });
 
-describe('review 2: app work that crosses an ending (finding 3)', { timeout: 60_000 }, () => {
+describe('review 2, as amended by v3: app work accepted before an ending runs to completion', { timeout: 60_000 }, () => {
   const GET = `${APP}/movie/${T_MOVIE}/get`;
   const quotaRead = (app) => app.seerr.calls.some((call) => /\/quota$/.test(call.pathname));
 
-  it('a Get this accepted with the switch off, the switch turned on while Seerr reads its eligibility: nothing more is read or asked', async (t) => {
+  it('a Get this accepted with the switch off, the switch turned on while Seerr reads its eligibility: it completes as on main', async (t) => {
     const app = await startApp(t, appWorld(), { app: true });
     const { token } = await signIn(app, 'Alice', 'alice-pass');
     let release;
@@ -846,12 +847,11 @@ describe('review 2: app work that crosses an ending (finding 3)', { timeout: 60_
     assert.equal(accepted.status, 202, accepted.text);
     await until(() => quotaRead(app), 'the eligibility read');
     await turnOn(app);
-    const before = app.seerr.calls.length;
     app.seerr.state.holdQuota = undefined;
     release();
     await app.background.settled();
-    assert.deepEqual(app.seerr.calls.slice(before).map((call) => `${call.method} ${call.pathname}`), []);
-    assert.deepEqual(app.store.listAppRequests(), []);
+    assert.equal(app.seerr.posts.length, 1, 'its Seerr request is made');
+    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.branch, record.status]), [['request', 'pending']]);
     assert.deepEqual(app.store.listAppRequestIntents(), []);
   });
 
@@ -863,7 +863,7 @@ describe('review 2: app work that crosses an ending (finding 3)', { timeout: 60_
     assert.deepEqual(app.store.listAppRequests().map(([, record]) => record.branch), ['request']);
   });
 
-  it('a protected Get this whose device ends while Seerr reads its eligibility starts no further Seerr or Jellyfin read', async (t) => {
+  it('a protected Get this whose device ends while Seerr reads its eligibility completes as on main', async (t) => {
     const { app, token } = await signedIn(t, { app: true });
     let release;
     app.seerr.state.holdQuota = new Promise((resolve) => { release = resolve; });
@@ -871,14 +871,11 @@ describe('review 2: app work that crosses an ending (finding 3)', { timeout: 60_
     assert.equal(accepted.status, 202, accepted.text);
     await until(() => quotaRead(app), 'the eligibility read');
     assert.equal((await adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices')).status, 200);
-    const seerrBefore = app.seerr.calls.length;
-    const jellyfinBefore = app.jellyfin.requests.length;
     app.seerr.state.holdQuota = undefined;
     release();
     await app.background.settled();
-    assert.deepEqual(app.seerr.calls.slice(seerrBefore).map((call) => `${call.method} ${call.pathname}`), []);
-    assert.deepEqual(app.jellyfin.requests.slice(jellyfinBefore).map((request) => request.path), []);
-    assert.deepEqual(app.store.listAppRequests(), []);
+    assert.equal(app.seerr.posts.length, 1, 'its Seerr request is made');
+    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.branch, record.status]), [['request', 'pending']]);
     assert.deepEqual(app.store.listAppRequestIntents(), []);
   });
 
@@ -1011,7 +1008,7 @@ describe('review 3: a published grant whose save failed is saved by the retry, o
   });
 });
 
-describe('review 3: app work is checked at each send and mutation, not only before a wait (finding 2)', { timeout: 60_000 }, () => {
+describe('v3: a change is accepted at one point; accepted work runs to completion, and shared reads survive an ending', { timeout: 60_000 }, () => {
   const GET_MOVIE = `${APP}/movie/${T_MOVIE}/get`;
   const GET_TV = `${APP}/tv/${T_TV}/get`;
   // Held by mill only: grove's members cannot see them.
@@ -1052,7 +1049,7 @@ describe('review 3: app work is checked at each send and mutation, not only befo
     return { promise, release };
   }
 
-  it('a cancel waiting in the grant queue when its device ends writes no withdrawal', async (t) => {
+  it('a cancel accepted, its device signed out while it waits in the grant queue: withdrawn and deleted as on main', async (t) => {
     const { app, token } = await signedInWith(t, worldWith({}));
     const id = await requested(app, token);
     const serialized = app.service.serialized.bind(app.service);
@@ -1066,12 +1063,36 @@ describe('review 3: app work is checked at each send and mutation, not only befo
     queue.release();
     await occupied;
     await app.background.settled();
-    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.status, record.withdrawn ?? false]), [['pending', false]]);
-    assert.deepEqual(app.store.listAppWithdrawals(), []);
-    assert.deepEqual(app.seerr.deletes, []);
+    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.status, record.withdrawn ?? false]), [['deleted', true]]);
+    assert.deepEqual(app.seerr.deletes.map((entry) => entry.status), [204], 'its Seerr request is deleted');
   });
 
-  it('a join waiting in the grant queue when its device ends joins nothing', async (t) => {
+  it('a cancel accepted, its device signed out while Seerr confirms the account: the DELETE is still sent', async (t) => {
+    const { app, token } = await signedInWith(t, worldWith({}));
+    const id = await requested(app, token);
+    const confirming = gate();
+    let stateRead = false;
+    let held = 0;
+    app.seerr.state.holdWhen = (method, url, server) => {
+      if (server !== 'seerr' || method !== 'GET') return undefined;
+      if (/^\/api\/v1\/request\/[0-9]+$/.test(url.pathname)) stateRead = true;
+      else if (stateRead && held === 0 && /^\/api\/v1\/user\/[0-9]+$/.test(url.pathname)) {
+        held += 1;
+        return confirming.promise;
+      }
+      return undefined;
+    };
+    assert.equal((await member(app, 'POST', `${APP}/requests/${id}/cancel`, { headers: tokenHeader(token), body: {} })).status, 202);
+    await until(() => held === 1, 'the account confirmation before the DELETE');
+    await endDevices(app);
+    app.seerr.state.holdWhen = undefined;
+    confirming.release();
+    await app.background.settled();
+    assert.deepEqual(app.seerr.deletes.map((entry) => entry.status), [204]);
+    assert.equal(Object.values(app.seerr.state.requests).flat().length, 0);
+  });
+
+  it('a Get this accepted, its device signed out while it waits for the grant queue: joined as on main', async (t) => {
     const { app, token } = await signedInWith(t, worldWith({ items: [movieItem], grants: [grant(ITEMS.tMovie, 'movie', '7300501')], requests: { [SEERR_IDS[BOB]]: [bobs(7300501, 'movie', 5)] } }));
     const serialized = app.service.serialized.bind(app.service);
     const queue = gate();
@@ -1085,57 +1106,40 @@ describe('review 3: app work is checked at each send and mutation, not only befo
     queue.release();
     await occupied;
     await app.background.settled();
-    assert.deepEqual(app.store.get(ITEMS.tMovie).groupIds, ['mill']);
-    assert.deepEqual(app.store.listAppRequests(), []);
+    assert.deepEqual(app.store.get(ITEMS.tMovie).groupIds, ['grove', 'mill']);
+    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.branch, record.status]), [['join', 'completed']]);
   });
 
-  it('a cancel whose device ends while Seerr confirms the account sends no DELETE', async (t) => {
-    const { app, token } = await signedInWith(t, worldWith({}));
-    const id = await requested(app, token);
-    const confirming = gate();
-    let stateRead = false;
+  it('a two-item series join, its device signed out between the two items, joins both and records both', async (t) => {
+    const second = '33330000333300003333000033330000';
+    const { app, token } = await signedInWith(t, worldWith({
+      items: [seriesItem, { ...seriesItem, Id: second, library: 'shared' }],
+      episodes: [episode(1), { Id: '55550000555500005555000055550001', SeriesId: second, ParentIndexNumber: 1 }],
+      grants: [grant(ITEMS.tSeries, 'tv', '7300502'), grant(second, 'tv', '7300503')],
+    }));
+    // The first item's join is held as it is saved; the device signs out then.
+    const writes = controlWrites(t, app.stateFile);
     let held = 0;
-    app.seerr.state.holdWhen = (method, url, server) => {
-      if (server !== 'seerr' || method !== 'GET') return undefined;
-      if (/^\/api\/v1\/request\/[0-9]+$/.test(url.pathname)) stateRead = true;
-      else if (stateRead && /^\/api\/v1\/user\/[0-9]+$/.test(url.pathname)) {
-        held += 1;
-        return confirming.promise;
-      }
-      return undefined;
-    };
-    assert.equal((await member(app, 'POST', `${APP}/requests/${id}/cancel`, { headers: tokenHeader(token), body: {} })).status, 202);
-    await until(() => held === 1, 'the account confirmation before the DELETE');
-    await endDevices(app);
-    app.seerr.state.holdWhen = undefined;
-    confirming.release();
-    await app.background.settled();
-    assert.deepEqual(app.seerr.deletes, []);
-    assert.equal(Object.values(app.seerr.state.requests).flat().length, 1, 'the request stays in Seerr');
-  });
-
-  it('a series whose device ends while Jellyfin\'s items are read starts no season read', async (t) => {
-    const { app, token } = await signedInWith(t, worldWith({ items: [seriesItem], episodes: [episode(1)], grants: [grant(ITEMS.tSeries, 'tv', '7300502')] }));
-    const items = gate();
-    let held = 0;
-    let before;
-    app.jellyfin.state.holdWhen = (method, url, server) => {
-      if (server !== 'jellyfin' || url.pathname !== '/Items' || url.searchParams.get('HasTmdbId') !== 'true' || held > 0) return undefined;
-      held += 1;
-      before = app.jellyfin.requests.length;
-      return items.promise;
+    writes.holdIf = (contents) => {
+      const grants = JSON.parse(contents).grants ?? {};
+      const joined = (itemId) => grants[itemId]?.groupIds?.includes('grove') === true;
+      return held === 0 && joined(ITEMS.tSeries) !== joined(second) && (held += 1) === 1;
     };
     assert.equal((await member(app, 'POST', GET_TV, { headers: tokenHeader(token), body: { seasons: [1] } })).status, 202);
-    await until(() => held === 1, 'the items read');
-    await endDevices(app);
-    items.release();
+    await until(() => writes.waiting.length > 0, 'the first item\'s join to be saved');
+    const ended = endDevices(app);
+    await until(() => Object.keys(app.householdLogin.store.householdLogin('grove').sessions).length === 0, 'the device to end in memory');
+    writes.holdIf = undefined;
+    writes.release();
+    await ended;
     await app.background.settled();
-    assert.deepEqual(app.jellyfin.requests.slice(before).filter((request) => request.pathname.startsWith('/Shows/')).map((request) => request.pathname), []);
-    assert.deepEqual(app.store.get(ITEMS.tSeries).groupIds, ['mill']);
-    assert.deepEqual(app.store.listAppRequests(), []);
+    assert.deepEqual(app.store.get(ITEMS.tSeries).groupIds, ['grove', 'mill']);
+    assert.deepEqual(app.store.get(second).groupIds, ['grove', 'mill']);
+    const records = app.store.listAppRequests().map(([, record]) => record);
+    assert.deepEqual(records.map((record) => [record.branch, record.status, [...record.itemIds].sort(), record.readySeasons]), [['join', 'completed', [ITEMS.tSeries, second].sort(), [1]]]);
   });
 
-  it('an interest decided after its device ended is not recorded (guards the check at the write)', async (t) => {
+  it('an interest found after its device signed out is recorded as on main', async (t) => {
     const { app, token } = await signedInWith(t, worldWith({ requests: { [SEERR_IDS[BOB]]: [bobs(7300601, 'movie', 2)] } }));
     const items = gate();
     let held = 0;
@@ -1149,7 +1153,66 @@ describe('review 3: app work is checked at each send and mutation, not only befo
     await endDevices(app);
     items.release();
     await app.background.settled();
-    assert.deepEqual(app.store.listAppRequests(), []);
+    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.branch, record.status]), [['interest', 'pending']]);
+  });
+
+  it('a change not yet accepted when the switch is turned on makes none (hide, Get this)', async (t) => {
+    for (const [pathname, made] of [
+      [`${APP}/hidden/movie/${T_MOVIE}`, (app) => app.store.listHiddenTitles('grove', ALICE).length],
+      [GET_MOVIE, (app) => app.store.listAppRequests().length + app.seerr.posts.length],
+    ]) {
+      const app = await startApp(t, worldWith({}), { app: true });
+      const { token } = await signIn(app, 'Alice', 'alice-pass');
+      const asking = gate();
+      let holding = 0;
+      app.jellyfin.state.holdOwn = (request) => (request.url.startsWith('/Users/Me') ? (holding += 1, asking.promise) : undefined);
+      const call = member(app, 'POST', pathname, { headers: tokenHeader(token), body: {} }).catch((error) => error);
+      await until(() => holding > 0, 'the app to ask Jellyfin who it is');
+      await turnOn(app);
+      asking.release();
+      const result = await call;
+      await app.background.settled();
+      assert.ok(result instanceof Error || result.status === 401, `${pathname}: not accepted, not ${result?.status}`);
+      assert.equal(made(app), 0, `${pathname}: no change`);
+    }
+  });
+
+  it('two devices of one profile share a paged library read; one signs out, and the other still gets its answer', async (t) => {
+    // Two pages of the caller's library: 1000 titles, then the rest.
+    const many = Array.from({ length: 1001 }, (_, index) => ({
+      Id: (0x10000000 + index).toString(16).padStart(32, '7'), Name: `Synthetic Title ${index}`, Type: 'Movie',
+      ProviderIds: { Tmdb: String(800000 + index) }, Tags: [], library: 'shared',
+    }));
+    const app = await startApp(t, worldWith({ items: many }), { app: true });
+    await turnOn(app);
+    const first = await unlock(app);
+    const second = await unlock(app);
+    const a = await signIn(app, 'Alice', 'alice-pass', { headers: { Cookie: first.cookie }, deviceId: 'browser-device-1' });
+    const b = await signIn(app, 'Alice', 'alice-pass', { headers: { Cookie: second.cookie }, deviceId: 'browser-device-2' });
+    assert.ok(a.token && b.token && a.token !== b.token);
+    // The library's first page is held: the read started for device 1 waits on it.
+    const page = gate();
+    let held = 0;
+    app.jellyfin.state.holdWhen = (method, url, server) => {
+      if (server !== 'jellyfin' || url.pathname !== '/Items' || !url.searchParams.has('userId') || url.searchParams.get('startIndex') !== '0' || held > 0) return undefined;
+      held += 1;
+      return page.promise;
+    };
+    const quotaReads = () => app.seerr.calls.filter((call) => /\/quota$/.test(call.pathname)).length;
+    const one = member(app, 'GET', `${APP}/movie/${T_MOVIE}`, { headers: tokenHeader(a.token, 'browser-device-1') }).catch((error) => error);
+    await until(() => held === 1, 'device 1\'s library read');
+    const two = member(app, 'GET', `${APP}/movie/${T_MOVIE}`, { headers: tokenHeader(b.token, 'browser-device-2') });
+    // Device 2's answer reads the same library: it joins the read under way.
+    await until(() => quotaReads() >= 2, 'device 2 to wait on the same read');
+    const out = await member(app, 'POST', '/jellypass/household/v1/sign-out', { headers: { Cookie: first.cookie, ...SAME_ORIGIN }, body: {} });
+    assert.equal(out.status, 200, out.text);
+    app.jellyfin.state.holdWhen = undefined;
+    page.release();
+    const answered = await two;
+    assert.equal(answered.status, 200, answered.text);
+    assert.ok((await one) instanceof Error, 'device 1 gets no answer');
+    const libraryPages = app.jellyfin.requests.filter((request) => request.pathname === '/Items' && request.path.includes('userId=')).length;
+    assert.equal(libraryPages, 2, 'one read of two pages, shared');
   });
 
   it('shutdown beginning after a join still records the call\'s interests, as on main', async (t) => {
@@ -1192,5 +1255,28 @@ describe('review 3: an explicit sign-out holds its token\'s logout reservation',
     await out;
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(logouts, 1, 'no second logout of that token');
+  });
+
+  it('the reservation lasts at most the sign-out limit, even while Jellyfin keeps the relayed answer open', async (t) => {
+    // The household app is off server-wide: the sign-out is relayed as a stream, which Jellyfin holds open here.
+    const { app, cookie, token } = await signedIn(t, { signOutTimeoutMs: 300 });
+    const store = app.householdLogin.store;
+    let release;
+    let logouts = 0;
+    app.jellyfin.state.holdLogout = () => { logouts += 1; return new Promise((resolve) => { release = resolve; }); };
+    t.after(() => release?.());
+    const out = member(app, 'POST', '/Sessions/Logout', { headers: tokenHeader(token) }).catch((error) => error);
+    await until(() => logouts === 1, 'the sign-out to reach Jellyfin');
+    app.jellyfin.state.sameToken = token;
+    // Within the limit, a sign-in handed that token is refused.
+    assert.equal((await signIn(app, 'Ann', '', { headers: { Cookie: cookie } })).answer.status, 401);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    // Past it the reservation is gone, though Jellyfin has not answered yet.
+    const { answer } = await signIn(app, 'Ann', '', { headers: { Cookie: cookie } });
+    assert.equal(answer.status, 200, answer.text);
+    assert.equal(tokenRecords(store, tokenHash(token)).length, 1);
+    app.jellyfin.state.holdLogout = undefined;
+    release();
+    await out;
   });
 });

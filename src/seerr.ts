@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import type { RecentSeerrRequest, SeerrRequest } from './types.js';
-import { upstreamDetail, upstreamPath, type Going } from './upstream-error.js';
+import { upstreamDetail, upstreamPath } from './upstream-error.js';
 import { redirectRefusal } from './upstream-redirect.js';
 
 interface SeerrRequestList {
@@ -202,13 +202,12 @@ export class SeerrClient {
   /**
    * One page of Seerr's blocklist (GET /api/v1/blocklist), newest first. The blocklist is kept by administrators and is
    * the same for every household: each entry names a title and the administrator who blocklisted it, and Seerr joins
-   * nothing else to it (no media record, no requests). Guarded like {@link findUserByJellyfinId}. `going`: see Going.
+   * nothing else to it (no media record, no requests). Guarded like {@link findUserByJellyfinId}.
    */
-  public blocklist(take: number, skip: number, going?: Going): Promise<unknown> {
+  public blocklist(take: number, skip: number): Promise<unknown> {
     if (!Number.isSafeInteger(take) || take < 1 || take > 100 || !Number.isSafeInteger(skip) || skip < 0) {
       throw new TypeError('paging is invalid');
     }
-    going?.();
     return this.#guardedGet('/api/v1/blocklist', `/api/v1/blocklist?take=${take}&skip=${skip}`);
   }
 
@@ -217,17 +216,16 @@ export class SeerrClient {
    * reduced to what household app "Get this" decides from in the background: the media record's ID and Jellyfin items,
    * and each request's ID, status, quality, seasons and requester. Undefined when Seerr (TMDB) does not know the title.
    * The answer carries every household's records on the title, so it is read only by background work, never for an
-   * answer, and up to {@link MAX_TITLE_RECORD_BYTES}. Guarded like {@link findUserByJellyfinId}. `going`: see Going.
+   * answer, and up to {@link MAX_TITLE_RECORD_BYTES}. Guarded like {@link findUserByJellyfinId}.
    */
-  public titleRequests(mediaType: 'movie' | 'tv', tmdbId: number, going?: Going): Promise<SeerrTitleRecord | undefined> {
+  public titleRequests(mediaType: 'movie' | 'tv', tmdbId: number): Promise<SeerrTitleRecord | undefined> {
     if (mediaType !== 'movie' && mediaType !== 'tv') throw new TypeError('media type is invalid');
-    return this.#titleRequests(mediaType, tmdbIdentifier(tmdbId), going);
+    return this.#titleRequests(mediaType, tmdbIdentifier(tmdbId));
   }
 
-  async #titleRequests(mediaType: 'movie' | 'tv', id: number, going: Going | undefined): Promise<SeerrTitleRecord | undefined> {
+  async #titleRequests(mediaType: 'movie' | 'tv', id: number): Promise<SeerrTitleRecord | undefined> {
     const route = `/api/v1/${mediaType}/:id`;
     let bytes: Uint8Array;
-    going?.();
     try {
       bytes = await guardedSeerrBytes(this.#baseUrl, 'GET', route, `/api/v1/${mediaType}/${id}`,
         { Accept: 'application/json', 'X-Api-Key': this.#apiKey }, undefined, MAX_TITLE_RECORD_BYTES);
@@ -241,16 +239,14 @@ export class SeerrClient {
   /**
    * One request's status and media record (GET /api/v1/request/:id with the admin key), or undefined when Seerr has
    * no such request (deleted). Only for requests JellyPass's own records name. Guarded like {@link findUserByJellyfinId}.
-   * `going`: see Going.
    */
-  public requestState(requestId: string, going?: Going): Promise<{ status: number; mediaId?: number } | undefined> {
+  public requestState(requestId: string): Promise<{ status: number; mediaId?: number } | undefined> {
     if (typeof requestId !== 'string' || !/^[1-9][0-9]{0,15}$/.test(requestId)) throw new TypeError('request ID is invalid');
-    return this.#requestState(requestId, going);
+    return this.#requestState(requestId);
   }
 
-  async #requestState(requestId: string, going: Going | undefined): Promise<{ status: number; mediaId?: number } | undefined> {
+  async #requestState(requestId: string): Promise<{ status: number; mediaId?: number } | undefined> {
     let answer: unknown;
-    going?.();
     try {
       answer = await this.#guardedGet('/api/v1/request/:id', `/api/v1/request/${requestId}`);
     } catch (error) {
@@ -563,20 +559,15 @@ export class SeerrMemberClient {
   readonly #admin: SeerrClient;
   readonly #jellyfinUserId: string;
   readonly #resolver: SeerrUserResolver;
-  readonly #going: Going | undefined;
 
-  /**
-   * Throws a TypeError unless `jellyfinUserId` is a Jellyfin user ID. `going`, if given, runs immediately before each
-   * call this client sends (each confirmation's included; see Going), so a client made for one piece of work stops with it.
-   */
-  public constructor(admin: SeerrClient, jellyfinUserId: string, resolver: SeerrUserResolver = lookupResolver(admin), going?: Going) {
+  /** Throws a TypeError unless `jellyfinUserId` is a Jellyfin user ID. */
+  public constructor(admin: SeerrClient, jellyfinUserId: string, resolver: SeerrUserResolver = lookupResolver(admin)) {
     if (!credentials.has(admin)) throw new TypeError('Seerr admin client is invalid');
     const normalized = typeof jellyfinUserId === 'string' ? normalizeJellyfinUserId(jellyfinUserId) : undefined;
     if (!normalized) throw new TypeError('Jellyfin user ID is invalid');
     this.#admin = admin;
     this.#jellyfinUserId = normalized;
     this.#resolver = resolver;
-    this.#going = going;
   }
 
   /** The member's Jellyfin user ID, normalized. */
@@ -608,7 +599,6 @@ export class SeerrMemberClient {
         let body: unknown;
         try {
           body = requestBody(input);
-          this.#going?.();
         } catch (error) {
           return Promise.reject(error);
         }
@@ -654,8 +644,7 @@ export class SeerrMemberClient {
   async #send(method: 'GET' | 'POST' | 'DELETE', route: string, path: (user: string) => string, body?: unknown): Promise<unknown> {
     const key = this.#jellyfinUserId;
     const { user } = await this.#confirm();
-    // Sent at once: nothing is awaited between Seerr confirming the link (and `going`) and the call leaving.
-    this.#going?.();
+    // Sent at once: nothing is awaited between Seerr confirming the link and the call leaving.
     return actingUserJson(this.#admin, user, method, route, path(String(user)), body, () => this.#resolver.forget(key, user));
   }
 
@@ -665,10 +654,8 @@ export class SeerrMemberClient {
     // A stale candidate is forgotten and replaced once; a second failure means Seerr is changing under us.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const version = this.#resolver.version(key);
-      this.#going?.();
       const user = await this.#resolver.candidate(key);
       if (user === undefined || !isSeerrUserId(user)) break;
-      this.#going?.();
       if (await this.#admin.jellyfinUserIdOf(user) !== key) {
         this.#resolver.forget(key, user);
         continue;

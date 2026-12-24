@@ -10,7 +10,6 @@ import {
   type RequestsDto,
 } from './household-requests.js';
 import { AttemptCounter } from './rate-limit.js';
-import type { Going } from './upstream-error.js';
 import {
   normalizeJellyfinUserId,
   SeerrError,
@@ -252,9 +251,9 @@ export interface HouseholdAppRequest {
   kids?: { profileIds: readonly string[]; deviceBound: boolean; refused(path: 'app_get_this' | 'app_search' | 'app_discover'): void };
   /**
    * Set for every request on a household address once household sign-in is configured: whether what let it in still
-   * holds (with the switch off, that the switch was not turned on since). Checked synchronously right before a change is
-   * accepted and before each later upstream call made for it, in the background too; once false, nothing new is
-   * accepted or started (answered `unauthorized`), while work already sent completes with its bookkeeping.
+   * holds (with the switch off, that the switch was not turned on since). Hide, unhide, "Get this" and cancel check it
+   * synchronously as they are accepted, before anything is counted: once false, the change is refused (`unauthorized`)
+   * and nothing is done. A change already accepted runs to completion as on main, whoever signs out afterwards.
    */
   alive?: () => boolean;
 }
@@ -1328,8 +1327,9 @@ export class HouseholdApp implements HouseholdAppHandler {
     const tmdbId = tmdbParameter(input);
     const seasons = getThisSeasons(mediaType, await readBody(request));
     const callerId = normalizedUserId(caller.id);
-    this.#spendGetThisBudgets('get', callerId, context);
+    // Accepted here, with nothing awaited from this check to the call being handed to `requests`.
     stillAdmitted(context);
+    this.#spendGetThisBudgets('get', callerId, context);
     try {
       await requests.submit({
         householdId: context.householdId,
@@ -1338,7 +1338,6 @@ export class HouseholdApp implements HouseholdAppHandler {
         tmdbId,
         seasons,
         ownView: () => this.#ownView(caller, context, mediaType, tmdbId),
-        alive: context.alive,
       });
     } catch (error) {
       if (error instanceof GetThisDailyLimitError) throw getThisRefused('get', 'daily', error.limit, error.retryAfterSeconds);
@@ -1378,14 +1377,13 @@ export class HouseholdApp implements HouseholdAppHandler {
     if (!/^[A-Za-z0-9_-]{22}$/.test(id)) throw new AppAnswer('invalid');
     getThisSeasons('movie', await readBody(request));
     const callerId = normalizedUserId(caller.id);
-    this.#spendGetThisBudgets('cancel', callerId, context);
     stillAdmitted(context);
+    this.#spendGetThisBudgets('cancel', callerId, context);
     await requests.cancel({
       householdId: context.householdId,
       callerId,
       id,
       ownView: (mediaType, tmdbId) => this.#ownView(caller, context, mediaType, tmdbId),
-      alive: context.alive,
     });
     return GET_THIS_ACCEPTED;
   }
@@ -1790,12 +1788,11 @@ function imageUrl(base: string, value: unknown): string | null {
 /**
  * The titles on Seerr's blocklist, as `mediaType:tmdbId` keys, paged through with the admin key. Only each entry's
  * `mediaType` and `tmdbId` are read. The blocklist is kept by administrators and is the same for every household.
- * `going` runs before each page (see Going).
  */
-export async function readBlocklist(seerr: Pick<SeerrClient, 'blocklist'>, going?: Going): Promise<Set<string>> {
+export async function readBlocklist(seerr: Pick<SeerrClient, 'blocklist'>): Promise<Set<string>> {
   const keys = new Set<string>();
   for (let page = 0; page < MAX_BLOCKLIST_PAGES; page += 1) {
-    const results = field(await seerr.blocklist(BLOCKLIST_PAGE, page * BLOCKLIST_PAGE, going), 'results');
+    const results = field(await seerr.blocklist(BLOCKLIST_PAGE, page * BLOCKLIST_PAGE), 'results');
     const entries = Array.isArray(results) ? results : [];
     for (const entry of entries) {
       const type = field(entry, 'mediaType');
@@ -1920,12 +1917,12 @@ function getThisSeasons(mediaType: MediaType, body: Buffer): number[] {
   return [...(seasons as number[])].sort((left, right) => left - right);
 }
 
-/** A request body of at most MAX_GET_THIS_BODY_BYTES bytes; a larger one is `invalid`. */
 /** Refuses a change once what let the request in has ended (see HouseholdAppRequest.alive): checked synchronously. */
 function stillAdmitted(context: HouseholdAppRequest): void {
   if (context.alive?.() === false) throw new AppAnswer('unauthorized');
 }
 
+/** A request body of at most MAX_GET_THIS_BODY_BYTES bytes; a larger one is `invalid`. */
 async function readBody(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;

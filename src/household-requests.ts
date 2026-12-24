@@ -4,7 +4,7 @@ import { getThisEligibility, managesSeerrRequests, readBlocklist, type MediaType
 import { normalizedIdKey } from './kids-policy.js';
 import { JellyfinError, type JellyfinClient } from './jellyfin.js';
 import { SeerrError, SeerrUnmappedUserError, type SeerrClient, type SeerrMemberClient, type SeerrTitleRecord } from './seerr.js';
-import { errorMetadata, type Going } from './upstream-error.js';
+import { errorMetadata } from './upstream-error.js';
 import type { BackgroundTasks } from './shutdown.js';
 import { becomesTitleHold, type GrantStore } from './store.js';
 import type { AppRequestIntent, AppRequestRecord, AppRequestStatus, AppSafetyTombstone } from './types.js';
@@ -102,14 +102,6 @@ export interface GetThisInput {
   seasons: number[];
   /** What the caller's own Jellyfin view holds of the title, read with their own credentials. */
   ownView: () => Promise<OwnView>;
-  /**
-   * See HouseholdAppRequest.alive: once false, nothing further is started for this call. It is checked immediately
-   * before each Seerr and Jellyfin call the call sends (see Going), first thing in each queue its work waits in (the
-   * title's turn, the grant queue), before its intent is written, and before its interests are: so no read, join,
-   * request or record of an interest starts after it. A Seerr request already sent still settles (its reads included),
-   * and what was done is still written.
-   */
-  alive?: (() => boolean) | undefined;
 }
 
 export interface OwnView {
@@ -147,12 +139,6 @@ export interface CancelInput {
   id: string;
   /** What the caller's own Jellyfin view holds of a title, read with their own credentials (as for GET /requests). */
   ownView: (mediaType: MediaType, tmdbId: number) => Promise<OwnView>;
-  /**
-   * See HouseholdAppRequest.alive: once false, nothing further is read or changed for this cancel. It is checked as for
-   * GetThisInput.alive, the withdrawal's own turn in the grant queue and the Seerr delete included (a withdrawal already
-   * written stands).
-   */
-  alive?: (() => boolean) | undefined;
 }
 
 /** The background branch work was refused because shutdown has begun. */
@@ -189,12 +175,12 @@ export interface HouseholdRequestsOptions {
   /** Seerr with the admin key: the blocklist, a title's requests, and the status of requests JellyPass recorded. */
   seerr: Pick<SeerrClient, 'blocklist' | 'titleRequests' | 'requestState'>;
   /** The caller's own Seerr user, confirmed before every call (a `SeerrUserMap`). */
-  members: { member(jellyfinUserId: string, going?: Going): Pick<SeerrMemberClient, 'ownUser' | 'quota' | 'confirmRequester' | 'cancelRequest'> | undefined };
+  members: { member(jellyfinUserId: string): Pick<SeerrMemberClient, 'ownUser' | 'quota' | 'confirmRequester' | 'cancelRequest'> | undefined };
   /** The library join rules (AccessService.joinHousehold), and the webhooks deferred for an intent (AccessService.retryDeferredRequests). */
   joins: {
     joinHousehold(
       input: { itemIds: string[]; userId: string; householdId: string; householdEpoch?: number; recordId?: string },
-      options: { signal?: AbortSignal; alive?: (() => boolean) | undefined },
+      options: { signal?: AbortSignal },
     ): Promise<HouseholdJoinResult>;
     retryDeferredRequests(options: { signal?: AbortSignal }): Promise<void>;
     /** Grants the arrivals of titles whose withdrawn request Seerr lost, held for no household (AccessService.applyTitleHolds). */
@@ -223,11 +209,6 @@ type Exemption = { mediaType: MediaType; tmdbId: number; jellyfinUserId: string;
 /** What the branches of one call did, to be written together; filled as they go, so what was done is written. */
 interface Outcome {
   records: AppRequestRecord[];
-  /**
-   * The call's interests in requests other people made, decided before any request of its own was sent: written only
-   * while its admission holds (see GetThisInput.alive), unlike `records`, which keep what was done.
-   */
-  follows: AppRequestRecord[];
   /** Intents whose request is recorded but not settled (see AppRequestIntent `settling`). */
   settleIntents: Array<{ id: string; seerrRequestId: string }>;
   /** Intents resolved: recorded and settled, or no request was made. */
@@ -392,21 +373,20 @@ export class HouseholdRequests {
     if (!key || !title) return void this.#recordBranch('cancel_none');
     try {
       await this.#withLock(this.#titleLocks, key, async () => {
-        // First in the title's turn, and in the grant queue (see #withdraw); each Seerr call checks as it is sent.
-        checkGoing(signal, input);
+        checkSignal(signal);
         const entry = this.#titles(input.householdId, input.callerId).get(key);
         if (!entry) return void this.#recordBranch('cancel_none');
-        this.#shown(entry, await this.#readView(input.ownView, entry, input));
+        this.#shown(entry, await this.#readView(input.ownView, entry));
         checkSignal(signal);
         if (!cancellable(entry)) return void this.#recordBranch('cancel_none');
         const withdrawn = await this.#joins.serialized(() => this.#withdraw(input, epoch, title));
         for (const requestId of withdrawn) {
           checkSignal(signal);
-          await this.#deleteUnfollowed(input.callerId, title, requestId, signal, goingOf(input));
+          await this.#deleteUnfollowed(input.callerId, title, requestId, signal);
         }
       });
     } catch (error) {
-      if (error instanceof CancelledError || signal.aborted || ended(input)) return void this.#recordBranch('cancelled');
+      if (error instanceof CancelledError || signal.aborted) return void this.#recordBranch('cancelled');
       this.#recordBranch('cancel_error');
       logRequestFailure('household app cancel failed', error);
     }
@@ -421,8 +401,6 @@ export class HouseholdRequests {
    * with the Seerr requests the caller made among those withdrawn, for #deleteUnfollowed.
    */
   async #withdraw(input: CancelInput, epoch: number, title: { mediaType: MediaType; tmdbId: number }): Promise<string[]> {
-    // First in the grant queue: a cancel whose admission ended while it waited withdraws nothing.
-    goingOf(input)?.();
     const records = this.#store.householdEpoch(input.householdId) !== epoch ? [] : this.#store.listAppRequestsForHousehold(input.householdId)
       .filter(([, record]) => !record.detached && record.mediaType === title.mediaType && record.tmdbId === title.tmdbId
         && record.jellyfinUserId === input.callerId && (record.status === 'pending' || record.status === 'completed'));
@@ -460,19 +438,15 @@ export class HouseholdRequests {
    * to Radarr or Sonarr for a pending request, so nothing downloads. Otherwise, or if the delete fails, the request
    * stays and its withdrawal decides its grant.
    */
-  async #deleteUnfollowed(
-    callerId: string, title: { mediaType: MediaType; tmdbId: number }, requestId: string, signal: AbortSignal, going: Going | undefined,
-  ): Promise<void> {
+  async #deleteUnfollowed(callerId: string, title: { mediaType: MediaType; tmdbId: number }, requestId: string, signal: AbortSignal): Promise<void> {
     const followed = this.#store.hasAppRequestIntent(title.mediaType, title.tmdbId) || this.#store.listAppRequests().some(([, record]) =>
       !record.detached && record.status === 'pending' && record.mediaType === title.mediaType && record.tmdbId === title.tmdbId);
-    // Each Seerr call, the confirmations before the delete included, is sent only while the cancel's admission holds
-    // (`going`, see CancelInput.alive); otherwise the request stays, and its withdrawal decides its grant.
-    const member = this.#members.member(callerId, going);
+    const member = this.#members.member(callerId);
     if (followed || !member) return void this.#recordBranch('cancel_kept');
     try {
       if (managesSeerrRequests(await member.ownUser())) return void this.#recordBranch('cancel_kept');
       checkSignal(signal);
-      const state = await this.#seerr.requestState(requestId, going);
+      const state = await this.#seerr.requestState(requestId);
       checkSignal(signal);
       if (state?.status !== PENDING) return void this.#recordBranch('cancel_kept');
       await member.cancelRequest(requestId);
@@ -497,15 +471,11 @@ export class HouseholdRequests {
     return this.#withLock(this.#titleLocks, `${mediaType}:${tmdbId}`, work);
   }
 
-  /**
-   * The caller's own view of a listed title; one that fails to read is taken as holding nothing (as in list), unless
-   * the call's admission ended (its reads are refused then): that cancels the call.
-   */
-  async #readView(ownView: CancelInput['ownView'], entry: ListedTitle, input: { alive?: (() => boolean) | undefined } = {}): Promise<OwnView> {
+  /** The caller's own view of a listed title; one that fails to read is taken as holding nothing (as in list). */
+  async #readView(ownView: CancelInput['ownView'], entry: ListedTitle): Promise<OwnView> {
     try {
       return await ownView(entry.mediaType, entry.tmdbId);
     } catch (error) {
-      goingOf(input)?.();
       logRequestFailure('household app own view read failed; its ready seasons are listed as requested', error);
       return { visible: false, seasons: new Set() };
     }
@@ -544,10 +514,10 @@ export class HouseholdRequests {
     let eligible: boolean;
     try {
       checkSignal(signal);
-      eligible = epoch !== undefined && await this.#eligible(input.callerId, input.mediaType, goingOf(input));
+      eligible = epoch !== undefined && await this.#eligible(input.callerId, input.mediaType);
       checkSignal(signal);
     } catch (error) {
-      if (error instanceof CancelledError || signal.aborted || ended(input)) return void this.#recordBranch('cancelled');
+      if (error instanceof CancelledError || signal.aborted) return void this.#recordBranch('cancelled');
       this.#record('error');
       logRequestFailure('household app get this eligibility could not be read', error);
       return;
@@ -561,8 +531,8 @@ export class HouseholdRequests {
    * Whether the caller may ask "Get this" for `mediaType` (see getThisEligibility): Seerr's request permission for it,
    * and no Seerr quota at all. Read as the caller, never about a title.
    */
-  async #eligible(callerId: string, mediaType: MediaType, going: Going | undefined): Promise<boolean> {
-    const member = this.#members.member(callerId, going);
+  async #eligible(callerId: string, mediaType: MediaType): Promise<boolean> {
+    const member = this.#members.member(callerId);
     if (!member) return false;
     try {
       const [user, quota] = await Promise.all([member.ownUser(), member.quota()]);
@@ -577,12 +547,12 @@ export class HouseholdRequests {
   async #branches(input: GetThisInput, epoch: number, acceptedAt: number, signal: AbortSignal, reservation: Reservation): Promise<void> {
     const recordAfter = acceptedAt + this.#recordDelayMs;
     await this.#withLock(this.#titleLocks, `${input.mediaType}:${input.tmdbId}`, async () => {
-      const outcome: Outcome = { records: [], follows: [], settleIntents: [], removeIntents: [], intents: [], tombstones: [], exempt: [] };
+      const outcome: Outcome = { records: [], settleIntents: [], removeIntents: [], intents: [], tombstones: [], exempt: [] };
       try {
         await this.#decide(input, epoch, outcome, signal, reservation);
         await delay(recordAfter - performance.now(), signal);
       } catch (error) {
-        if (error instanceof CancelledError || signal.aborted || ended(input)) this.#recordBranch('cancelled');
+        if (error instanceof CancelledError || signal.aborted) this.#recordBranch('cancelled');
         else {
           this.#recordBranch('error');
           logRequestFailure('household app get this failed', error);
@@ -591,12 +561,10 @@ export class HouseholdRequests {
       // Written even after shutdown began: a Seerr request already made must keep its attribution record. The store
       // detaches them if the household was deleted (or deleted and created again) meanwhile. An intent this fails to
       // resolve is reconciled later (see #reconcileIntents).
-      // The call's interests only while its admission holds; what was done (a join, a request sent) is kept regardless.
-      const add = ended(input) ? outcome.records : [...outcome.records, ...outcome.follows];
       try {
-        if (add.length > 0 || outcome.settleIntents.length > 0 || outcome.removeIntents.length > 0 || outcome.tombstones.length > 0) {
+        if (outcome.records.length > 0 || outcome.settleIntents.length > 0 || outcome.removeIntents.length > 0 || outcome.tombstones.length > 0) {
           await this.#store.writeAppRequests({
-            add,
+            add: outcome.records,
             householdEpoch: epoch,
             settleIntents: outcome.settleIntents,
             removeIntents: outcome.removeIntents,
@@ -625,12 +593,9 @@ export class HouseholdRequests {
     const stamp = new Date(this.#now()).toISOString();
     const base = { householdId, jellyfinUserId: input.callerId, mediaType, tmdbId, createdAt: stamp, updatedAt: stamp };
     reservation.key = callKey(base);
-    // First in the title's turn; from here each Seerr and Jellyfin call checks the call's admission as it is sent
-    // (`going`), the caller's own reads included (HouseholdAppRequest.getAsCaller), and so does each branch.
-    checkGoing(signal, input);
-    const going = goingOf(input);
+    checkSignal(signal);
     // The administrators' blocklist is the same for every household; Seerr would refuse the request.
-    if ((await readBlocklist(this.#seerr, going)).has(`${mediaType}:${tmdbId}`)) return void this.#recordBranch('refused');
+    if ((await readBlocklist(this.#seerr)).has(`${mediaType}:${tmdbId}`)) return void this.#recordBranch('refused');
     checkSignal(signal);
     // What the caller can already play, and what their household already asked for, are theirs to know.
     const view = await input.ownView();
@@ -640,11 +605,11 @@ export class HouseholdRequests {
       ? (view.visible || active.has(0) ? [] : [0])
       : input.seasons.filter((season) => !view.seasons.has(season) && !active.has(season));
     if (wanted.length === 0) return void this.#recordBranch('visible');
-    const title = await this.#seerr.titleRequests(mediaType, tmdbId, going);
+    const title = await this.#seerr.titleRequests(mediaType, tmdbId);
     checkSignal(signal);
     // A title Seerr cannot find on TMDB cannot be requested by anyone.
     if (!title) return void this.#recordBranch('refused');
-    const present = await this.#presence(mediaType, tmdbId, title, going);
+    const present = await this.#presence(mediaType, tmdbId, title);
     const observedAt = new Date(this.#now()).toISOString();
     checkSignal(signal);
     const join: number[] = [];
@@ -663,7 +628,7 @@ export class HouseholdRequests {
     if (join.length > 0) await this.#join(input, base, epoch, title, present.itemIds, join, outcome, signal);
     for (const [requestId, seasons] of interests) {
       const underlying = title.requests.find((entry) => entry.id === requestId) as SeerrTitleRecord['requests'][number];
-      outcome.follows.push(this.#follow(base, title, underlying, seasons));
+      outcome.records.push(this.#follow(base, title, underlying, seasons));
     }
     if (request.length > 0 && !signal.aborted) await this.#request(input, base, epoch, title, request, observedAt, outcome, signal);
     else if (request.length > 0) this.#recordBranch('cancelled');
@@ -674,15 +639,14 @@ export class HouseholdRequests {
    * TMDB ID and the items Seerr's media record links to it (which may have no TMDB ID of their own), or, when there are
    * none, the items that may be the title by name (and year, for a movie: see JellyfinClient.findItemsByName), less
    * the 4K one (see hdItems); for a series, the seasons those items have episodes of. The three lookups run at once. If
-   * the items by name could not all be read, the title counts as present (`unknown`), never as absent. `going` runs
-   * before each Jellyfin call (see Going): a call's settling read after its request was sent passes none.
+   * the items by name could not all be read, the title counts as present (`unknown`), never as absent.
    */
-  async #presence(mediaType: MediaType, tmdbId: number, title: SeerrTitleRecord, going?: Going): Promise<Presence> {
+  async #presence(mediaType: MediaType, tmdbId: number, title: SeerrTitleRecord): Promise<Presence> {
     const linked = [title.jellyfinMediaId, title.jellyfinMediaId4k].filter((itemId): itemId is string => itemId !== undefined);
     const [byTmdb, byLink, byName] = await Promise.all([
-      this.#jellyfin.findItemsByTmdbId(mediaType, tmdbId, going),
-      linked.length > 0 ? this.#jellyfin.existingItems(mediaType, linked, going) : Promise.resolve([]),
-      title.names.length > 0 ? this.#jellyfin.findItemsByName(mediaType, tmdbId, title.names, title.year, going) : Promise.resolve({ itemIds: [], complete: true }),
+      this.#jellyfin.findItemsByTmdbId(mediaType, tmdbId),
+      linked.length > 0 ? this.#jellyfin.existingItems(mediaType, linked) : Promise.resolve([]),
+      title.names.length > 0 ? this.#jellyfin.findItemsByName(mediaType, tmdbId, title.names, title.year) : Promise.resolve({ itemIds: [], complete: true }),
     ]);
     const direct = byTmdb.length > 0 || byLink.length > 0;
     const found = direct ? [...byTmdb, ...byLink] : byName.itemIds;
@@ -690,7 +654,7 @@ export class HouseholdRequests {
     const seasons = new Set<number>();
     if (mediaType === 'movie' && itemIds.length > 0) seasons.add(0);
     if (mediaType === 'tv') {
-      for (const season of (await Promise.all(itemIds.map((itemId) => this.#jellyfin.seasonsWithEpisodes(itemId, going)))).flat()) seasons.add(season);
+      for (const season of (await Promise.all(itemIds.map((itemId) => this.#jellyfin.seasonsWithEpisodes(itemId)))).flat()) seasons.add(season);
     }
     return { itemIds, seasons, unknown: !direct && !byName.complete };
   }
@@ -706,11 +670,7 @@ export class HouseholdRequests {
     outcome: Outcome,
     signal: AbortSignal,
   ): Promise<void> {
-    // Nothing is joined once the call's admission ended: checked as the join is asked for and in the grant queue.
-    const joined = await this.#joins.joinHousehold(
-      { itemIds, userId: input.callerId, householdId: input.householdId, householdEpoch: epoch },
-      { signal, alive: input.alive },
-    );
+    const joined = await this.#joins.joinHousehold({ itemIds, userId: input.callerId, householdId: input.householdId, householdEpoch: epoch }, { signal });
     this.#recordBranch(`join_${joined}`);
     if (joined !== 'joined' && joined !== 'already') return;
     outcome.records.push({
@@ -749,11 +709,8 @@ export class HouseholdRequests {
     outcome: Outcome,
     signal: AbortSignal,
   ): Promise<void> {
-    const going = goingOf(input);
-    const member = this.#members.member(input.callerId, going);
+    const member = this.#members.member(input.callerId);
     if (!member) return void this.#recordBranch('request_refused');
-    // Immediately before the intent is written.
-    checkGoing(signal, input);
     // Claimed before the intent is in memory: a reconciliation already running never takes it for an orphan. Released
     // with the call's other intents, however it ends (see #branches).
     const intentId = await this.#store.addAppRequestIntent({
@@ -775,7 +732,7 @@ export class HouseholdRequests {
     try {
       requester = await member.confirmRequester();
       checkSignal(signal);
-      recheck = await this.#presence(input.mediaType, input.tmdbId, title, going);
+      recheck = await this.#presence(input.mediaType, input.tmdbId, title);
     } catch (error) {
       // Nothing was sent.
       outcome.removeIntents.push(intentId);
@@ -787,9 +744,7 @@ export class HouseholdRequests {
     const requested = seasons.filter((season) => !late.includes(season));
     let created: unknown;
     let failure: unknown;
-    // Stopped by shutdown, or by the call's admission ending (see GetThisInput.alive): nothing is sent.
-    const stopped = signal.aborted || ended(input);
-    if (requested.length > 0 && !stopped) {
+    if (requested.length > 0 && !signal.aborted) {
       // The intent must be in the state file before the request leaves (step 1): checked here, with nothing awaited
       // between this check and the request, so a regression that stops awaiting its write sends nothing.
       if (!this.#store.isAppRequestIntentDurable(intentId)) {
@@ -810,7 +765,7 @@ export class HouseholdRequests {
       this.#recordBranch('request_late');
       await this.#join(input, base, epoch, title, recheck.itemIds, late, outcome, signal);
     }
-    if (requested.length === 0 || (stopped && created === undefined && failure === undefined)) {
+    if (requested.length === 0 || (signal.aborted && created === undefined && failure === undefined)) {
       outcome.removeIntents.push(intentId);
       if (requested.length > 0) this.#recordBranch('cancelled');
       return;
@@ -1465,31 +1420,6 @@ class CancelledError extends Error {}
 
 function checkSignal(signal: AbortSignal): void {
   if (signal.aborted) throw new CancelledError('cancelled');
-}
-
-/**
- * checkSignal, and also cancelled once the call's admission ended (see GetThisInput.alive): what is under way then is
- * not stopped, and what it did is still written; only nothing further is started.
- */
-function checkGoing(signal: AbortSignal, input: { alive?: (() => boolean) | undefined }): void {
-  checkSignal(signal);
-  goingOf(input)?.();
-}
-
-/** Whether the call's admission ended (see GetThisInput.alive); never for a call without one. */
-function ended(input: { alive?: (() => boolean) | undefined }): boolean {
-  return input.alive?.() === false;
-}
-
-/**
- * The call's Going (see upstream-error.ts): cancelled once its admission ended. Undefined for a call without one, so
- * those run exactly as before.
- */
-function goingOf(input: { alive?: (() => boolean) | undefined }): Going | undefined {
-  const { alive } = input;
-  return alive ? () => {
-    if (!alive()) throw new CancelledError('admission ended');
-  } : undefined;
 }
 
 /**

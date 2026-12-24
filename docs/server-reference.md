@@ -1140,6 +1140,11 @@ A session or token the file holds with that mark is dropped when the file is
 loaded: one JellyPass never handed out, or one handed out just before a crash,
 ahead of that write (that device unlocks or signs in again).
 
+Signing a device or profile out of household sign-in stops new actions at once
+(its requests are refused and its connections close), but work it already
+asked for is not undone or cut short: a "Get this" or cancellation already
+accepted still finishes, and its records are written as usual.
+
 ### Upgrade
 
 For the prebuilt image:

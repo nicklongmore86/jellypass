@@ -1,6 +1,6 @@
 import type { ParentalRating, SurveySnapshot } from './kids-restrictions.js';
 import { randomUUID } from 'node:crypto';
-import { upstreamDetail, upstreamPath, type Going } from './upstream-error.js';
+import { upstreamDetail, upstreamPath } from './upstream-error.js';
 import { redirectRefusal } from './upstream-redirect.js';
 import { JELLYPASS_VERSION } from './version.js';
 import type { JellyfinItem, JellyfinItemQueryResult, JellyfinPolicy, JellyfinSession, JellyfinUser, LibraryCatalogItem, LibraryItemSummary } from './types.js';
@@ -224,9 +224,9 @@ export class JellyfinClient {
   /**
    * Every movie or series item (`mediaType`) Jellyfin holds for a TMDB title, in any library and whoever may see it,
    * read with JellyPass's API key: the household app's decision input for "Jellyfin already has it". Jellyfin cannot
-   * filter by provider ID, so items with a TMDB ID are paged through and matched here. `going` runs before each page.
+   * filter by provider ID, so items with a TMDB ID are paged through and matched here.
    */
-  public async findItemsByTmdbId(mediaType: 'movie' | 'tv', tmdbId: number, going?: Going): Promise<string[]> {
+  public async findItemsByTmdbId(mediaType: 'movie' | 'tv', tmdbId: number): Promise<string[]> {
     const wanted = String(tmdbId);
     const found = new Set<string>();
     const limit = 1000;
@@ -242,7 +242,7 @@ export class JellyfinClient {
         StartIndex: String(startIndex),
         Limit: String(limit),
       });
-      const items = (await this.#request<JellyfinItemQueryResult>(`/Items?${parameters.toString()}`, {}, going)).Items ?? [];
+      const items = (await this.#request<JellyfinItemQueryResult>(`/Items?${parameters.toString()}`)).Items ?? [];
       for (const item of items) {
         const providerIds = item.ProviderIds;
         const tmdb = providerIds && typeof providerIds === 'object'
@@ -257,9 +257,9 @@ export class JellyfinClient {
 
   /**
    * Which of `itemIds` Jellyfin holds as a movie or series item (`mediaType`), read with JellyPass's API key whoever
-   * may see them: for the items Seerr links to a title, which may have no TMDB ID of their own. `going`: see Going.
+   * may see them: for the items Seerr links to a title, which may have no TMDB ID of their own.
    */
-  public async existingItems(mediaType: 'movie' | 'tv', itemIds: string[], going?: Going): Promise<string[]> {
+  public async existingItems(mediaType: 'movie' | 'tv', itemIds: string[]): Promise<string[]> {
     const wanted = [...new Set(itemIds.map((itemId) => itemId.replace(/-/g, '').toLowerCase()))].filter((itemId) => /^[0-9a-f]{32}$/.test(itemId));
     if (wanted.length === 0) return [];
     const parameters = new URLSearchParams({
@@ -270,7 +270,7 @@ export class JellyfinClient {
       EnableUserData: 'false',
       EnableTotalRecordCount: 'false',
     });
-    const items = (await this.#request<JellyfinItemQueryResult>(`/Items?${parameters.toString()}`, {}, going)).Items ?? [];
+    const items = (await this.#request<JellyfinItemQueryResult>(`/Items?${parameters.toString()}`)).Items ?? [];
     const found = new Set(items.flatMap((item) => typeof item.Id === 'string' ? [item.Id.replace(/-/g, '').toLowerCase()] : []));
     return wanted.filter((itemId) => found.has(itemId)).sort();
   }
@@ -284,11 +284,9 @@ export class JellyfinClient {
    * name equals one of `names` once case, accents and punctuation are ignored, or contains one (it cannot be ruled out),
    * and, for a movie with a `year`, its production year (when it has one) is within a year of it. A different title of
    * the same name (and year) can match: the caller then gets a join rather than a request. `complete` is false when a
-   * search had more items than were read: the title may be among those not read. `going` runs before each page.
+   * search had more items than were read: the title may be among those not read.
    */
-  public async findItemsByName(
-    mediaType: 'movie' | 'tv', tmdbId: number, names: string[], year?: number, going?: Going,
-  ): Promise<{ itemIds: string[]; complete: boolean }> {
+  public async findItemsByName(mediaType: 'movie' | 'tv', tmdbId: number, names: string[], year?: number): Promise<{ itemIds: string[]; complete: boolean }> {
     const wanted = [...new Set(names.map(comparableName).filter((name) => name.length > 0))];
     const found = new Set<string>();
     let complete = true;
@@ -310,7 +308,7 @@ export class JellyfinClient {
           StartIndex: String(startIndex),
           Limit: String(limit),
         });
-        const items = (await this.#request<JellyfinItemQueryResult>(`/Items?${parameters.toString()}`, {}, going)).Items ?? [];
+        const items = (await this.#request<JellyfinItemQueryResult>(`/Items?${parameters.toString()}`)).Items ?? [];
         for (const item of items) {
           if (typeof item.Id !== 'string') continue;
           const providerIds = item.ProviderIds;
@@ -332,13 +330,10 @@ export class JellyfinClient {
     return { itemIds: [...found].sort(), complete };
   }
 
-  /**
-   * The season numbers of a series Jellyfin has episodes of (not missing ones), read with JellyPass's API key. `going`:
-   * see Going.
-   */
-  public async seasonsWithEpisodes(seriesId: string, going?: Going): Promise<number[]> {
+  /** The season numbers of a series Jellyfin has episodes of (not missing ones), read with JellyPass's API key. */
+  public async seasonsWithEpisodes(seriesId: string): Promise<number[]> {
     const parameters = new URLSearchParams({ IsMissing: 'false', EnableImages: 'false', EnableUserData: 'false' });
-    const result = await this.#request<JellyfinItemQueryResult>(`/Shows/${encodeURIComponent(seriesId)}/Episodes?${parameters.toString()}`, {}, going);
+    const result = await this.#request<JellyfinItemQueryResult>(`/Shows/${encodeURIComponent(seriesId)}/Episodes?${parameters.toString()}`);
     const seasons = new Set<number>();
     for (const item of result.Items ?? []) {
       const season = item.ParentIndexNumber;
@@ -418,9 +413,7 @@ export class JellyfinClient {
     return response;
   }
 
-  /** `going`, if given, runs immediately before the call is sent and throws to stop it (see Going). */
-  async #request<T = unknown>(pathname: string, init: RequestInit = {}, going?: Going): Promise<T> {
-    going?.();
+  async #request<T = unknown>(pathname: string, init: RequestInit = {}): Promise<T> {
     const response = await this.#fetch(pathname, {
       ...init,
       signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),

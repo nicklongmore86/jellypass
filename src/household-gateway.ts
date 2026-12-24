@@ -287,7 +287,7 @@ export class HouseholdGateway {
   readonly #presented = new WeakMap<IncomingMessage, Presented>();
   /** Tokens whose logout at Jellyfin is under way (see #revoke and #admit), by hash: how many logouts of each. */
   readonly #loggingOut = new Map<string, number>();
-  /** A profile sign-out's release of its token's logout reservation, until handle() is done with it. */
+  /** A profile sign-out's release of its token's logout reservation, until handle() is done with it (or its limit). */
   readonly #signingOut = new WeakMap<IncomingMessage, () => void>();
   readonly #webSocketIdleTimeoutMs: number;
   readonly #webSocketUpstreamIdleTimeoutMs: number;
@@ -900,8 +900,17 @@ export class HouseholdGateway {
     // Ended in memory now, its connections closed; its write is the store's (retried if it fails), and a failed one is
     // answered not_saved once Jellyfin was asked to sign the token out too.
     const signedOut = signingOut ? store.endLoginToken(householdId, hash as string).then(() => true, () => false) : undefined;
-    // From the moment its record ends until Jellyfin was asked to sign it out (see handle), no sign-in records that token.
-    if (signingOut) this.#signingOut.set(request, this.#reserveLogout([hash as string]));
+    // From the moment its record ends until Jellyfin answered the sign-out (see handle), no sign-in records that token;
+    // for at most the sign-out limit, as Jellyfin may keep a relayed answer open.
+    if (signingOut) {
+      const release = this.#reserveLogout([hash as string]);
+      const limit = setTimeout(release, this.#signOutTimeoutMs);
+      limit.unref();
+      this.#signingOut.set(request, () => {
+        clearTimeout(limit);
+        release();
+      });
+    }
     const admission: Admission = { householdId, protected: true, sessionId, tokenHash: signingOut ? undefined : hash, generation: store.loginGeneration(householdId), ended: false };
     this.#admissions.set(request, admission);
     return { required: true, sessionId, viaToken: session ? undefined : hash, admission, signedOut };
@@ -1127,15 +1136,12 @@ export class HouseholdGateway {
       return;
     }
     const credentials = this.#credentials(request, requestUrl);
-    // Nothing new is accepted, read or sent for the request once what let it in ended (see HouseholdAppRequest.alive),
-    // during the request or in work it left running: every Jellyfin call made with its credentials checks first. With
-    // the switch off that is only the switch being turned on, so the household app works as on main until then.
+    // No change is accepted for the request once what let it in ended (see HouseholdAppRequest.alive). With the switch
+    // off that is only the switch being turned on. Reads under way are not stopped (one may be shared with another
+    // device's request): an ending closes the request's connection, so their answer never reaches it.
     const admission = this.#admissions.get(request);
     const store = this.#login?.store;
     const alive = admission && store ? () => store.loginAdmissionLive(admission) : undefined;
-    const admitted = () => {
-      if (alive && !alive()) throw new Error('household sign-in ended');
-    };
     await this.#app.handle(request, response, {
       householdId,
       memberIds,
@@ -1144,7 +1150,6 @@ export class HouseholdGateway {
       credentialKey: credentialKey(credentials),
       tokenKeys: tokenKeys(credentials),
       currentUser: async () => {
-        admitted();
         const lookup = { tokenKeys: tokenKeys(credentials), spoiled: false };
         this.#ownerLookups.add(lookup);
         let user: CurrentUser | undefined;
@@ -1158,10 +1163,7 @@ export class HouseholdGateway {
         if (carriesToken(credentials) && !lookup.spoiled) this.#rememberTokenOwner(credentials, Promise.resolve(user?.Id));
         return user ? callerOf(user) : undefined;
       },
-      getAsCaller: async (pathname, query) => {
-        admitted();
-        return this.#callerJson(credentials, pathname, query);
-      },
+      getAsCaller: (pathname, query) => this.#callerJson(credentials, pathname, query),
       ...(alive ? { alive } : {}),
       ...(this.#kids ? { kids: { profileIds: scope.kidsProfileIds, deviceBound: scope.deviceBound, refused: (path: KidsRefusalPath) => this.#kids?.refused(path) } } : {}),
     });
@@ -1263,12 +1265,14 @@ export class HouseholdGateway {
         // the last result went stale meanwhile, so the synchronous rechecks of the scope (as the token is recorded and
         // published) have a current one; if Jellyfin cannot say, they fail closed (see KidsAdmin.scopeNow).
         if (gate.required) await this.#scopeOf(request, new URL(request.url ?? '/', 'http://localhost'), householdId, [...scope.householdMemberIds], false);
-        let committed = await this.#commitSignIn(householdId, gate, generation, signedIn, (userId) => this.#inScopeNow(request, householdId, userId));
+        // Set when it is a logout of this very token under way that refuses it: that logout signs it out, not this.
+        const refusal = { loggingOut: false };
+        let committed = await this.#commitSignIn(householdId, gate, generation, signedIn, (userId) => this.#inScopeNow(request, householdId, userId), refusal);
         const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
         // A recorded token is usable from here, rechecked now with nothing awaited before the answer that hands it out.
         if (typeof committed === 'object') committed = committed.publish(() => !response.destroyed && !gate.admission?.ended) ? 'pass' : 'revoke';
         if (committed !== 'pass') {
-          if (committed === 'revoke') await this.#revoke(signedIn.token);
+          if (committed === 'revoke' && !refusal.loggingOut) await this.#revoke(signedIn.token);
           return response.destroyed ? undefined : fail(committed === 'not_saved' ? 503 : 401, committed === 'not_saved' ? 'not_saved' : SIGN_IN_REQUIRED.error);
         }
         response.writeHead(200, sanitizedHeaders(answer.headers, encoded.length));
@@ -1500,10 +1504,12 @@ export class HouseholdGateway {
    * for this user; a token already recorded elsewhere (pending included) is refused and left alone (`refuse`); anything
    * else is signed out once (`revoke`), or refused as not saved (`not_saved`, also signed out). `inScope` (the
    * household's members, on a bound device its Kids scope, as they are now) is checked as the token is recorded and as
-   * it is published, and so is that no logout of this token is under way (see #revoke).
+   * it is published, and so is that no logout of this token is under way (see #revoke; `refusal.loggingOut` is set when that
+   * is what refuses it, so the caller does not sign it out a second time).
    */
   async #commitSignIn(
     householdId: string, gate: Gate, generation: string | undefined, signedIn: { token: string; userId: string }, inScope: (userId: string) => boolean,
+    refusal: { loggingOut: boolean },
   ): Promise<LoginGrant | 'pass' | 'refuse' | 'revoke' | 'not_saved'> {
     const store = this.#login?.store;
     if (!store) return 'pass';
@@ -1517,7 +1523,12 @@ export class HouseholdGateway {
       viaToken: gate.viaToken,
       hash: tokenHash(signedIn.token),
       userId: signedIn.userId,
-      allowed: () => inScope(signedIn.userId) && !this.#loggingOut.has(tokenHash(signedIn.token)),
+      allowed: () => {
+        if (!inScope(signedIn.userId)) return false;
+        if (!this.#loggingOut.has(tokenHash(signedIn.token))) return true;
+        refusal.loggingOut = true;
+        return false;
+      },
     }).catch((error: unknown) => {
       console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in token could not be recorded', error: error instanceof Error ? error.message : String(error) }));
       return 'changed' as const;

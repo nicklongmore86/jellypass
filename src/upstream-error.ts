@@ -84,11 +84,3 @@ function sanitized(text: string): string {
     .trim();
   return line.length > MAX_DETAIL ? `${line.slice(0, MAX_DETAIL)}…` : line;
 }
-
-/**
- * A caller's check that its work may still go on. Jellyfin and Seerr calls that take one run it immediately before the
- * call is sent (nothing awaited in between, each page of a paged read included); it throws to stop that call and, with
- * it, the rest of the work. The household app passes one that throws once the request's admission ended (see
- * HouseholdAppRequest.alive); administrators, webhooks and reconciliation pass none.
- */
-export type Going = () => void;

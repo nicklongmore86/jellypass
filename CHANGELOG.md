@@ -37,10 +37,10 @@ listed at the top of the release notes.
   the unlock limits and the known limits. On a household that requires it,
   token credentials are read strictly: carriers that differ, or a malformed
   one, are refused, while identical copies pass and Jellyfin is sent one.
-  Household app work started for a device or profile that is then signed out
-  (or, with the switch off, when the switch is turned on) starts nothing more
-  in Jellyfin or Seerr and changes nothing more, checked at each call and
-  each queued change; a Seerr request already sent is still recorded. A
+  Signing a device or profile out (or, with the switch off, turning the
+  switch on) stops new actions at once: hide, unhide, "Get this" and cancel
+  are refused from then on, and no answer still being read reaches it. A
+  request or cancellation already accepted still finishes, as before. A
   device or profile handed its sign-in is kept across an orderly restart even
   if saving it failed at first (the save is retried).
 
