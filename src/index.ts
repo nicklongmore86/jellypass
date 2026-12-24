@@ -211,7 +211,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
           tokenWorks: (token: string) => jellyfin.tokenWorks(token),
         },
         // The token key, in its own 0600 file next to the state file (see token-vault.ts): back it up with the state file.
-        vault: await TokenVault.open(path.join(path.dirname(config.stateFile), TOKEN_KEY_FILE)),
+        vault: TokenVault.atFile(path.join(path.dirname(config.stateFile), TOKEN_KEY_FILE)),
       },
     } : {}),
     ...(config.householdAppEnabled && seerr && members && catalogue ? {

@@ -742,7 +742,10 @@ export async function createFakeJellyfinForApp(state) {
         if (!entry || entry[1].Policy.IsDisabled || (state.passwords?.[entry[0]] ?? '') !== body.Pw) return send(response, 401, { message: 'upstream detail that must never be shown' });
         const minted = `signin-token-${entry[0].slice(0, 4)}-${minted_.length + 1}`;
         minted_.push({ token: minted, userId: entry[0], header });
-        return send(response, 200, { User: { Id: entry[0], Name: entry[1].Name, Policy: entry[1].Policy }, AccessToken: minted, ServerId: 'server' });
+        const answer = () => send(response, 200, { User: { Id: entry[0], Name: entry[1].Name, Policy: entry[1].Policy }, AccessToken: minted, ServerId: 'server' });
+        // `state.holdSignIn`, when set, holds a minted sign-in's answer (the token already valid here) until the promise it
+        // returns settles, so a test can change things while the sign-in is in flight.
+        return state.holdSignIn ? state.holdSignIn(minted, entry[0]).then(answer) : answer();
       });
     }
     // Jellyfin 10.11 still signs anyone in by ID and password here (obsolete, but routed), never asking about households.
@@ -1106,6 +1109,8 @@ export async function startApp(t, state = world(), options = {}) {
   });
   const stateFile = path.join(await makeTempDir(t, 'jfa-app-'), 'grants.json');
   if (options.stateFile) await writeFile(stateFile, JSON.stringify(options.stateFile));
+  // `tokenKey`: the household sign-in key file's contents to start with (an app restarted from another's files).
+  if (options.tokenKey !== undefined) await writeFile(path.join(path.dirname(stateFile), 'household-login.key'), options.tokenKey, { mode: 0o600 });
   if (!options.seerr) seerr.onRequest = intentOnDisk(stateFile);
   const store = new GrantStore(stateFile, { limitHouseholds: options.app !== false, ...(options.tvEnvHouseholds ? { tvAddonHouseholds: options.tvEnvHouseholds } : {}) });
   await store.load();
@@ -1168,7 +1173,7 @@ export async function startApp(t, state = world(), options = {}) {
       householdLogin: {
         store,
         jellyfin: { logout: (token) => jellyfinClient.logoutToken(token), tokenWorks: (token) => jellyfinClient.tokenWorks(token) },
-        vault: await TokenVault.open(path.join(path.dirname(stateFile), 'household-login.key')),
+        vault: TokenVault.atFile(path.join(path.dirname(stateFile), 'household-login.key')),
         scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },
         unlockFailureDelayMs: options.unlockFailureDelayMs ?? 0,
         ...(options.householdLoginOptions ?? {}),

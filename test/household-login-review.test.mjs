@@ -121,7 +121,7 @@ async function service(t, options = {}) {
     const store = new GrantStore(file);
     await store.load();
     if (!store.getGroup('grove')) await store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN] });
-    const vault = vaultModule ? await vaultModule.TokenVault.open(keyFile) : undefined;
+    const vault = vaultModule ? vaultModule.TokenVault.atFile(keyFile) : undefined;
     const instance = new HouseholdLogin({
       store,
       vault,
@@ -251,9 +251,11 @@ describe('review 2: a save that fails while ending sessions', { timeout: 60_000 
     const a = await unlockService(context);
     await context.login.recordToken('grove', a.session.id, { token: 'unsaved-token-1', userId: ALICE, deviceId: 'tv-1' });
     let closed = 0;
-    context.login.track(tokenHash('unsaved-token-1'), () => { closed += 1; });
+    context.login.track({ householdId: 'grove', sessionId: a.session.id, tokens: [tokenHash('unsaved-token-1')], required: true }, () => { closed += 1; });
     const disk = await breakDisk(context.file);
-    await assert.rejects(context.login.endSession('grove', a.session.id, 'admin_sign_out'), (error) => error.code === 'not_saved');
+    await assert.rejects(context.login.endSession('grove', a.session.id, 'admin_sign_out'), (error) => error.code === 'not_saved'
+      && error.details?.saved === false && error.details?.tokens === 1 && error.details?.revokedAtJellyfin === 1);
+    assert.equal(logouts(context.calls, 'unsaved-token-1'), 1, 'revoked at Jellyfin before the caller was answered');
     assert.equal(closed, 1, 'its connections closed at once');
     assert.equal(context.login.token('grove', ORIGIN, tokenHash('unsaved-token-1')), undefined, 'its token refused at once');
     assert.equal(context.login.session('grove', ORIGIN, [a.secret]).session, undefined, 'its device refused at once');

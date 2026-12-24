@@ -1318,7 +1318,7 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
       householdLogin: {
         store: householdStore,
         jellyfin: { logout: (token) => client.logoutToken(token), tokenWorks: (token) => client.tokenWorks(token) },
-        vault: await TokenVault.open(path.join(householdDir, 'household-login.key')),
+        vault: TokenVault.atFile(path.join(householdDir, 'household-login.key')),
         scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },
         unlockFailureDelayMs: 0,
         revokeRetry: { firstMs: 50, maxMs: 200, signOutDelayMs: 50 },

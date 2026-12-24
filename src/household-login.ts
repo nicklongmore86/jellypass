@@ -11,15 +11,28 @@
  * token-vault.ts) that is unsealed only to sign that exact token out at Jellyfin, and removed once Jellyfin confirmed it.
  * No token is kept in memory past the request that carries it or the revocation that sends it.
  *
- * Every change is applied in memory before it is written: when the write fails, the change (a sign-out, say) is in
- * effect at once (connections closed, tokens refused and queued for revocation), the caller is told it was not saved
- * (`not_saved`), and the write is retried until it succeeds (see #commit and #scheduleFlush).
+ * Three rules hold every path, each enforced in one place:
+ *
+ * - Granting (#authorize): every unlock and every profile sign-in is decided in the same serialized step that records
+ *   it, against the state then: the household exists, the address is still one of its own, nothing household-wide
+ *   changed since the attempt began (its generation, see begin), the switch is as it was, the device session is live,
+ *   the profile is still a member and within the device's Kids scope, and the token key is usable. An attempt that
+ *   waited (for hashing, for Jellyfin) and finds anything changed grants nothing.
+ * - Ending (#endAccess, then #report): every change that ends access (a device's or every device's sign-out, a password
+ *   change, the switch either way, a member removed, a household deleted, an address removed, a session expired, a
+ *   profile's sign-out, a token evicted) is applied in memory first, so it is refused at once; then every connection no
+ *   longer authorized is closed (#sweep), its tokens are queued for revocation in the same write and the revocation
+ *   worker is started. When the write fails the change stays in effect, the tokens are signed out at Jellyfin at once,
+ *   the write is retried until it succeeds, and the caller is told what was and was not done (`not_saved`).
+ * - Queued means refused (revoking): a token queued for revocation is refused by the household gateway on every request,
+ *   whatever the household's switch, until Jellyfin confirmed it signed it out.
  */
 import { createHash, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AttemptCounter, KnownNetworks } from './rate-limit.js';
-import { TokenVault } from './token-vault.js';
+import { StateNotSavedError } from './state-not-saved.js';
+import { TokenVault, type SealedSample } from './token-vault.js';
 import type { HouseholdDeviceSession, HouseholdLoginState, HouseholdMintedToken, HouseholdPasswordHash, PendingTokenRevocation } from './types.js';
 
 /** The browser carrier: a host-only, Secure, HttpOnly cookie no other host can set or read. */
@@ -52,6 +65,11 @@ export const MAX_SESSIONS_PER_HOUSEHOLD = 50;
 /** Most tokens recorded per device session: a new one past it ends the oldest. */
 export const MAX_TOKENS_PER_SESSION = 16;
 const MAX_LABEL_LENGTH = 60;
+/**
+ * The longest the expiry timer waits before it looks again (see #scheduleMaintenance): well under setTimeout's 24.8-day
+ * limit, and short enough that a clock moved forward or back is noticed within the hour.
+ */
+const MAINTENANCE_MS = 60 * 60 * 1000;
 
 /** Unlock attempts per client network, in any outcome. */
 const UNLOCK_WINDOW_MS = 5 * 60 * 1000;
@@ -63,13 +81,13 @@ const HOUSEHOLD_FAILURES_BEFORE_DELAY = 5;
 const DEFAULT_UNLOCK_DELAY_STEP_MS = 250;
 const DEFAULT_UNLOCK_DELAY_MAX_MS = 5000;
 /** Most unlocks waiting at once (one per client network); a new one past it ends the wait of the oldest. */
-const MAX_WAITING = 256;
+export const MAX_WAITING = 256;
 const KNOWN_NETWORK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_KNOWN_NETWORKS = 64;
 /** A device signed out by a change of the whole household is known this long (see HouseholdLoginState.knownDevices). */
 const KNOWN_DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-/** Failed unlocks a known device may make before it is no longer known. */
-const KNOWN_DEVICE_FAILURES = 3;
+/** Unlocks a known device's secret may start (in flight or finished, until one succeeds) before it is no longer known. */
+const KNOWN_DEVICE_ATTEMPTS = 3;
 /** The least time a refused unlock takes, so its timing does not tell why. */
 const DEFAULT_UNLOCK_FAILURE_DELAY_MS = 1000;
 
@@ -79,17 +97,32 @@ const REVOKE_MAX_RETRY_MS = 30 * 60 * 1000;
 const REVOKE_GIVE_UP_MS = 7 * 24 * 60 * 60 * 1000;
 /** A profile's own sign-out is relayed to Jellyfin; JellyPass's own revocation of it waits this long, in case it was. */
 const SIGN_OUT_REVOKE_DELAY_MS = 2_000;
-/** Past this many queued revocations no new token is issued (see store.ts MAX_LOGIN_REVOCATIONS). */
-const MAX_REVOCATIONS = 10_000;
+/**
+ * Tokens kept in all, live and queued (store.ts MAX_LOGIN_TOKENS): no new one is issued within ISSUE_RESERVE of it, so a
+ * sign-in Jellyfin already answered can always be queued for revocation when it is refused.
+ */
+const MAX_LOGIN_TOKENS = 10_000;
+const ISSUE_RESERVE = 100;
 /** A failed write is retried after this at most. */
 const MAX_FLUSH_RETRY_MS = 60_000;
+/** A faulted token key is looked for again at most this often on demand (and at every maintenance). */
+const KEY_RECHECK_MS = 5_000;
 
 export type LoginErrorCode = 'household_not_found' | 'password_invalid' | 'household_password_not_set' | 'household_sign_in_required_on' | 'device_not_found'
-  | 'not_saved' | 'sign_in_unavailable';
+  | 'not_saved' | 'sign_in_unavailable' | 'token_key_unavailable' | 'token_key_not_lost';
+
+/** What a change that could not be saved did all the same (see HouseholdLogin #report). */
+export interface NotSavedDetails {
+  saved: false;
+  /** Tokens the change ended. */
+  tokens: number;
+  /** Of them, those Jellyfin confirmed it signed out before the answer. */
+  revokedAtJellyfin: number;
+}
 
 /** A refused admin change, with a stable code (see server.ts). */
 export class HouseholdLoginError extends Error {
-  public constructor(message: string, public readonly code: LoginErrorCode, public readonly status: number) {
+  public constructor(message: string, public readonly code: LoginErrorCode, public readonly status: number, public readonly details?: NotSavedDetails) {
     super(message);
   }
 }
@@ -108,12 +141,21 @@ export interface TokenRevoker {
 /** What HouseholdLogin needs of the state store (GrantStore). */
 export interface HouseholdLoginStore {
   getHouseholdLogins(): Readonly<Record<string, Readonly<HouseholdLoginState>>>;
-  /** Applies the change in memory, then writes it; when the write fails the change stays applied (see flush). */
+  /**
+   * Applies the change in memory, then writes it. A write that fails rejects with StateNotSavedError and leaves the
+   * change applied (see flush); any other rejection means nothing changed.
+   */
   setHouseholdLogin(groupId: string, value: HouseholdLoginState | undefined, options?: { revoke?: PendingTokenRevocation[] }): Promise<void>;
   getLoginRevocations(): PendingTokenRevocation[];
   setLoginRevocations(list: PendingTokenRevocation[]): Promise<void>;
+  /** The hashes of the queued tokens, the same set until the queue changes. */
+  queuedTokenHashes(): ReadonlySet<string>;
+  /** Tokens kept now, live and queued. */
+  loginTokenCount(): number;
+  getLoginKeyId(): string | undefined;
+  setLoginKeyId(id: string): Promise<void>;
   /** Writes what is in memory (after a failed write). */
-  flush?(): Promise<void>;
+  flush(): Promise<void>;
 }
 
 export interface HouseholdLoginOptions {
@@ -133,6 +175,8 @@ export interface HouseholdLoginOptions {
   unlockDelayMaxMs?: number;
   /** Revocation (and failed-write) retry schedule, in milliseconds (tests shorten it). */
   revokeRetry?: { firstMs?: number; maxMs?: number; giveUpMs?: number; signOutDelayMs?: number };
+  /** The longest the expiry timer waits before it looks again (tests shorten it); MAINTENANCE_MS by default. */
+  maintenanceMs?: number;
 }
 
 /** What a household host needs to know about its household's sign-in on every request. */
@@ -154,11 +198,49 @@ export interface LiveToken {
   userId: string;
 }
 
+/**
+ * What an unlock or a profile sign-in began under (see begin): checked again, unchanged, before anything is granted
+ * (#authorize). In memory only: nothing in flight survives a restart.
+ */
+export interface Attempt {
+  readonly householdId: string;
+  readonly origin: string;
+  readonly generation: number;
+  readonly addressGeneration: number;
+  readonly required: boolean;
+}
+
+/** How a profile sign-in's commit ended (see commitSignIn). */
+export type SignInOutcome =
+  /** Recorded against the device session: hand the token out. */
+  | 'recorded'
+  /** The switch was off when it began and is off now: hand the token out, nothing recorded. */
+  | 'pass'
+  /** The profile is not a member now, or is outside the device's Kids scope: refuse (and revoke the token). */
+  | 'not_member'
+  /** The household, its address, its switch or the device session changed meanwhile: refuse (and revoke the token). */
+  | 'changed'
+  /** No token can be recorded now (token key unusable, or too many tokens kept): refuse (and revoke the token). */
+  | 'unavailable';
+
+/** A connection the household gateway serves, as it was authorized (see track). */
+export interface TrackedConnection {
+  householdId: string;
+  /** The device session it was let in on, if any. */
+  sessionId?: string;
+  /** The recorded tokens (hashes) it carries. */
+  tokens: readonly string[];
+  /** Whether the household required household sign-in when it was let in. */
+  required: boolean;
+}
+
 export type UnlockResult =
   | { status: 'unlocked'; secret: string; session: DeviceView }
   | { status: 'invalid_password' | 'not_set_up' }
-  /** The household changed while the password was checked (every device signed out, the password changed, the switch): try again. */
+  /** The household changed while the password was checked (every device signed out, the password changed, the switch, an address): try again. */
   | { status: 'changed' }
+  /** The household requires household sign-in and its token key is unusable: nothing could sign in after it. */
+  | { status: 'unavailable' }
   | { status: 'busy' }
   | { status: 'limited'; retryAfterSeconds: number };
 
@@ -181,17 +263,57 @@ export interface RevocationSummary {
   failed: number;
 }
 
+/** The token key as the administrator sees it (GET /v1/household-login). */
+export interface TokenKeyStatus {
+  available: boolean;
+  /** Why it is unusable: the key file is missing, unreadable, damaged, or holds another key. */
+  fault?: 'missing' | 'unreadable' | 'malformed' | 'mismatch';
+  detail?: string;
+  /** Whether the administrator may reset it (POST /v1/household-login/token-key/reset): only a faulted key file. */
+  resettable: boolean;
+}
+
+/** A token the administrator must sign out at Jellyfin another way (its key was lost): never the token itself. */
+export interface UnrevokableToken {
+  householdId: string;
+  userId?: string;
+  deviceId?: string;
+  since: string;
+}
+
 export interface HouseholdLoginView {
   required: boolean;
   passwordSet: boolean;
   passwordChangedAt: string | null;
   devices: DeviceView[];
   revocations: RevocationSummary;
+  /** Whether the token key is usable, and why not (shared by every household; see tokenKey). */
+  tokenKey: { available: boolean; fault?: TokenKeyStatus['fault'] };
 }
 
 /** Why device sessions ended, for the log (never with a name, secret or token). */
 type EndReason = 'device_sign_out' | 'admin_sign_out' | 'admin_sign_out_all' | 'password_changed' | 'password_cleared' | 'evicted'
-  | 'expired' | 'address_removed' | 'household_deleted' | 'replaced';
+  | 'expired' | 'address_removed' | 'replaced' | 'member_removed' | 'profile_sign_out' | 'switch_on' | 'switch_off' | 'key_reset';
+
+/** One change that ends access, for #endAccess. */
+interface AccessEnd {
+  householdId: string;
+  /** The household's sign-in after it. */
+  next: HouseholdLoginState | undefined;
+  /** The tokens it ends, queued for revocation in the same write. */
+  revoke: PendingTokenRevocation[];
+  /** The sessions it ends (for the log, and to forget their last use). */
+  sessions?: readonly string[];
+  reason: EndReason;
+  /** A change of the whole household: attempts begun before it grant nothing (see begin). */
+  householdWide?: boolean;
+}
+
+/** What #endAccess did: the tokens it ended, and the write's failure when it could not be saved. */
+interface AccessEnded {
+  hashes: readonly string[];
+  unsaved?: unknown;
+}
 
 /** What the device secrets an unlock carries say about it (see #presentedDevices). */
 interface PresentedDevices {
@@ -200,6 +322,8 @@ interface PresentedDevices {
   /** The secret hash it is known by (a live session's, or a recently signed-out device's), when it is known. */
   known: string | undefined;
 }
+
+type RevokeOutcome = { kind: 'done' } | { kind: 'retry'; failed?: PendingTokenRevocation['failed'] };
 
 /** Most replaced device secrets remembered (in memory), to follow a device's old cookie to its current session. */
 const MAX_REPLACED = 4096;
@@ -219,29 +343,40 @@ export class HouseholdLogin {
   readonly #revokeMaxMs: number;
   readonly #revokeGiveUpMs: number;
   readonly #signOutDelayMs: number;
+  readonly #maintenanceMs: number;
   /** Every change to the stored state, one at a time, so none reads a state another is about to replace. */
   #chain: Promise<unknown> = Promise.resolve();
   /** The index below was built from this snapshot of the store; rebuilt whenever the store hands out another. */
   #indexed: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined;
   readonly #bySecret = new Map<string, { householdId: string; sessionId: string }>();
   readonly #byToken = new Map<string, { householdId: string; sessionId: string }>();
-  /** What closes each recorded token's open WebSockets and streams (see track). */
-  readonly #closers = new Map<string, Set<() => void>>();
+  /** Every connection the household gateway serves on a household address, with what closes it (see track and #sweep). */
+  readonly #connections = new Map<TrackedConnection, () => void>();
   /** Each session's last use in memory (milliseconds), written to the store at most every LAST_SEEN_WRITE_MS. */
   readonly #lastSeen = new Map<string, number>();
+  /** Each household's generation (in memory): raised by every change of the whole household (see begin). */
+  readonly #generations = new Map<string, number>();
+  /** Raised by every change of the address map (an address removed and given back revives no attempt). */
+  #addressGeneration = 0;
   #lastSeenWrite: NodeJS.Timeout | undefined;
   #revokeTimer: NodeJS.Timeout | undefined;
   #flushTimer: NodeJS.Timeout | undefined;
+  #maintenanceTimer: NodeJS.Timeout | undefined;
+  #maintenanceAt = 0;
   #flushWait = 0;
   #revoking = false;
   #closed = false;
+  /** The token key's load (see #ready), and when a faulted key was last looked for. */
+  #keyLoad: Promise<void> | undefined;
+  #keyCheckedAt = 0;
   readonly #hashing = new FairSlots(HASH_SLOTS, HASH_QUEUE);
   /** The administrator's own hashing, apart from unlocks: a flood of unlock attempts never blocks a password change. */
   readonly #adminHashing = new FairSlots(1, 4);
   readonly #unlocks = new AttemptCounter({ windowMs: UNLOCK_WINDOW_MS, maxKeys: MAX_UNLOCK_CLIENTS });
   readonly #householdFailures = new AttemptCounter({ windowMs: HOUSEHOLD_FAILURE_WINDOW_MS, maxKeys: MAX_UNLOCK_CLIENTS });
   readonly #householdNetworkFailures = new AttemptCounter({ windowMs: HOUSEHOLD_FAILURE_WINDOW_MS, maxKeys: MAX_UNLOCK_CLIENTS });
-  readonly #deviceFailures = new AttemptCounter({ windowMs: KNOWN_DEVICE_TTL_MS, maxKeys: MAX_UNLOCK_CLIENTS });
+  /** Unlocks begun with each known device secret (hash), in flight or finished, until one succeeds: one shared limit. */
+  readonly #deviceAttempts = new AttemptCounter({ windowMs: KNOWN_DEVICE_TTL_MS, maxKeys: MAX_UNLOCK_CLIENTS });
   readonly #waiting = new FairWaiting(MAX_WAITING);
   readonly #knownNetworks: KnownNetworks;
   /** Device secrets (hashes) whose session an unlock replaced, and the secret (hash) that replaced it, latest last. */
@@ -263,13 +398,19 @@ export class HouseholdLogin {
     this.#revokeMaxMs = options.revokeRetry?.maxMs ?? REVOKE_MAX_RETRY_MS;
     this.#revokeGiveUpMs = options.revokeRetry?.giveUpMs ?? REVOKE_GIVE_UP_MS;
     this.#signOutDelayMs = options.revokeRetry?.signOutDelayMs ?? SIGN_OUT_REVOKE_DELAY_MS;
+    this.#maintenanceMs = Math.min(options.maintenanceMs ?? MAINTENANCE_MS, MAINTENANCE_MS);
     this.#knownNetworks = new KnownNetworks({ perHousehold: MAX_KNOWN_NETWORKS, ttlMs: KNOWN_NETWORK_TTL_MS, now: this.#now });
   }
 
-  /** Starts revoking what is still due at Jellyfin and ends what changed while JellyPass was stopped. */
+  /**
+   * Loads the token key, ends what changed while JellyPass was stopped (expired sessions, removed members or addresses),
+   * starts revoking what is due, and starts the expiry timer.
+   */
   public async start(): Promise<void> {
-    await this.reconcile();
+    await this.#ready();
+    await this.reconcile().catch((error: unknown) => log('household sign-in could not be reconciled at start', { error: errorText(error) }, 'warn'));
     this.#scheduleRevocations(0);
+    this.#scheduleMaintenance();
   }
 
   /** Stops the timers and writes what is still only in memory (a last try, when a write failed before). */
@@ -277,12 +418,13 @@ export class HouseholdLogin {
     this.#closed = true;
     clearTimeout(this.#revokeTimer);
     clearTimeout(this.#lastSeenWrite);
+    clearTimeout(this.#maintenanceTimer);
     const unsaved = this.#flushTimer !== undefined;
     clearTimeout(this.#flushTimer);
     this.#flushTimer = undefined;
     await this.#serialized(async () => {
       await this.#writeLastSeen();
-      if (unsaved) await this.#store.flush?.();
+      if (unsaved) await this.#store.flush();
     }).catch((error: unknown) => {
       log('household sign-in state could not be saved at shutdown', { error: errorText(error) }, 'warn');
     });
@@ -295,6 +437,14 @@ export class HouseholdLogin {
   public settings(householdId: string): HouseholdLoginSettings {
     const login = this.#login(householdId);
     return { required: login?.required === true, passwordSet: login?.password !== undefined };
+  }
+
+  /**
+   * Whether a token (its hash, see tokenHash) is queued for revocation: the household gateway refuses it on every
+   * request, whatever the household's switch, until Jellyfin confirmed it signed it out.
+   */
+  public revoking(hash: string): boolean {
+    return this.#store.queuedTokenHashes().has(hash);
   }
 
   /**
@@ -350,26 +500,61 @@ export class HouseholdLogin {
   }
 
   /**
-   * Records a token a household sign-in just issued to a device session, sealed (see token-vault.ts), before the client
-   * has it. False when it may not be handed out after all, decided now, in the chain: the session ended meanwhile, the
-   * household no longer requires household sign-in, the user is no longer a member, or `allowed` (the caller's own check
-   * of what may have changed, such as the device's Kids scope) says no. The caller then refuses the sign-in and revokes
-   * the token (see revokeIssued). Throws `sign_in_unavailable` when no token can be recorded now (no token key, or too
-   * many revocations still queued): the caller refuses and revokes it too.
+   * Registers a connection the household gateway serves on a household address, as it was let in, with what closes it.
+   * It is closed the moment it is no longer authorized (see #sweep): one of its tokens or its session ends, its household
+   * is deleted, or the switch is turned on after it was let in without it. Returns what unregisters it.
    */
-  public recordToken(householdId: string, sessionId: string, input: { token: string; userId: string; deviceId: string; allowed?: () => boolean }): Promise<boolean> {
+  public track(connection: TrackedConnection, close: () => void): () => void {
+    const entry: TrackedConnection = { ...connection, tokens: [...connection.tokens] };
+    this.#connections.set(entry, close);
+    return () => {
+      this.#connections.delete(entry);
+    };
+  }
+
+  /** What a profile sign-in or an unlock begins under, taken before it waits for anything (see #authorize). */
+  public begin(householdId: string, origin: string): Attempt {
+    return {
+      householdId,
+      origin,
+      generation: this.#generations.get(householdId) ?? 0,
+      addressGeneration: this.#addressGeneration,
+      required: this.#login(householdId)?.required === true,
+    };
+  }
+
+  /**
+   * Whether a profile sign-in under this attempt could be recorded at all, asked before Jellyfin is: always for a
+   * household that does not require household sign-in; otherwise only while the token key is usable and fewer tokens
+   * than the limit are kept.
+   */
+  public async signInAvailable(attempt: Attempt): Promise<boolean> {
+    if (!attempt.required) return true;
+    await this.#ready();
+    if (!this.#vault.available) await this.#recheckKey();
+    return this.#vault.available && this.#store.loginTokenCount() < MAX_LOGIN_TOKENS - ISSUE_RESERVE;
+  }
+
+  /**
+   * Decides a profile sign-in Jellyfin answered (see #authorize), in the same step that records its token: sealed and
+   * recorded against the device session before the client has it, so it works from its first use. Every outcome but
+   * `recorded` and `pass` means the caller refuses the sign-in and revokes the token (revokeIssued). `allowed` is the
+   * caller's own check of what may have changed meanwhile (the device's Kids scope).
+   */
+  public async commitSignIn(attempt: Attempt, input: { sessionId?: string | undefined; token: string; userId: string; deviceId: string; allowed?: (() => boolean) | undefined }): Promise<SignInOutcome> {
+    if (attempt.required) await this.#ready();
     const hash = tokenHash(input.token);
-    if (!this.#vault.available) return Promise.reject(new HouseholdLoginError('the household sign-in token key is unavailable', 'sign_in_unavailable', 503));
-    const sealed = this.#vault.seal(householdId, hash, input.token);
-    return this.#serialized(async () => {
-      const login = this.#login(householdId);
-      const stored = login?.sessions[sessionId];
-      if (!login?.required || !stored || !this.#alive(sessionId, stored)) return false;
-      if (!this.#memberIds(householdId)?.some((id) => sameUser(id, input.userId))) return false;
-      if (input.allowed && !input.allowed()) return false;
-      const queued = this.#store.getLoginRevocations();
-      if (queued.some((entry) => entry.tokenHash === hash)) return false;
-      if (queued.length >= MAX_REVOCATIONS) throw new HouseholdLoginError('too many household sign-in tokens are still to be revoked at Jellyfin', 'sign_in_unavailable', 503);
+    // Sealed before the chain (a little CPU), only for a household that requires household sign-in: nothing else records it.
+    const sealed = attempt.required && this.#vault.available ? this.#vault.seal(attempt.householdId, hash, input.token) : undefined;
+    return this.#serialized(async (): Promise<SignInOutcome> => {
+      const verdict = this.#authorize(attempt, { sessionId: input.sessionId, userId: input.userId, allowed: input.allowed });
+      if (verdict !== 'grant') return verdict;
+      this.#index();
+      if (!sealed || this.#byToken.has(hash) || this.revoking(hash)) return sealed ? 'changed' : 'unavailable';
+      const householdId = attempt.householdId;
+      const login = this.#login(householdId) as Readonly<HouseholdLoginState>;
+      const sessionId = input.sessionId as string;
+      const stored = login.sessions[sessionId] as Readonly<HouseholdDeviceSession>;
       const minted: HouseholdMintedToken = { userId: input.userId, deviceId: clean(input.deviceId, 256), mintedAt: new Date(Math.max(this.#now(), Date.parse(stored.createdAt))).toISOString(), sealed };
       const tokens: Record<string, HouseholdMintedToken> = { ...stored.tokens, [hash]: minted };
       const revoke: PendingTokenRevocation[] = [];
@@ -377,25 +562,35 @@ export class HouseholdLogin {
       while (ordered.length > MAX_TOKENS_PER_SESSION) {
         const [oldHash, old] = ordered.shift() as [string, HouseholdMintedToken];
         delete tokens[oldHash];
-        revoke.push(this.#revocation(oldHash, householdId, 0, old.sealed));
+        revoke.push(this.#revocation(oldHash, householdId, 0, old));
       }
       const next = cloneLogin({ ...login, sessions: { ...login.sessions, [sessionId]: { ...stored, tokens } } });
-      try {
-        await this.#commit(householdId, next, revoke, () => this.#afterEnd(householdId, [], revoke, 'evicted'));
-      } catch (error) {
-        if (!(error instanceof HouseholdLoginError) || error.code !== 'not_saved') throw error;
-        // Recorded in memory only: it is not handed out after all (it would be refused after a restart). It comes out of
-        // memory again, and the caller revokes it.
-        const current = this.#login(householdId);
-        const session = current?.sessions[sessionId];
-        if (current && session?.tokens[hash]) {
-          const { [hash]: _, ...rest } = session.tokens;
-          await this.#store.setHouseholdLogin(householdId, cloneLogin({ ...current, sessions: { ...current.sessions, [sessionId]: { ...session, tokens: rest } } })).catch(() => undefined);
-        }
-        return false;
+      const ended = await this.#endAccess({ householdId, next, revoke, reason: 'evicted' });
+      if (ended.unsaved === undefined) return 'recorded';
+      // Recorded in memory only: it is not handed out after all (it would be refused after a restart). It comes out of
+      // memory again (the store applies it there even when this write fails too), and the caller revokes it.
+      const current = this.#login(householdId);
+      const session = current?.sessions[sessionId];
+      if (current && session?.tokens[hash]) {
+        const { [hash]: _, ...rest } = session.tokens;
+        await this.#store.setHouseholdLogin(householdId, cloneLogin({ ...current, sessions: { ...current.sessions, [sessionId]: { ...session, tokens: rest } } })).catch(() => undefined);
+        this.#index();
       }
-      return true;
+      await this.#report([ended]).catch(() => undefined);
+      return 'changed';
     });
+  }
+
+  /**
+   * Records a token for a live device session now (an attempt begun at once): true when recorded, false when it may not
+   * be handed out (see commitSignIn); throws `sign_in_unavailable` when nothing can be recorded now.
+   */
+  public async recordToken(householdId: string, sessionId: string, input: { token: string; userId: string; deviceId: string; allowed?: () => boolean }): Promise<boolean> {
+    const origin = this.#stored(householdId, sessionId)?.origin;
+    if (origin === undefined) return false;
+    const outcome = await this.commitSignIn(this.begin(householdId, origin), { ...input, sessionId });
+    if (outcome === 'unavailable') throw new HouseholdLoginError('no household sign-in token can be recorded now', 'sign_in_unavailable', 503);
+    return outcome === 'recorded';
   }
 
   /**
@@ -406,6 +601,7 @@ export class HouseholdLogin {
    * queued in memory (and being revoked) but could not be saved.
    */
   public async revokeIssued(householdId: string, token: string): Promise<void> {
+    await this.#ready();
     const hash = tokenHash(token);
     if (!this.#vault.available) throw new HouseholdLoginError('the household sign-in token key is unavailable', 'sign_in_unavailable', 503);
     const sealed = this.#vault.seal(householdId, hash, token);
@@ -415,12 +611,12 @@ export class HouseholdLogin {
       this.#index();
       if (this.#byToken.has(hash)) return;
       // Due only after the first retry wait: the attempt below is the first.
-      const entry = this.#revocation(hash, householdId, this.#revokeFirstMs, sealed);
+      const entry = this.#revocation(hash, householdId, this.#revokeFirstMs, { sealed });
       const list = [...this.#store.getLoginRevocations().filter((other) => other.tokenHash !== hash), entry];
       try {
         await this.#store.setLoginRevocations(list);
       } catch (error) {
-        if (!this.#store.getLoginRevocations().some((other) => other.tokenHash === hash)) throw error;
+        if (!(error instanceof StateNotSavedError)) throw error;
         unsaved = error;
       }
       queued = true;
@@ -432,18 +628,12 @@ export class HouseholdLogin {
     } catch (error) {
       log('household sign-in token revocation failed; retrying', { householdId, attempts: 1, error: errorText(error) }, 'warn');
     }
-    if (confirmed) {
-      await this.#serialized(async () => {
-        const all = this.#store.getLoginRevocations();
-        if (!all.some((entry) => entry.tokenHash === hash)) return;
-        await this.#store.setLoginRevocations(all.filter((entry) => entry.tokenHash !== hash)).catch((error: unknown) => {
-          this.#scheduleFlush();
-          log('household sign-in revocations could not be saved', { error: errorText(error) }, 'warn');
-        });
-      });
-    }
+    if (confirmed) await this.#serialized(() => this.#settle(new Map([[hash, { kind: 'done' }]])));
     this.#scheduleRevocations(confirmed ? 0 : this.#revokeFirstMs);
-    if (unsaved !== undefined) this.#notSaved(unsaved);
+    if (unsaved !== undefined) {
+      this.#scheduleFlush();
+      throw new HouseholdLoginError('queued for revocation, but JellyPass could not save it; it keeps trying', 'not_saved', 503, { saved: false, tokens: 1, revokedAtJellyfin: confirmed ? 1 : 0 });
+    }
   }
 
   /**
@@ -460,26 +650,8 @@ export class HouseholdLogin {
       if (!login || !entry || !stored || !record) return;
       const { [hash]: _, ...tokens } = stored.tokens;
       const next = cloneLogin({ ...login, sessions: { ...login.sessions, [entry.sessionId]: { ...stored, tokens } } });
-      const revoke = [this.#revocation(hash, householdId, this.#signOutDelayMs, record.sealed)];
-      await this.#commit(householdId, next, revoke, () => {
-        this.#closeTokens([hash]);
-        this.#scheduleRevocations(this.#signOutDelayMs);
-      });
+      await this.#report([await this.#endAccess({ householdId, next, revoke: [this.#revocation(hash, householdId, this.#signOutDelayMs, record)], reason: 'profile_sign_out' })]);
     });
-  }
-
-  /**
-   * Registers what closes an open WebSocket or stream authorized by a recorded token; it is called when the token's
-   * session ends or the token is signed out. Returns what unregisters it (call it when the connection closes).
-   */
-  public track(hash: string, close: () => void): () => void {
-    let set = this.#closers.get(hash);
-    if (!set) this.#closers.set(hash, set = new Set());
-    set.add(close);
-    return () => {
-      set?.delete(close);
-      if (set?.size === 0 && this.#closers.get(hash) === set) this.#closers.delete(hash);
-    };
   }
 
   /**
@@ -488,26 +660,35 @@ export class HouseholdLogin {
    * `secrets` are the device secrets the request carries in the carrier it unlocks for: a live session of this household
    * and address among them is replaced by the new one (in the same write, so one live session results), and an unlock
    * that carries one (or the secret of a device a change of the whole household signed out lately) is known: it skips
-   * the wait other clients' failures cause and goes first for hashing.
+   * the wait other clients' failures cause and goes first for hashing, for KNOWN_DEVICE_ATTEMPTS unlocks at most.
    */
   public async unlock(householdId: string, origin: string, input: { password: unknown; carrier: 'cookie' | 'device'; label: string; network: string; signal?: AbortSignal; secrets?: readonly string[] }): Promise<UnlockResult> {
     const started = performance.now();
-    // Taken before anything waits: a change of the whole household meanwhile refuses this unlock.
-    const epoch = this.#login(householdId)?.epoch ?? 0;
+    // Taken before anything waits: anything household-wide that changes meanwhile refuses this unlock (see #authorize).
+    const attempt = this.begin(householdId, origin);
     const presented = this.#presentedDevices(householdId, origin, input.secrets ?? []);
     if (this.#unlocks.attempts(input.network) >= MAX_UNLOCKS_PER_NETWORK) {
       return { status: 'limited', retryAfterSeconds: Math.max(1, Math.ceil(this.#unlocks.resetsIn(input.network) / 1000)) };
     }
     this.#unlocks.increment(input.network);
+    if (attempt.required) {
+      await this.#ready();
+      if (!this.#vault.available) await this.#recheckKey();
+      if (!this.#vault.available) return { status: 'unavailable' };
+    }
     const householdKey = householdId;
     const networkKey = `${input.network}\u0000${householdId}`;
-    const known = presented.known !== undefined && this.#deviceFailures.attempts(presented.known) < KNOWN_DEVICE_FAILURES;
+    // A known secret's head start is counted when an unlock begins, so unlocks in flight at once share one limit.
+    let known = false;
+    if (presented.known !== undefined) {
+      known = this.#deviceAttempts.attempts(presented.known) < KNOWN_DEVICE_ATTEMPTS;
+      if (this.#deviceAttempts.increment(presented.known) >= KNOWN_DEVICE_ATTEMPTS) await this.#forgetKnownDevice(householdId, presented.known);
+    }
     let waited = 0;
     const refuse = async (status: 'invalid_password' | 'not_set_up'): Promise<UnlockResult> => {
       if (status === 'invalid_password') {
         this.#householdFailures.increment(householdKey);
         this.#householdNetworkFailures.increment(networkKey);
-        if (presented.known) await this.#knownDeviceFailed(householdId, presented.known);
       }
       await atLeastSince(started, waited + this.#unlockFailureDelayMs);
       return { status };
@@ -540,13 +721,14 @@ export class HouseholdLogin {
     if (!matches) return refuse('invalid_password');
     if (input.signal?.aborted) return { status: 'busy' };
     this.#householdNetworkFailures.delete(networkKey);
-    if (presented.known) this.#deviceFailures.delete(presented.known);
+    if (presented.known) this.#deviceAttempts.delete(presented.known);
     this.#knownNetworks.add(householdId, input.network);
     const secret = `jpd_${randomBytes(32).toString('base64url')}`;
     return this.#serialized(async (): Promise<UnlockResult> => {
+      const verdict = this.#authorize(attempt, {});
+      if (verdict === 'unavailable') return { status: 'unavailable' };
       const current = this.#login(householdId);
-      // The password was changed, or every device signed out, while this one was checked: it unlocks nothing.
-      if (!current?.password || current.password.hash !== stored.hash || (current.epoch ?? 0) !== epoch) return { status: 'changed' };
+      if (verdict !== 'grant' || !current?.password || current.password.hash !== stored.hash) return { status: 'changed' };
       const now = this.#now();
       const id = randomBytes(16).toString('hex');
       const created: HouseholdDeviceSession = {
@@ -562,30 +744,24 @@ export class HouseholdLogin {
       // Decided now, in the chain: the device's live session on this address, or the one that replaced it meanwhile (another
       // unlock with the same old cookie), is replaced in this write, so one live session results however they race.
       const replaced = this.#replaces(origin, current, presented.hashes);
-      const revoke = this.#revocationsFor(householdId, current, replaced);
       const sessions: Record<string, HouseholdDeviceSession> = Object.fromEntries(Object.entries(current.sessions).filter(([key]) => !replaced.includes(key)));
       sessions[id] = created;
-      const evicted: string[] = [];
+      const ended = [...replaced];
       const byUse = Object.entries(sessions).filter(([key]) => key !== id).sort(([a, left], [b, right]) => this.#used(a, left) - this.#used(b, right));
       while (Object.keys(sessions).length > MAX_SESSIONS_PER_HOUSEHOLD) {
-        const [oldId, old] = byUse.shift() as [string, HouseholdDeviceSession];
+        const [oldId] = byUse.shift() as [string, HouseholdDeviceSession];
         delete sessions[oldId];
-        evicted.push(oldId);
-        for (const [hash, token] of Object.entries(old.tokens)) revoke.push(this.#revocation(hash, householdId, 0, token.sealed));
+        ended.push(oldId);
       }
       const knownDevices = { ...(current.knownDevices ?? {}) };
       if (presented.known) delete knownDevices[presented.known];
       const next = cloneLogin({ ...withKnownDevices(current, knownDevices, now), sessions });
-      try {
-        await this.#commit(householdId, next, revoke, () => {
-          this.#lastSeen.set(id, now);
-          if (replaced.length) this.#afterEnd(householdId, replaced, revoke.filter((entry) => replaced.some((key) => current.sessions[key]?.tokens[entry.tokenHash])), 'replaced');
-          if (evicted.length) this.#afterEnd(householdId, evicted, revoke.filter((entry) => evicted.some((key) => current.sessions[key]?.tokens[entry.tokenHash])), 'evicted');
-        });
-      } catch (error) {
-        // An unlock that is in effect but not saved is still an unlock: after a restart the device is asked again.
+      this.#lastSeen.set(id, now);
+      const outcome = await this.#endAccess({ householdId, next, revoke: this.#revocationsFor(householdId, current, ended), sessions: ended, reason: replaced.length ? 'replaced' : 'evicted' });
+      // An unlock that is in effect but not saved is still an unlock: after a restart the device is asked again.
+      await this.#report([outcome]).catch((error: unknown) => {
         if (!(error instanceof HouseholdLoginError) || error.code !== 'not_saved') throw error;
-      }
+      });
       for (const key of replaced) this.#remember((current.sessions[key] as HouseholdDeviceSession).secretHash, created.secretHash);
       for (const hash of presented.hashes) this.#remember(hash, created.secretHash);
       log('household device unlocked', { householdId, carrier: input.carrier });
@@ -606,7 +782,7 @@ export class HouseholdLogin {
   public endSession(householdId: string, sessionId: string, reason: 'device_sign_out' | 'admin_sign_out' = 'device_sign_out'): Promise<boolean> {
     return this.#serialized(async () => {
       if (!this.#login(householdId)?.sessions[sessionId]) return false;
-      await this.#endSessions(householdId, [sessionId], reason);
+      await this.#report([await this.#endSessions(householdId, [sessionId], reason)]);
       return true;
     });
   }
@@ -626,6 +802,7 @@ export class HouseholdLogin {
       passwordChangedAt: login?.passwordChangedAt ?? null,
       devices,
       revocations: this.revocations(householdId),
+      tokenKey: { available: this.#vault.available, ...(this.#vault.fault ? { fault: this.#vault.fault.kind } : {}) },
     };
   }
 
@@ -635,17 +812,27 @@ export class HouseholdLogin {
     return { pending: entries.length, failed: entries.filter((entry) => entry.failed !== undefined).length };
   }
 
-  /** Whether the token key is there (without it no household sign-in issues a token, and nothing queued can be sent). */
+  /** Whether the token key is usable (without it no household that requires household sign-in issues a token). */
   public get tokenKeyAvailable(): boolean {
     return this.#vault.available;
   }
 
+  /** The token key as the administrator sees it, after looking for a faulted key again (one put back is picked up). */
+  public async tokenKey(): Promise<TokenKeyStatus> {
+    await this.#ready();
+    if (!this.#vault.available) await this.#recheckKey(true);
+    const fault = this.#vault.fault;
+    return { available: this.#vault.available, ...(fault ? { fault: fault.kind, detail: fault.detail } : {}), resettable: fault !== undefined && this.#vault.persistent };
+  }
+
   /** Retries every queued revocation now (after the key was restored, or Jellyfin is back). */
-  public retryRevocations(): Promise<RevocationSummary> {
+  public async retryRevocations(): Promise<RevocationSummary> {
+    await this.#ready();
+    if (!this.#vault.available) await this.#recheckKey(true);
     return this.#serialized(async () => {
       const now = new Date(this.#now()).toISOString();
       const list = this.#store.getLoginRevocations().map((entry) => ({ ...entry, nextAt: now }));
-      if (list.length) await this.#store.setLoginRevocations(list).catch((error: unknown) => this.#notSaved(error));
+      if (list.length) await this.#saveQueue(list);
       this.#scheduleRevocations(0);
       return this.revocations();
     });
@@ -660,10 +847,44 @@ export class HouseholdLogin {
       const all = this.#store.getLoginRevocations();
       const kept = all.filter((entry) => entry.failed === undefined);
       if (kept.length !== all.length) {
-        await this.#store.setLoginRevocations(kept).catch((error: unknown) => this.#notSaved(error));
+        await this.#saveQueue(kept);
         log('household sign-in revocations dismissed by the administrator', { tokens: all.length - kept.length }, 'warn');
       }
       return this.revocations();
+    });
+  }
+
+  /**
+   * The administrator's reset of a token key that is truly lost (docs/household-access.md, "The token key"): every device
+   * session of every household ends; every queued token, sealed under the lost key, is kept refused as `key_lost` and
+   * listed (whose and which Jellyfin device, never the token) for the administrator to sign out at Jellyfin; and a new key
+   * is created (the old file, if any, is moved aside, never deleted). Refused while the key is usable.
+   */
+  public async resetTokenKey(): Promise<{ notRevoked: UnrevokableToken[] }> {
+    await this.#ready();
+    if (!this.#vault.available) await this.#recheckKey(true);
+    return this.#serialized(async () => {
+      if (!this.#vault.fault || !this.#vault.persistent) throw new HouseholdLoginError('the household sign-in token key is not lost', 'token_key_not_lost', 409);
+      const outcomes: AccessEnded[] = [];
+      for (const [householdId, login] of Object.entries(this.#store.getHouseholdLogins())) {
+        const ended = Object.keys(login.sessions);
+        if (!ended.length) continue;
+        outcomes.push(await this.#endAccess({ householdId, next: cloneLogin({ ...login, sessions: {} }), revoke: this.#revocationsFor(householdId, login, ended), sessions: ended, reason: 'key_reset', householdWide: true }));
+      }
+      const lost = this.#store.getLoginRevocations().map((entry): PendingTokenRevocation => {
+        if (entry.sealed === undefined && entry.failed !== 'no_token') return entry;
+        const { sealed: _, failed: __, ...rest } = entry;
+        return { ...rest, failed: 'key_lost' };
+      });
+      await this.#saveQueue(lost);
+      await this.#vault.reset();
+      await this.#store.setLoginKeyId(this.#vault.id as string).catch((error: unknown) => this.#unsavedQuietly(error));
+      const notRevoked = lost.filter((entry) => entry.failed === 'key_lost').map((entry) => ({
+        householdId: entry.householdId, ...(entry.userId ? { userId: entry.userId } : {}), ...(entry.deviceId ? { deviceId: entry.deviceId } : {}), since: entry.since,
+      }));
+      log('household sign-in token key reset: every device session ended', { tokensNotRevoked: notRevoked.length }, 'warn');
+      await this.#report(outcomes.map((outcome) => ({ hashes: [], ...(outcome.unsaved === undefined ? {} : { unsaved: outcome.unsaved }) })));
+      return { notRevoked };
     });
   }
 
@@ -681,13 +902,12 @@ export class HouseholdLogin {
     await this.#serialized(async () => {
       const current = this.#login(householdId) ?? { required: false, sessions: {} };
       const ended = Object.keys(current.sessions);
-      const revoke = this.#revocationsFor(householdId, current, ended);
       const now = this.#now();
       const knownDevices = { ...(current.knownDevices ?? {}) };
       for (const id of ended) knownDevices[(current.sessions[id] as HouseholdDeviceSession).secretHash] = new Date(now + KNOWN_DEVICE_TTL_MS).toISOString();
-      const next = withKnownDevices({ required: current.required, password: hash, passwordChangedAt: new Date(now).toISOString(), sessions: {}, epoch: (current.epoch ?? 0) + 1 }, knownDevices, now);
-      await this.#commit(householdId, cloneLogin(next), revoke, () => this.#afterEnd(householdId, ended, revoke, 'password_changed'));
+      const next = withKnownDevices({ required: current.required, password: hash, passwordChangedAt: new Date(now).toISOString(), sessions: {} }, knownDevices, now);
       log('household password set', { householdId });
+      await this.#report([await this.#endAccess({ householdId, next: cloneLogin(next), revoke: this.#revocationsFor(householdId, current, ended), sessions: ended, reason: 'password_changed', householdWide: true })]);
     });
     return this.view(householdId);
   }
@@ -700,31 +920,30 @@ export class HouseholdLogin {
       if (!current) return;
       if (current.required) throw new HouseholdLoginError('turn "Require household sign-in" off before clearing the household password', 'household_sign_in_required_on', 409);
       const ended = Object.keys(current.sessions);
-      const revoke = this.#revocationsFor(householdId, current, ended);
-      await this.#commit(householdId, undefined, revoke, () => this.#afterEnd(householdId, ended, revoke, 'password_cleared'));
       log('household password cleared', { householdId });
+      await this.#report([await this.#endAccess({ householdId, next: undefined, revoke: this.#revocationsFor(householdId, current, ended), sessions: ended, reason: 'password_cleared', householdWide: true })]);
     });
     return this.view(householdId);
   }
 
   /**
-   * Turns "Require household sign-in" on (refused without a password) or off. Turned off, every token household sign-in
-   * recorded is signed out at Jellyfin (queued for revocation, see revocations): nothing issued while it was on keeps
-   * working once it is off. The device sessions stay, for when it is turned on again.
+   * Turns "Require household sign-in" on (refused without a password, or while the token key is unusable) or off.
+   * Turned on, every connection let in while it was off is closed (none carries what it now needs). Turned off, every
+   * token household sign-in recorded is queued for revocation, so it is refused at once and signed out at Jellyfin:
+   * nothing issued while it was on keeps working once it is off. The device sessions stay, for when it is turned on again.
    */
   public async setRequired(householdId: string, required: boolean): Promise<HouseholdLoginView> {
     this.#requireHousehold(householdId);
+    if (required) await this.#ready();
     await this.#serialized(async () => {
       const current = this.#login(householdId) ?? { required: false, sessions: {} };
       if (required && !current.password) throw new HouseholdLoginError('set a household password before requiring household sign-in', 'household_password_not_set', 409);
       if (current.required === required) return;
+      if (required && !this.#vault.available) throw new HouseholdLoginError('the household sign-in token key is unavailable: restore it, or reset it, first', 'token_key_unavailable', 409);
       const revoke = this.#revocationsFor(householdId, current, Object.keys(current.sessions));
       const sessions = Object.fromEntries(Object.entries(current.sessions).map(([id, session]) => [id, { ...session, tokens: {} }]));
-      await this.#commit(householdId, cloneLogin({ ...current, required, sessions, epoch: (current.epoch ?? 0) + 1 }), revoke, () => {
-        this.#closeTokens(revoke.map((entry) => entry.tokenHash));
-        if (revoke.length) this.#scheduleRevocations(0);
-      });
       log('household sign-in requirement changed', { householdId, required, tokens: revoke.length });
+      await this.#report([await this.#endAccess({ householdId, next: cloneLogin({ ...current, required, sessions }), revoke, reason: required ? 'switch_on' : 'switch_off', householdWide: true })]);
     });
     return this.view(householdId);
   }
@@ -737,69 +956,91 @@ export class HouseholdLogin {
       if (sessionId !== undefined && !current?.sessions[sessionId]) throw new HouseholdLoginError('device not found', 'device_not_found', 404);
       if (!current) return;
       if (sessionId !== undefined) {
-        await this.#endSessions(householdId, [sessionId], 'admin_sign_out');
+        await this.#report([await this.#endSessions(householdId, [sessionId], 'admin_sign_out')]);
         return;
       }
-      // Every device: a new generation too, so an unlock checked before it does not sign a device in after it.
       const ended = Object.keys(current.sessions);
-      const revoke = this.#revocationsFor(householdId, current, ended);
       const now = this.#now();
       const knownDevices = { ...(current.knownDevices ?? {}) };
       for (const id of ended) knownDevices[(current.sessions[id] as HouseholdDeviceSession).secretHash] = new Date(now + KNOWN_DEVICE_TTL_MS).toISOString();
-      const next = withKnownDevices({ ...current, sessions: {}, epoch: (current.epoch ?? 0) + 1 }, knownDevices, now);
-      await this.#commit(householdId, cloneLogin(next), revoke, () => this.#afterEnd(householdId, ended, revoke, 'admin_sign_out_all'));
+      const next = withKnownDevices({ ...current, sessions: {} }, knownDevices, now);
+      await this.#report([await this.#endAccess({ householdId, next: cloneLogin(next), revoke: this.#revocationsFor(householdId, current, ended), sessions: ended, reason: 'admin_sign_out_all', householdWide: true })]);
     });
     return this.view(householdId);
   }
 
   /**
-   * Ends what no longer belongs: sessions that expired or whose address is no longer one of the household's, and tokens
-   * of anyone who is no longer a member. Called after the administrator changes members or addresses, at start, and when
-   * a request finds such a token. A deleted household's entry is removed with it (GrantStore.deleteGroup), which queues
-   * its tokens for revocation itself; this only starts that.
+   * A change made outside household sign-in that may end access: a household deleted (`scope.household`, a change of
+   * the whole household), the address map changed (`scope.addresses`), or members removed (neither). `mutate` makes it (GrantStore applies it in memory before it
+   * writes); then, in the same serialized step, attempts begun before it grant nothing, whatever no longer belongs ends
+   * through #endAccess (a deleted household's tokens were queued by the store in the same write), and every connection no
+   * longer authorized is closed. When its write failed, the change is in effect all the same, its tokens are signed out
+   * at Jellyfin at once, and `not_saved` says what was done.
    */
-  public reconcile(): Promise<void> {
+  public accessChanged<T>(scope: { household?: string; addresses?: boolean }, mutate: () => Promise<T>): Promise<T> {
     return this.#serialized(async () => {
-      for (const [householdId, login] of Object.entries(this.#store.getHouseholdLogins())) {
-        const members = this.#memberIds(householdId);
-        if (!members) continue;
-        const addresses = new Set(this.#addresses(householdId));
-        const endedByAddress = Object.entries(login.sessions).filter(([, session]) => !addresses.has(session.origin)).map(([id]) => id);
-        const endedByTime = Object.entries(login.sessions).filter(([id, session]) => !endedByAddress.includes(id) && !this.#alive(id, session)).map(([id]) => id);
-        if (endedByAddress.length) await this.#endSessions(householdId, endedByAddress, 'address_removed');
-        if (endedByTime.length) await this.#endSessions(householdId, endedByTime, 'expired');
-        const after = this.#login(householdId);
-        if (!after) continue;
-        const revoke: PendingTokenRevocation[] = [];
-        const sessions = Object.fromEntries(Object.entries(after.sessions).map(([id, session]) => {
-          const tokens = Object.fromEntries(Object.entries(session.tokens).filter(([hash, token]) => {
-            if (members.some((memberId) => sameUser(memberId, token.userId))) return true;
-            revoke.push(this.#revocation(hash, householdId, 0, token.sealed));
-            return false;
-          }));
-          return [id, { ...session, tokens }];
-        }));
-        if (!revoke.length) continue;
-        await this.#commit(householdId, cloneLogin({ ...after, sessions }), revoke, () => {
-          this.#closeTokens(revoke.map((entry) => entry.tokenHash));
-          this.#scheduleRevocations(0);
-        });
-        log('household sign-in tokens ended', { householdId, reason: 'member_removed', tokens: revoke.length });
+      const before = new Set(this.#store.queuedTokenHashes());
+      let result: T | undefined;
+      let failure: unknown;
+      let failed = false;
+      try {
+        result = await mutate();
+      } catch (error) {
+        failure = error;
+        failed = true;
       }
-      this.#index();
-      this.#scheduleRevocations(0);
+      if (scope.addresses) this.#addressGeneration += 1;
+      if (scope.household !== undefined) this.#bump(scope.household);
+      const outcomes = await this.#reconcileLocked();
+      const queuedByIt = [...this.#store.queuedTokenHashes()].filter((hash) => !before.has(hash) && !outcomes.some((outcome) => outcome.hashes.includes(hash)));
+      this.#index(true);
+      if (queuedByIt.length) this.#scheduleRevocations(0);
+      if (failed && !(failure instanceof StateNotSavedError)) throw failure;
+      outcomes.push({ hashes: queuedByIt, ...(failed ? { unsaved: failure } : {}) });
+      await this.#report(outcomes);
+      return result as T;
     });
   }
 
-  /** A household was deleted: its tokens were queued for revocation with it (GrantStore.deleteGroup); closes and starts them. */
-  public householdDeleted(householdId: string): void {
-    const hashes = [...this.#byToken].filter(([, entry]) => entry.householdId === householdId).map(([hash]) => hash);
-    this.#index();
-    if (hashes.length) log('household device sessions ended', { householdId, reason: 'household_deleted', tokens: hashes.length });
-    this.#scheduleRevocations(0);
+  /**
+   * Ends what no longer belongs: sessions that expired or whose address is no longer one of the household's, and tokens
+   * of anyone who is no longer a member. Called at start, by the expiry timer, and when a request finds such a token.
+   */
+  public reconcile(): Promise<void> {
+    return this.#serialized(async () => {
+      await this.#report(await this.#reconcileLocked());
+    });
   }
 
   // ---------------------------------------------------------------------------------------------------------------
+
+  async #reconcileLocked(): Promise<AccessEnded[]> {
+    const outcomes: AccessEnded[] = [];
+    for (const [householdId, login] of Object.entries(this.#store.getHouseholdLogins())) {
+      const members = this.#memberIds(householdId);
+      if (!members) continue;
+      const addresses = new Set(this.#addresses(householdId));
+      const endedByAddress = Object.entries(login.sessions).filter(([, session]) => !addresses.has(session.origin)).map(([id]) => id);
+      const endedByTime = Object.entries(login.sessions).filter(([id, session]) => !endedByAddress.includes(id) && !this.#alive(id, session)).map(([id]) => id);
+      if (endedByAddress.length) outcomes.push(await this.#endSessions(householdId, endedByAddress, 'address_removed'));
+      if (endedByTime.length) outcomes.push(await this.#endSessions(householdId, endedByTime, 'expired'));
+      const after = this.#login(householdId);
+      if (!after) continue;
+      const revoke: PendingTokenRevocation[] = [];
+      const sessions = Object.fromEntries(Object.entries(after.sessions).map(([id, session]) => {
+        const tokens = Object.fromEntries(Object.entries(session.tokens).filter(([hash, token]) => {
+          if (members.some((memberId) => sameUser(memberId, token.userId))) return true;
+          revoke.push(this.#revocation(hash, householdId, 0, token));
+          return false;
+        }));
+        return [id, { ...session, tokens }];
+      }));
+      if (revoke.length) outcomes.push(await this.#endAccess({ householdId, next: cloneLogin({ ...after, sessions }), revoke, reason: 'member_removed' }));
+    }
+    this.#index(true);
+    this.#scheduleRevocations(0);
+    return outcomes;
+  }
 
   #login(householdId: string): Readonly<HouseholdLoginState> | undefined {
     const logins = this.#store.getHouseholdLogins();
@@ -815,23 +1056,94 @@ export class HouseholdLogin {
     if (!this.#memberIds(householdId)) throw new HouseholdLoginError('group not found', 'household_not_found', 404);
   }
 
-  /** The secret and token indexes, rebuilt from the store's snapshot whenever it changed. */
-  #index(): void {
+  #bump(householdId: string): void {
+    this.#generations.set(householdId, (this.#generations.get(householdId) ?? 0) + 1);
+  }
+
+  /**
+   * The one decision every unlock and profile sign-in passes before anything is granted, in the serialized step that
+   * records it: `grant` (record it), `pass` (a sign-in on a household that did not and does not require household
+   * sign-in: nothing to record), or why not. Checked against the state now: the household exists, the address is still
+   * one of its own, no change of the whole household or of the address map since the attempt began, the switch as it
+   * was, the device session live on this address, the profile a member and allowed (Kids scope), the token key usable
+   * and room for a token.
+   */
+  #authorize(attempt: Attempt, check: { sessionId?: string | undefined; userId?: string | undefined; allowed?: (() => boolean) | undefined }): 'grant' | Exclude<SignInOutcome, 'recorded'> {
+    const { householdId, origin } = attempt;
+    const members = this.#memberIds(householdId);
+    if (!members || !this.#addresses(householdId).includes(origin)) return 'changed';
+    if ((this.#generations.get(householdId) ?? 0) !== attempt.generation || this.#addressGeneration !== attempt.addressGeneration) return 'changed';
+    const required = this.#login(householdId)?.required === true;
+    if (required !== attempt.required) return 'changed';
+    if (check.userId !== undefined) {
+      if (!members.some((id) => sameUser(id, check.userId as string))) return 'not_member';
+      if (check.allowed && !check.allowed()) return 'not_member';
+      if (!required) return 'pass';
+      const stored = check.sessionId === undefined ? undefined : this.#stored(householdId, check.sessionId);
+      if (!stored || stored.origin !== origin || !this.#alive(check.sessionId as string, stored)) return 'changed';
+      if (this.#store.loginTokenCount() >= MAX_LOGIN_TOKENS - ISSUE_RESERVE) return 'unavailable';
+    }
+    if (required && !this.#vault.available) return 'unavailable';
+    return 'grant';
+  }
+
+  /**
+   * The secret and token indexes, rebuilt from the store's snapshot whenever it changed; then every connection no longer
+   * authorized is closed (#sweep), also when `sweep` asks for it after a change the snapshot does not show.
+   */
+  #index(sweep = false): void {
     const logins = this.#store.getHouseholdLogins();
-    if (logins === this.#indexed) return;
-    this.#indexed = logins;
-    const before = [...this.#byToken.keys()];
-    this.#bySecret.clear();
-    this.#byToken.clear();
-    for (const [householdId, login] of Object.entries(logins)) {
-      for (const [sessionId, session] of Object.entries(login.sessions)) {
-        this.#bySecret.set(session.secretHash, { householdId, sessionId });
-        for (const hash of Object.keys(session.tokens)) this.#byToken.set(hash, { householdId, sessionId });
+    if (logins !== this.#indexed) {
+      this.#indexed = logins;
+      this.#bySecret.clear();
+      this.#byToken.clear();
+      for (const [householdId, login] of Object.entries(logins)) {
+        for (const [sessionId, session] of Object.entries(login.sessions)) {
+          this.#bySecret.set(session.secretHash, { householdId, sessionId });
+          for (const hash of Object.keys(session.tokens)) this.#byToken.set(hash, { householdId, sessionId });
+        }
+      }
+      sweep = true;
+      this.#scheduleMaintenance();
+    }
+    if (sweep) this.#sweep();
+  }
+
+  /**
+   * Closes every connection no longer authorized: its household deleted; one of its tokens queued for revocation; let in
+   * while the switch was off and the switch is on now; let in under the switch with a token no longer recorded for a live
+   * session of its household, or on a session no longer live.
+   */
+  #sweep(): void {
+    const queued = this.#store.queuedTokenHashes();
+    for (const [connection, close] of [...this.#connections]) {
+      if (this.#authorized(connection, queued)) continue;
+      this.#connections.delete(connection);
+      try {
+        close();
+      } catch {
+        // A connection that is already gone.
       }
     }
-    // A token no longer recorded, whatever ended it (a session's end, a member's removal, the household's deletion), has
-    // its connections closed at once.
-    this.#closeTokens(before.filter((hash) => !this.#byToken.has(hash)));
+  }
+
+  #authorized(connection: TrackedConnection, queued: ReadonlySet<string>): boolean {
+    const { householdId } = connection;
+    if (!this.#memberIds(householdId)) return false;
+    if (connection.tokens.some((hash) => queued.has(hash))) return false;
+    const required = this.#login(householdId)?.required === true;
+    if (!connection.required) return !required;
+    if (!required) return true;
+    for (const hash of connection.tokens) {
+      const entry = this.#byToken.get(hash);
+      const stored = entry && entry.householdId === householdId ? this.#stored(householdId, entry.sessionId) : undefined;
+      if (!entry || !stored || !this.#alive(entry.sessionId, stored)) return false;
+    }
+    if (connection.sessionId !== undefined) {
+      const stored = this.#stored(householdId, connection.sessionId);
+      if (!stored || !this.#alive(connection.sessionId, stored)) return false;
+    }
+    return true;
   }
 
   /** What an unlock's device secrets say about it: the live sessions it replaces, and whether it is a known device. */
@@ -886,16 +1198,17 @@ export class HouseholdLogin {
     while (this.#replacedBy.size > MAX_REPLACED) this.#replacedBy.delete(this.#replacedBy.keys().next().value as string);
   }
 
-  /** A known device failed to unlock: after KNOWN_DEVICE_FAILURES it is known no more (a stolen one cannot keep guessing first). */
-  async #knownDeviceFailed(householdId: string, hash: string): Promise<void> {
-    this.#deviceFailures.increment(hash);
-    if (this.#deviceFailures.attempts(hash) < KNOWN_DEVICE_FAILURES) return;
+  /**
+   * A known device used up its unlocks: it is known no more (a stolen one cannot keep guessing first), on disk too. A
+   * failed write leaves it removed in memory and is retried (see #scheduleFlush).
+   */
+  async #forgetKnownDevice(householdId: string, hash: string): Promise<void> {
     await this.#serialized(async () => {
       const current = this.#login(householdId);
       if (!current?.knownDevices?.[hash]) return;
       const { [hash]: _, ...rest } = current.knownDevices;
-      await this.#store.setHouseholdLogin(householdId, cloneLogin(withKnownDevices(current, rest, this.#now()))).catch(() => undefined);
-    }).catch(() => undefined);
+      await this.#store.setHouseholdLogin(householdId, cloneLogin(withKnownDevices(current, rest, this.#now()))).catch((error: unknown) => this.#unsavedQuietly(error));
+    }).catch((error: unknown) => log('household known device could not be forgotten', { error: errorText(error) }, 'warn'));
   }
 
   /** When the session was last used, in memory or as stored. */
@@ -903,11 +1216,13 @@ export class HouseholdLogin {
     return Math.max(this.#lastSeen.get(sessionId) ?? 0, Date.parse(session.lastSeenAt));
   }
 
+  /** When the session ends unless it is used again (never past MAX_SESSION_AGE_MS from its creation). */
+  #expiresAt(sessionId: string, session: Readonly<HouseholdDeviceSession>): number {
+    return Math.min(Date.parse(session.createdAt) + MAX_SESSION_AGE_MS, Math.max(Date.parse(session.expiresAt), this.#used(sessionId, session) + SESSION_IDLE_MS));
+  }
+
   #alive(sessionId: string, session: Readonly<HouseholdDeviceSession>): boolean {
-    const now = this.#now();
-    const created = Date.parse(session.createdAt);
-    if (now >= created + MAX_SESSION_AGE_MS) return false;
-    return now < Math.max(Date.parse(session.expiresAt), this.#used(sessionId, session) + SESSION_IDLE_MS);
+    return this.#now() < this.#expiresAt(sessionId, session);
   }
 
   #touch(sessionId: string): void {
@@ -923,72 +1238,90 @@ export class HouseholdLogin {
     this.#lastSeenWrite.unref();
   }
 
-  /** Writes every session's last use that moved on by LAST_SEEN_WRITE_MS since it was stored. */
+  /** Writes every live session's last use that moved on by LAST_SEEN_WRITE_MS since it was stored (never past its expiry). */
   async #writeLastSeen(): Promise<void> {
     for (const [householdId, login] of Object.entries(this.#store.getHouseholdLogins())) {
       let changed = false;
       const sessions = Object.fromEntries(Object.entries(login.sessions).map(([id, session]) => {
         const seen = this.#lastSeen.get(id);
-        if (seen === undefined || seen - Date.parse(session.lastSeenAt) < LAST_SEEN_WRITE_MS) return [id, session];
+        // An expired session is ended (see #scheduleMaintenance), never revived by a last use written late.
+        if (seen === undefined || seen - Date.parse(session.lastSeenAt) < LAST_SEEN_WRITE_MS || seen >= Date.parse(session.expiresAt)) return [id, session];
         const expires = Math.min(Date.parse(session.createdAt) + MAX_SESSION_AGE_MS, seen + SESSION_IDLE_MS);
-        // Never past its expiry (a session used after its last possible day is no longer alive anyway).
-        const last = Math.min(seen, expires);
-        if (last <= Date.parse(session.lastSeenAt)) return [id, session];
+        if (seen > expires) return [id, session];
         changed = true;
-        return [id, { ...session, lastSeenAt: new Date(last).toISOString(), expiresAt: new Date(expires).toISOString() }];
+        return [id, { ...session, lastSeenAt: new Date(seen).toISOString(), expiresAt: new Date(expires).toISOString() }];
       }));
       if (changed) await this.#store.setHouseholdLogin(householdId, cloneLogin({ ...login, sessions }));
     }
   }
 
-  /** Ends sessions of one household (in the chain): stored without them, their tokens queued for revocation. */
-  async #endSessions(householdId: string, ids: readonly string[], reason: EndReason): Promise<void> {
+  /** Ends sessions of one household (in the chain) through #endAccess. */
+  async #endSessions(householdId: string, ids: readonly string[], reason: EndReason): Promise<AccessEnded> {
     const current = this.#login(householdId);
-    if (!current || !ids.length) return;
-    const revoke = this.#revocationsFor(householdId, current, ids);
+    if (!current || !ids.length) return { hashes: [] };
     const sessions = Object.fromEntries(Object.entries(current.sessions).filter(([id]) => !ids.includes(id)));
-    await this.#commit(householdId, cloneLogin({ ...current, sessions }), revoke, () => this.#afterEnd(householdId, ids, revoke, reason));
+    return this.#endAccess({ householdId, next: cloneLogin({ ...current, sessions }), revoke: this.#revocationsFor(householdId, current, ids), sessions: ids, reason });
   }
 
   /**
-   * Stores a household's new sign-in state with the revocations it queues, then does what follows it (`after`: closes
-   * connections, starts revocations). When the write fails but the change is in effect in memory (GrantStore applies it
-   * first), what follows is done all the same, the write is retried until it succeeds, and `not_saved` is thrown so the
-   * caller is told. A change that is not in effect (refused outright) throws its own error and does nothing.
+   * The one path every change that ends access takes (in the chain): attempts begun before a change of the whole
+   * household grant nothing (its generation); the new state and the tokens it ends, queued for revocation, are written
+   * together (GrantStore applies them in memory first, so they are refused at once even when the write fails); every
+   * connection no longer authorized is closed; the revocation worker is started. A write refused outright (invalid)
+   * throws and changes nothing; a write that failed is returned as `unsaved` for #report.
    */
-  async #commit(householdId: string, value: HouseholdLoginState | undefined, revoke: readonly PendingTokenRevocation[], after?: () => void): Promise<void> {
-    let failure: unknown;
-    let failed = false;
+  async #endAccess(change: AccessEnd): Promise<AccessEnded> {
+    const { householdId, revoke } = change;
+    if (change.householdWide) this.#bump(householdId);
+    let unsaved: unknown;
     try {
-      await this.#store.setHouseholdLogin(householdId, value, { revoke: [...revoke] });
+      await this.#store.setHouseholdLogin(householdId, change.next, { revoke });
     } catch (error) {
-      failure = error;
-      failed = true;
+      if (!(error instanceof StateNotSavedError)) throw error;
+      unsaved = error;
     }
-    if (failed && !this.#inEffect(householdId, value, revoke)) throw failure;
-    this.#index();
-    after?.();
-    if (failed) this.#notSaved(failure);
+    for (const id of change.sessions ?? []) this.#lastSeen.delete(id);
+    this.#index(true);
+    if (change.sessions?.length || revoke.length) log('household device sessions ended', { householdId, reason: change.reason, sessions: change.sessions?.length ?? 0, tokens: revoke.length });
+    if (revoke.length) this.#scheduleRevocations(0);
+    return { hashes: revoke.map((entry) => entry.tokenHash), ...(unsaved === undefined ? {} : { unsaved }) };
   }
 
-  #inEffect(householdId: string, value: HouseholdLoginState | undefined, revoke: readonly PendingTokenRevocation[]): boolean {
-    if (JSON.stringify(this.#login(householdId) ?? null) !== JSON.stringify(value ?? null)) return false;
-    const queued = new Set(this.#store.getLoginRevocations().map((entry) => entry.tokenHash));
-    return revoke.every((entry) => queued.has(entry.tokenHash));
-  }
-
-  /** A change in effect that could not be saved: retried until a write succeeds; the caller is told (throws `not_saved`). */
-  #notSaved(error: unknown): never {
-    log('household sign-in change is in effect but could not be saved; retrying', { error: errorText(error) }, 'warn');
+  /**
+   * Tells the caller what changes that end access did when one of them could not be saved (in the chain): the write is
+   * retried until it succeeds, the tokens they ended are signed out at Jellyfin now (not after the retry wait), and
+   * `not_saved` is thrown with how many were, so nothing is reported done that was neither saved nor confirmed. Returns
+   * quietly when every write was saved.
+   */
+  async #report(outcomes: readonly AccessEnded[]): Promise<void> {
+    const failure = outcomes.find((outcome) => outcome.unsaved !== undefined)?.unsaved;
+    if (failure === undefined) return;
+    log('household sign-in change is in effect but could not be saved; retrying', { error: errorText(failure) }, 'warn');
     this.#scheduleFlush();
-    throw new HouseholdLoginError('the change is in effect, but JellyPass could not save it; it keeps trying', 'not_saved', 503);
+    const hashes = new Set(outcomes.flatMap((outcome) => outcome.hashes));
+    const entries = this.#store.getLoginRevocations().filter((entry) => hashes.has(entry.tokenHash));
+    const results = await this.#attempt(entries);
+    await this.#settle(results);
+    const revoked = [...results.values()].filter((result) => result.kind === 'done').length;
+    throw new HouseholdLoginError(`the change is in effect, but JellyPass could not save it; ${revoked} of ${hashes.size} tokens were signed out at Jellyfin; it keeps trying`, 'not_saved', 503, { saved: false, tokens: hashes.size, revokedAtJellyfin: revoked });
+  }
+
+  /** A write that failed for a change that needs no report: retried; any other failure is thrown. */
+  #unsavedQuietly(error: unknown): void {
+    if (!(error instanceof StateNotSavedError)) throw error;
+    this.#scheduleFlush();
+  }
+
+  /** Replaces the revocation queue (in the chain): a failed write leaves it in memory and is retried. */
+  async #saveQueue(list: PendingTokenRevocation[]): Promise<void> {
+    await this.#store.setLoginRevocations(list).catch((error: unknown) => this.#unsavedQuietly(error));
   }
 
   #scheduleFlush(): void {
-    if (this.#flushTimer || this.#closed || !this.#store.flush) return;
+    if (this.#flushTimer || this.#closed) return;
     this.#flushWait = this.#flushWait ? Math.min(MAX_FLUSH_RETRY_MS, this.#revokeMaxMs, this.#flushWait * 2) : this.#revokeFirstMs;
     this.#flushTimer = setTimeout(() => {
-      void this.#serialized(async () => this.#store.flush?.()).then(() => {
+      void this.#serialized(async () => this.#store.flush()).then(() => {
         this.#flushTimer = undefined;
         this.#flushWait = 0;
         log('household sign-in state saved after an earlier failure', {});
@@ -1002,34 +1335,95 @@ export class HouseholdLogin {
   }
 
   #revocationsFor(householdId: string, login: Readonly<HouseholdLoginState>, ids: readonly string[]): PendingTokenRevocation[] {
-    return ids.flatMap((id) => Object.entries(login.sessions[id]?.tokens ?? {}).map(([hash, token]) => this.#revocation(hash, householdId, 0, token.sealed)));
+    return ids.flatMap((id) => Object.entries(login.sessions[id]?.tokens ?? {}).map(([hash, token]) => this.#revocation(hash, householdId, 0, token)));
   }
 
-  #afterEnd(householdId: string, ids: readonly string[], revoke: readonly PendingTokenRevocation[], reason: EndReason): void {
-    for (const id of ids) this.#lastSeen.delete(id);
-    this.#closeTokens(revoke.map((entry) => entry.tokenHash));
-    if (ids.length) log('household device sessions ended', { householdId, reason, sessions: ids.length, tokens: revoke.length });
-    if (revoke.length) this.#scheduleRevocations(0);
-  }
-
-  #revocation(hash: string, householdId: string, afterMs: number, sealed: string | undefined): PendingTokenRevocation {
+  #revocation(hash: string, householdId: string, afterMs: number, token: { sealed?: string; userId?: string; deviceId?: string }): PendingTokenRevocation {
     const now = this.#now();
-    return { tokenHash: hash, householdId, since: new Date(now).toISOString(), attempts: 0, nextAt: new Date(now + afterMs).toISOString(), ...(sealed ? { sealed } : {}) };
+    return {
+      tokenHash: hash,
+      householdId,
+      since: new Date(now).toISOString(),
+      attempts: 0,
+      nextAt: new Date(now + afterMs).toISOString(),
+      ...(token.sealed ? { sealed: token.sealed } : {}),
+      ...(token.userId ? { userId: token.userId } : {}),
+      ...(token.deviceId ? { deviceId: token.deviceId } : {}),
+    };
   }
 
-  /** Closes every open WebSocket and stream of these tokens. */
-  #closeTokens(hashes: readonly string[]): void {
-    for (const hash of hashes) {
-      const closers = this.#closers.get(hash);
-      this.#closers.delete(hash);
-      for (const close of closers ?? []) {
-        try {
-          close();
-        } catch {
-          // A connection that is already gone.
-        }
+  /**
+   * Expiry and upkeep: a timer set for the next session's expiry (at most #maintenanceMs ahead, so setTimeout's limit
+   * and a clock moved either way are covered), which ends expired sessions through reconcile (closing their connections
+   * and queuing their tokens on an idle gateway too) and looks for a faulted token key again. A restart reconciles at
+   * start the same way.
+   */
+  #scheduleMaintenance(): void {
+    if (this.#closed) return;
+    const now = this.#now();
+    let soonest = Number.POSITIVE_INFINITY;
+    for (const login of Object.values(this.#store.getHouseholdLogins())) {
+      for (const [id, session] of Object.entries(login.sessions)) soonest = Math.min(soonest, this.#expiresAt(id, session));
+    }
+    if (soonest === Number.POSITIVE_INFINITY && this.#vault.available) return;
+    const wait = Math.max(50, Math.min(this.#maintenanceMs, soonest - now + 50));
+    if (this.#maintenanceTimer && this.#maintenanceAt <= Date.now() + wait) return;
+    clearTimeout(this.#maintenanceTimer);
+    this.#maintenanceAt = Date.now() + wait;
+    this.#maintenanceTimer = setTimeout(() => {
+      this.#maintenanceTimer = undefined;
+      void (async () => {
+        if (!this.#vault.available) await this.#recheckKey(true);
+        await this.reconcile().catch((error: unknown) => log('household sign-in expiry could not be saved', { error: errorText(error) }, 'warn'));
+        this.#scheduleMaintenance();
+      })();
+    }, wait);
+    this.#maintenanceTimer.unref();
+  }
+
+  /**
+   * The token key, loaded once against what the state records (see TokenVault.load): its identifier is recorded once a
+   * key is in use. Every path that seals, unseals or needs the key waits for it.
+   */
+  #ready(): Promise<void> {
+    this.#keyLoad ??= this.#loadKey();
+    return this.#keyLoad;
+  }
+
+  async #loadKey(): Promise<void> {
+    this.#keyCheckedAt = Date.now();
+    const expected = this.#store.getLoginKeyId();
+    await this.#vault.load(expected, expected === undefined ? this.#sealedSample() : undefined).catch((error: unknown) => {
+      log('household sign-in token key could not be loaded', { error: errorText(error) }, 'warn');
+    });
+    const id = this.#vault.id;
+    if (id !== undefined && id !== expected && this.#vault.persistent) {
+      await this.#serialized(() => this.#store.setLoginKeyId(id)).catch((error: unknown) => {
+        if (error instanceof StateNotSavedError) this.#scheduleFlush();
+        else log('household sign-in token key identifier could not be recorded', { error: errorText(error) }, 'warn');
+      });
+    }
+    if (this.#vault.available && expected !== undefined) this.#scheduleRevocations(0);
+  }
+
+  /** Looks for a faulted token key again (one put back works at once); throttled unless `now`. */
+  async #recheckKey(now = false): Promise<void> {
+    await this.#ready();
+    if (this.#vault.available || !this.#vault.persistent) return;
+    if (!now && Date.now() - this.#keyCheckedAt < KEY_RECHECK_MS) return;
+    this.#keyLoad = this.#loadKey();
+    await this.#keyLoad;
+  }
+
+  /** A sealed value from the state (a live token's, or a queued one's), to check a key against before any is recorded. */
+  #sealedSample(): SealedSample | undefined {
+    for (const [householdId, login] of Object.entries(this.#store.getHouseholdLogins())) {
+      for (const session of Object.values(login.sessions)) {
+        for (const [hash, token] of Object.entries(session.tokens)) return { householdId, hash, sealed: token.sealed };
       }
     }
+    const queued = this.#store.getLoginRevocations().find((entry) => entry.sealed !== undefined);
+    return queued ? { householdId: queued.householdId, hash: queued.tokenHash, sealed: queued.sealed as string } : undefined;
   }
 
   #scheduleRevocations(afterMs: number): void {
@@ -1039,60 +1433,16 @@ export class HouseholdLogin {
     this.#revokeTimer.unref();
   }
 
-  /**
-   * Signs every due token out at Jellyfin, exactly by its own value, unsealed for that call only. Done only when
-   * Jellyfin confirms it (signed out, or did not know it) and, when it can be asked, no longer accepts it. One that
-   * cannot be unsealed (no key, another key) or sent is kept, marked failed for the administrator, and retried; nothing
-   * is ever deleted at Jellyfin by DeviceId, which other sessions may share.
-   */
+  /** The revocation worker: every due token signed out at Jellyfin (see #attempt), the outcomes then saved (#settle). */
   async #revokeDue(): Promise<void> {
     if (this.#revoking || this.#closed) return;
     this.#revoking = true;
     try {
+      await this.#ready();
+      if (!this.#vault.available) await this.#recheckKey();
       const now = this.#now();
-      const due = this.#store.getLoginRevocations().filter((entry) => Date.parse(entry.nextAt) <= now);
-      const outcomes = new Map<string, { kind: 'done' } | { kind: 'retry'; failed?: PendingTokenRevocation['failed'] }>();
-      for (const entry of due) {
-        const giveUp = now - Date.parse(entry.since) >= this.#revokeGiveUpMs;
-        const token = entry.sealed ? this.#vault.unseal(entry.householdId, entry.tokenHash, entry.sealed) : undefined;
-        if (token === undefined) {
-          const failed = entry.sealed ? 'key_unavailable' : 'no_token';
-          if (entry.failed !== failed) log('household sign-in token could not be revoked at Jellyfin', { householdId: entry.householdId, reason: failed }, 'warn');
-          outcomes.set(entry.tokenHash, { kind: 'retry', failed });
-          continue;
-        }
-        try {
-          // Jellyfin has been seen to say it signed a token out and keep accepting it: check, and try again if so.
-          if (await this.#jellyfin.logout(token) && await this.#jellyfin.tokenWorks?.(token)) throw new Error('Jellyfin still accepts the token it signed out');
-          outcomes.set(entry.tokenHash, { kind: 'done' });
-        } catch (error) {
-          outcomes.set(entry.tokenHash, { kind: 'retry', ...(giveUp ? { failed: 'gave_up' as const } : {}) });
-          log(giveUp ? 'household sign-in token revocation keeps failing' : 'household sign-in token revocation failed; retrying', {
-            householdId: entry.householdId,
-            attempts: entry.attempts + 1,
-            error: errorText(error),
-          }, 'warn');
-        }
-      }
-      if (outcomes.size) {
-        await this.#serialized(async () => {
-          const later = this.#now();
-          const next = this.#store.getLoginRevocations().flatMap((entry): PendingTokenRevocation[] => {
-            const outcome = outcomes.get(entry.tokenHash);
-            if (!outcome) return [entry];
-            if (outcome.kind === 'done') return [];
-            const wait = Math.min(this.#revokeMaxMs, this.#revokeFirstMs * 2 ** Math.min(entry.attempts, 20));
-            const { failed: _, ...rest } = entry;
-            return [{ ...rest, attempts: entry.attempts + 1, nextAt: new Date(later + wait).toISOString(), ...(outcome.failed ? { failed: outcome.failed } : {}) }];
-          });
-          try {
-            await this.#store.setLoginRevocations(next);
-          } catch (error) {
-            this.#scheduleFlush();
-            throw error;
-          }
-        });
-      }
+      const outcomes = await this.#attempt(this.#store.getLoginRevocations().filter((entry) => Date.parse(entry.nextAt) <= now));
+      if (outcomes.size) await this.#serialized(() => this.#settle(outcomes));
     } catch (error) {
       log('household sign-in revocations could not be saved', { error: errorText(error) }, 'warn');
     } finally {
@@ -1105,17 +1455,66 @@ export class HouseholdLogin {
     }
   }
 
+  /**
+   * Signs these queued tokens out at Jellyfin, each exactly by its own value, unsealed for that call only. Done only when
+   * Jellyfin confirms it (signed out, or did not know it) and, when it can be asked, no longer accepts it. One that
+   * cannot be unsealed (no key, another key, a value moved from another entry) or sent is kept, marked failed for the
+   * administrator, and retried; nothing is ever deleted at Jellyfin by DeviceId, which other sessions may share.
+   */
+  async #attempt(entries: readonly PendingTokenRevocation[]): Promise<Map<string, RevokeOutcome>> {
+    const now = this.#now();
+    const outcomes = new Map<string, RevokeOutcome>();
+    for (const entry of entries) {
+      const giveUp = now - Date.parse(entry.since) >= this.#revokeGiveUpMs;
+      const token = entry.sealed ? this.#vault.unseal(entry.householdId, entry.tokenHash, entry.sealed) : undefined;
+      if (token === undefined) {
+        const failed = entry.failed === 'key_lost' ? 'key_lost' : entry.sealed ? 'key_unavailable' : 'no_token';
+        if (entry.failed !== failed) log('household sign-in token could not be revoked at Jellyfin', { householdId: entry.householdId, reason: failed }, 'warn');
+        outcomes.set(entry.tokenHash, { kind: 'retry', failed });
+        continue;
+      }
+      try {
+        // Jellyfin has been seen to say it signed a token out and keep accepting it: check, and try again if so.
+        if (await this.#jellyfin.logout(token) && await this.#jellyfin.tokenWorks?.(token)) throw new Error('Jellyfin still accepts the token it signed out');
+        outcomes.set(entry.tokenHash, { kind: 'done' });
+      } catch (error) {
+        outcomes.set(entry.tokenHash, { kind: 'retry', ...(giveUp ? { failed: 'gave_up' as const } : {}) });
+        log(giveUp ? 'household sign-in token revocation keeps failing' : 'household sign-in token revocation failed; retrying', {
+          householdId: entry.householdId,
+          attempts: entry.attempts + 1,
+          error: errorText(error),
+        }, 'warn');
+      }
+    }
+    return outcomes;
+  }
+
+  /** Saves revocation outcomes (in the chain): confirmed ones leave the queue (and so stop being refused), others wait longer. */
+  async #settle(outcomes: ReadonlyMap<string, RevokeOutcome>): Promise<void> {
+    if (!outcomes.size) return;
+    const later = this.#now();
+    const all = this.#store.getLoginRevocations();
+    if (!all.some((entry) => outcomes.has(entry.tokenHash))) return;
+    const next = all.flatMap((entry): PendingTokenRevocation[] => {
+      const outcome = outcomes.get(entry.tokenHash);
+      if (!outcome) return [entry];
+      if (outcome.kind === 'done') return [];
+      const wait = Math.min(this.#revokeMaxMs, this.#revokeFirstMs * 2 ** Math.min(entry.attempts, 20));
+      const { failed: _, ...rest } = entry;
+      return [{ ...rest, attempts: entry.attempts + 1, nextAt: new Date(later + wait).toISOString(), ...(outcome.failed ? { failed: outcome.failed } : {}) }];
+    });
+    await this.#saveQueue(next);
+  }
+
   #view(id: string, session: Readonly<HouseholdDeviceSession>): DeviceView {
-    const used = this.#used(id, session);
-    const expires = Math.min(Date.parse(session.createdAt) + MAX_SESSION_AGE_MS, Math.max(Date.parse(session.expiresAt), used + SESSION_IDLE_MS));
     return {
       id,
       label: session.label,
       carrier: session.carrier,
       origin: session.origin,
       createdAt: session.createdAt,
-      lastSeenAt: new Date(used).toISOString(),
-      expiresAt: new Date(expires).toISOString(),
+      lastSeenAt: new Date(this.#used(id, session)).toISOString(),
+      expiresAt: new Date(this.#expiresAt(id, session)).toISOString(),
       profiles: Object.keys(session.tokens).length,
     };
   }

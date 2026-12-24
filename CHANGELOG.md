@@ -30,8 +30,12 @@ on. 4.10.0 and older refuse a schema 10 state file and leave it unchanged.
 JellyPass also creates `household-login.key` next to the state file (mode
 `0600`): the key that seals the tokens household sign-in records, so it can sign
 exactly them out at Jellyfin after a restart. Back it up with the state file and
-restore both together. To roll back: turn household sign-in off for every
-household (which signs its tokens out at Jellyfin), wait until
+restore both together. The state file records the key's identifier: JellyPass
+never creates or uses another key while sealed tokens exist, reports a missing
+or different key, and recovers when the original is put back; a truly lost key
+is replaced only by `POST /v1/household-login/token-key/reset`. To roll back: turn household sign-in off for every
+household (which signs its tokens out at Jellyfin; the household address keeps
+refusing them until Jellyfin confirms), wait until
 `GET /v1/household-login` (or the admin site) shows no pending revocations,
 then stop JellyPass and restore the backup the upgrade wrote (the latest
 `.v9.bak`, or `.v8.bak`/`.v7.bak` if you upgraded from that schema) to the state
@@ -81,6 +85,16 @@ update.
   Changing or resetting the password signs out every device of the household,
   and so does removing the household. Removing a member ends that member's
   tokens. Removing an address ends the device sessions that were unlocked on it.
+  Every one of these changes, and session expiry (on a timer, with no request
+  needed), goes through one path: refused at once, open connections closed,
+  revocation queued in the same write, and a failed write retried. A token
+  queued for revocation stays refused on the household address, switch on or
+  off, until Jellyfin confirms it. Every unlock and profile sign-in passes one
+  final check, made in the same write that grants it.
+- `POST /v1/household-login/token-key/reset` (body
+  `{"endAllDeviceSessions": true}`) for a token key that is truly lost: ends
+  every device session, lists the logins it could not revoke, and creates a new
+  key.
 
 ### Known limits
 
@@ -91,11 +105,13 @@ update.
   directory, or a backup of it) can unseal the tokens of devices signed in
   through household sign-in now. Keep the data directory as private as
   Jellyfin's own.
-- If the state file cannot be written when devices are signed out, they are
-  signed out in memory at once and their tokens revoked at Jellyfin, the admin
-  API answers `503` (`not_saved`) and JellyPass keeps retrying the write. If
-  the disk never recovers before JellyPass stops, those device sessions come
-  back after a restart (their tokens no longer work at Jellyfin).
+- If the state file cannot be written when access ends (devices signed out, a
+  member removed, a household deleted, an address changed), it ends in memory
+  at once, the tokens are signed out at Jellyfin before the answer, the admin
+  API answers `503` (`not_saved`, with how many tokens Jellyfin confirmed) and
+  JellyPass keeps retrying the write. Only if the disk stays unwritable, Jellyfin
+  cannot be reached, and JellyPass then stops, does the last saved state (those
+  device sessions and their tokens) come back after a restart.
 - An attacker with on the order of a thousand or more networks can keep new
   devices on new networks waiting to unlock while the attack lasts. Devices
   already signed in, and known devices, are not affected.

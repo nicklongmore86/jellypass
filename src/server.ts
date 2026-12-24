@@ -171,11 +171,11 @@ export function makeServers(
   const householdLogin = options?.householdGateway && options.householdLogin
     ? new HouseholdLogin({ ...options.householdLogin, memberIds: (householdId) => service.getHouseholdMemberIds(householdId), addresses: addressesOf })
     : undefined;
-  const reconcileLogins = async () => {
-    await householdLogin?.reconcile().catch((error: unknown) => {
-      console.error(JSON.stringify({ level: 'error', message: 'household sign-in could not be reconciled', error: error instanceof Error ? loggedMessage(error.message) : 'unknown error' }));
-    });
-  };
+  // Every admin change that may end household sign-in access (a member removed, a household deleted, an address
+  // changed) is made through household sign-in's one path for it (HouseholdLogin.accessChanged): attempts begun before it
+  // grant nothing, what no longer belongs ends at once, its connections close, its tokens are revoked; a write that failed
+  // is answered 503 not_saved with what was done all the same.
+  const endsAccess = <T>(scope: { household?: string; addresses?: boolean }, mutate: () => Promise<T>): Promise<T> => (householdLogin ? householdLogin.accessChanged(scope, mutate) : mutate());
   const householdGateway = options?.householdGateway
     ? new HouseholdGateway({
         ...gatewayOptions,
@@ -535,19 +535,17 @@ export function makeServers(
           if (Object.keys(body).some((key) => key !== 'origin' && key !== 'aliases')) throw new Error('body must contain only origin and aliases');
           const groupId = validId(segments[2], 'groupId').toLowerCase();
           const entry = normalizeEntry(body as { origin: unknown; aliases?: unknown });
-          await writeAddresses(async () => {
+          // A device session works only on the address it unlocked on: one no longer the household's ends.
+          await endsAccess({ addresses: true }, () => writeAddresses(async () => {
             addresses().with(groupId, entry);
             await service.setHouseholdAddresses(groupId, entry);
-          });
-          // A device session works only on the address it unlocked on: one no longer the household's ends.
-          await reconcileLogins();
+          }));
           return json(response, 200, { status: 'saved', ...householdAddresses(groupId) });
         }
         if (request.method === 'DELETE') {
           requireJsonIfBody(request);
           const groupId = validId(segments[2], 'groupId').toLowerCase();
-          await writeAddresses(() => service.setHouseholdAddresses(groupId, undefined));
-          await reconcileLogins();
+          await endsAccess({ addresses: true }, () => writeAddresses(() => service.setHouseholdAddresses(groupId, undefined)));
           return json(response, 200, { status: 'deleted', ...householdAddresses(groupId) });
         }
       }
@@ -579,9 +577,8 @@ export function makeServers(
         requireJsonIfBody(request);
         const userId = validId(segments[2], 'userId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewForgetPerson(userId) });
-        const forgotten = await service.forgetPerson(userId, titlesChoice(url));
         // Their tokens issued through household sign-in end with their memberships.
-        await reconcileLogins();
+        const forgotten = await endsAccess({}, () => service.forgetPerson(userId, titlesChoice(url)));
         return json(response, 200, { status: 'forgotten', result: forgotten });
       }
       if (request.method === 'GET' && url.pathname === '/v1/requests/recent') {
@@ -660,22 +657,21 @@ export function makeServers(
       }
       if (request.method === 'PUT' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'groups') {
         const body = recordBody(await readJson(request));
-        const group = await service.upsertGroup({
+        const input = {
           id: validId(segments[2], 'groupId'),
           name: nonEmptyString(body.name, 'name'),
           userIds: stringArray(body.userIds, 'userIds').map((id) => validId(id, 'userId')),
-        });
+        };
         // A member removed loses every token household sign-in issued them.
-        await reconcileLogins();
+        const group = await endsAccess({}, () => service.upsertGroup(input));
         return json(response, 200, { status: 'saved', group });
       }
       if (request.method === 'DELETE' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'groups') {
         requireJsonIfBody(request);
         const groupId = validId(segments[2], 'groupId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewDeleteGroup(groupId) });
-        const result = await service.deleteGroup(groupId, titlesChoice(url));
-        // Its device sessions went with it; their tokens were queued for revocation in the same write.
-        householdLogin?.householdDeleted(groupId.toLowerCase());
+        // Its device sessions go with it; their tokens are queued for revocation in the same write.
+        const result = await endsAccess({ household: groupId.toLowerCase() }, () => service.deleteGroup(groupId, titlesChoice(url)));
         return json(response, 200, { status: 'deleted', result });
       }
       return json(response, 404, { error: 'not_found' });
@@ -807,7 +803,7 @@ async function householdLoginRoute(request: IncomingMessage, response: ServerRes
     }
   } catch (error) {
     if (!(error instanceof HouseholdLoginError)) throw error;
-    json(response, error.status, { error: error.message, code: error.code });
+    json(response, error.status, { error: error.message, code: error.code, ...(error.details ?? {}) });
   }
   return true;
 }
@@ -822,7 +818,8 @@ async function householdLoginRoute(request: IncomingMessage, response: ServerRes
 async function householdLoginServerRoute(request: IncomingMessage, response: ServerResponse, segments: string[], login: HouseholdLogin | undefined): Promise<boolean> {
   const rest = segments.slice(2).join('/');
   const method = request.method ?? 'GET';
-  const known = (rest === '' && method === 'GET') || (rest === 'revocations/retry' && method === 'POST') || (rest === 'revocations/failed' && method === 'DELETE');
+  const known = (rest === '' && method === 'GET') || (rest === 'revocations/retry' && method === 'POST') || (rest === 'revocations/failed' && method === 'DELETE')
+    || (rest === 'token-key/reset' && method === 'POST');
   if (!known) return false;
   if (!login) {
     json(response, 404, { error: 'household_login_not_configured' });
@@ -830,7 +827,14 @@ async function householdLoginServerRoute(request: IncomingMessage, response: Ser
   }
   try {
     if (rest === '') {
-      json(response, 200, { tokenKeyAvailable: login.tokenKeyAvailable, revocations: login.revocations() });
+      const tokenKey = await login.tokenKey();
+      json(response, 200, { tokenKeyAvailable: tokenKey.available, tokenKey, revocations: login.revocations() });
+    } else if (rest === 'token-key/reset') {
+      // Only on purpose: the body must say so, as the documentation gives it.
+      const body = recordBody(await readJson(request));
+      if (Object.keys(body).length !== 1 || body.endAllDeviceSessions !== true) throw new Error('body must contain only endAllDeviceSessions: true');
+      const reset = await login.resetTokenKey();
+      json(response, 200, { status: 'reset', ...reset, tokenKey: await login.tokenKey(), revocations: login.revocations() });
     } else if (rest === 'revocations/retry') {
       requireJsonIfBody(request);
       json(response, 200, { status: 'retrying', revocations: await login.retryRevocations() });
@@ -840,7 +844,7 @@ async function householdLoginServerRoute(request: IncomingMessage, response: Ser
     }
   } catch (error) {
     if (!(error instanceof HouseholdLoginError)) throw error;
-    json(response, error.status, { error: error.message, code: error.code });
+    json(response, error.status, { error: error.message, code: error.code, ...(error.details ?? {}) });
   }
   return true;
 }
@@ -1130,6 +1134,7 @@ function answerError(response: ServerResponse, error: unknown): void {
   if (error instanceof ConflictError) return json(response, 409, { ...error.details, error: error.message, code: error.code });
   if (error instanceof VersionConfirmationError) return json(response, 409, { error: error.message });
   if (error instanceof HouseholdAddressError) return json(response, error.code === 'address_conflict' ? 409 : 400, { error: error.message, code: error.code });
+  if (error instanceof HouseholdLoginError) return json(response, error.status, { error: error.message, code: error.code, ...(error.details ?? {}) });
   const message = error instanceof Error ? error.message : 'unknown error';
   console.error(JSON.stringify({ level: 'error', message: loggedMessage(message) }));
   const status = message.includes('not found') ? 404 : isClientError(message) ? 400 : 502;

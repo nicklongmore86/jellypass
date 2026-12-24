@@ -108,6 +108,14 @@ export class KidsAdmin {
    *   (for the app's refusals) leave out the administrators last known, while a lookup is started if the last is old.
    * Never throws.
    */
+  /**
+   * What a household's Kids mode is now, as an identity that changes whenever it does (the store's frozen entry): household
+   * sign-in checks it did not change between reading a sign-in's scope and handing its token out.
+   */
+  public revision(householdId: string): unknown {
+    return this.#store.getHouseholdKids(householdId);
+  }
+
   public async scope(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): Promise<KidsScope> {
     const kids = this.#store.getHouseholdKids(householdId);
     if (!kids?.enabled) return kidsScope(memberIds, kids, deviceIds, []);

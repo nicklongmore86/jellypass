@@ -4,7 +4,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { HouseholdAddressEntry } from './household-addresses.js';
-import { MAX_SESSION_AGE_MS, MAX_SESSIONS_PER_HOUSEHOLD, MAX_TOKENS_PER_SESSION, scryptWithinBounds } from './household-login.js';
+import { MAX_SESSION_AGE_MS, MAX_SESSIONS_PER_HOUSEHOLD, MAX_TOKENS_PER_SESSION, SESSION_IDLE_MS, scryptWithinBounds } from './household-login.js';
+import { StateNotSavedError } from './state-not-saved.js';
 import { SEALED_PATTERN } from './token-vault.js';
 import { normalizeOriginCountries, validOriginFilters } from './origin-filter.js';
 import { forgetPersonIn, itemsOnlyFor, peopleIn, type ForgetPerson, type PersonRecords } from './person-records.js';
@@ -74,12 +75,12 @@ export interface HiddenTitle {
   hiddenAt: string;
 }
 /**
- * Past this many tokens queued for revocation at Jellyfin, household sign-in issues no new token (see
- * household-login.ts); what is queued is never dropped to make room. A state file may hold up to
- * MAX_STORED_LOGIN_REVOCATIONS (every live token of every household could be queued at once).
+ * The most tokens household sign-in keeps at once, recorded live and queued for revocation together: a change that ends
+ * access only moves tokens from one to the other, so the queue can never outgrow it (a deleted household's tokens always
+ * fit), and nothing queued is ever dropped to make room. Household sign-in issues no new token near it (see
+ * household-login.ts). The loader and every writer refuse a state past it.
  */
-export const MAX_LOGIN_REVOCATIONS = 10_000;
-const MAX_STORED_LOGIN_REVOCATIONS = 1_000_000;
+export const MAX_LOGIN_TOKENS = 10_000;
 /** The most deferred webhooks remembered (see GrantStore.deferWebhook); beyond it the oldest are left to the backfill. */
 export const MAX_DEFERRED_REQUESTS = 1000;
 
@@ -112,6 +113,8 @@ export class GrantStore {
   #originSnapshot: Readonly<Record<string, readonly string[]>> | undefined;
   /** See getHouseholdLogins; dropped whenever the map changes. */
   #loginsSnapshot: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined;
+  /** See queuedTokenHashes; dropped whenever the revocation queue changes. */
+  #queuedSnapshot: ReadonlySet<string> | undefined;
 
   /**
    * `limitHouseholds` (set when the household app is enabled) refuses new groups beyond {@link MAX_HOUSEHOLDS}.
@@ -167,6 +170,7 @@ export class GrantStore {
     this.#kidsSnapshot = undefined;
     this.#originSnapshot = undefined;
     this.#loginsSnapshot = undefined;
+    this.#queuedSnapshot = undefined;
     this.#durableIntents = new Set(Object.keys(this.#state.appRequestIntents ?? {}));
     // Written only by unreleased builds of "Get this" that counted quotas; dropped with the next write.
     delete (this.#state as { appQuotaLedger?: unknown }).appQuotaLedger;
@@ -419,11 +423,11 @@ export class GrantStore {
     const revoke = options.revoke ?? [];
     if (!validLoginRevocations(revoke)) throw new Error('invalid household sign-in revocations');
     const queued = this.#mergedRevocations(revoke);
-    if (!validLoginRevocations(queued) || loginTokensConflict(merged, queued)) throw new Error('invalid household sign-in revocations');
+    if (!validLoginRevocations(queued) || loginStateProblem(merged, queued)) throw new Error('invalid household sign-in revocations');
     // In the same write as the change that ended them, so a token is never forgotten without being queued for revocation.
     // Applied in memory first: when the write fails, the change is still in effect, and the next write that succeeds
     // (see flush) saves it.
-    if (revoke.length) this.#state.householdLoginRevocations = queued;
+    if (revoke.length) this.#setQueue(queued);
     this.#setLogin(groupId, value === undefined ? undefined : clone(value));
     await this.#save();
   }
@@ -442,13 +446,45 @@ export class GrantStore {
     return clone(this.#state.householdLoginRevocations ?? []);
   }
 
+  /**
+   * The hashes of the tokens queued for revocation, the same set until the queue changes: the household gateway refuses
+   * each of them on every request, whatever the household's sign-in, until Jellyfin confirmed it signed out.
+   */
+  public queuedTokenHashes(): ReadonlySet<string> {
+    this.#queuedSnapshot ??= new Set((this.#state.householdLoginRevocations ?? []).map((entry) => entry.tokenHash));
+    return this.#queuedSnapshot;
+  }
+
+  /** How many tokens household sign-in keeps now, recorded live and queued (see MAX_LOGIN_TOKENS). */
+  public loginTokenCount(): number {
+    return loginTokenTotal(this.#state.householdLogins, this.#state.householdLoginRevocations);
+  }
+
   /** Replaces the tokens still to be revoked at Jellyfin; an empty list removes the field. */
   public async setLoginRevocations(list: PendingTokenRevocation[]): Promise<void> {
     this.#assertOpen();
-    if (!validLoginRevocations(list) || loginTokensConflict(this.#state.householdLogins, list)) throw new Error('invalid household sign-in revocations');
-    if (list.length) this.#state.householdLoginRevocations = clone(list);
-    else delete this.#state.householdLoginRevocations;
+    if (!validLoginRevocations(list) || loginStateProblem(this.#state.householdLogins, list)) throw new Error('invalid household sign-in revocations');
+    this.#setQueue(clone(list));
     await this.#save();
+  }
+
+  /** The token key's identifier (see token-vault.ts), recorded with the first sealed token; undefined before. */
+  public getLoginKeyId(): string | undefined {
+    return this.#state.householdLoginKeyId;
+  }
+
+  /** Records the token key's identifier (a new key, after the administrator reset a lost one). */
+  public async setLoginKeyId(id: string): Promise<void> {
+    this.#assertOpen();
+    if (!KEY_ID.test(id)) throw new Error('invalid household sign-in key identifier');
+    this.#state.householdLoginKeyId = id;
+    await this.#save();
+  }
+
+  #setQueue(list: PendingTokenRevocation[]): void {
+    if (list.length) this.#state.householdLoginRevocations = list;
+    else delete this.#state.householdLoginRevocations;
+    this.#queuedSnapshot = undefined;
   }
 
   /** The revocation queue with these appended (a token queued again keeps one entry, the new one); none is dropped. */
@@ -471,10 +507,11 @@ export class GrantStore {
     const login = own(this.#state.householdLogins, groupId);
     if (!login) return;
     const now = new Date().toISOString();
+    // Every live token moves to the queue: the total stays within MAX_LOGIN_TOKENS, so this always fits and always loads.
     const queued = this.#mergedRevocations(Object.values(login.sessions).flatMap((session) => Object.entries(session.tokens).map(([tokenHash, token]) => ({
-      tokenHash, householdId: groupId, since: now, attempts: 0, nextAt: now, sealed: token.sealed,
+      tokenHash, householdId: groupId, since: now, attempts: 0, nextAt: now, sealed: token.sealed, userId: token.userId, ...(token.deviceId ? { deviceId: token.deviceId } : {}),
     }))));
-    if (queued.length) this.#state.householdLoginRevocations = queued;
+    this.#setQueue(queued);
     this.#setLogin(groupId, undefined);
   }
 
@@ -1859,7 +1896,8 @@ export class GrantStore {
       this.#durableIntents = new Set(intents);
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => undefined);
-      throw error;
+      // The change it was saving is applied in memory already, and in effect (see StateNotSavedError).
+      throw new StateNotSavedError(error);
     }
   }
 }
@@ -1976,11 +2014,10 @@ export function validHouseholdLogins(value: unknown): boolean {
   const tokens = new Set<string>();
   const once = (seen: Set<string>, key: string) => !seen.has(key) && Boolean(seen.add(key));
   return Object.entries(value).every(([groupId, login]) => /^[a-z0-9_-]{1,128}$/.test(groupId) && record(login)
-    && Object.keys(login).every((key) => ['required', 'password', 'passwordChangedAt', 'sessions', 'epoch', 'knownDevices'].includes(key))
+    && Object.keys(login).every((key) => ['required', 'password', 'passwordChangedAt', 'sessions', 'knownDevices'].includes(key))
     && typeof login.required === 'boolean'
     && (login.password === undefined ? !login.required : validPasswordHash(login.password))
     && (login.passwordChangedAt === undefined || instant(login.passwordChangedAt))
-    && (login.epoch === undefined || (Number.isSafeInteger(login.epoch) && (login.epoch as number) >= 0))
     && (login.knownDevices === undefined || (record(login.knownDevices) && Object.keys(login.knownDevices).length <= MAX_SESSIONS_PER_HOUSEHOLD
       && Object.entries(login.knownDevices).every(([hash, until]) => HEX_HASH.test(hash) && instant(until))))
     && record(login.sessions) && Object.keys(login.sessions).length <= MAX_SESSIONS_PER_HOUSEHOLD
@@ -1991,6 +2028,9 @@ export function validHouseholdLogins(value: unknown): boolean {
       && text(session.label, 120) && typeof session.origin === 'string' && /^https?:\/\/[^/\s]+$/.test(session.origin)
       && instant(session.createdAt) && instant(session.lastSeenAt) && instant(session.expiresAt)
       && Date.parse(session.createdAt as string) <= Date.parse(session.lastSeenAt as string)
+      // Never used after it expired, and never living longer from its last use than an idle session does.
+      && Date.parse(session.lastSeenAt as string) <= Date.parse(session.expiresAt as string)
+      && Date.parse(session.expiresAt as string) <= Date.parse(session.lastSeenAt as string) + SESSION_IDLE_MS
       && Date.parse(session.createdAt as string) < Date.parse(session.expiresAt as string)
       && Date.parse(session.expiresAt as string) <= Date.parse(session.createdAt as string) + MAX_SESSION_AGE_MS
       && record(session.tokens) && Object.keys(session.tokens).length <= MAX_TOKENS_PER_SESSION
@@ -2022,26 +2062,42 @@ function validPasswordHash(value: unknown): boolean {
 export function validLoginRevocations(value: unknown): boolean {
   const instant = (entry: unknown) => typeof entry === 'string' && ISO_INSTANT.test(entry) && Number.isFinite(Date.parse(entry));
   const seen = new Set<string>();
-  return Array.isArray(value) && value.length <= MAX_STORED_LOGIN_REVOCATIONS && value.every((item) => {
+  return Array.isArray(value) && value.length <= MAX_LOGIN_TOKENS && value.every((item) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
     const entry = item as Record<string, unknown>;
     if (!HEX_HASH.test(entry.tokenHash as string) || seen.has(entry.tokenHash as string)) return false;
     seen.add(entry.tokenHash as string);
-    return Object.keys(entry).every((key) => ['tokenHash', 'householdId', 'since', 'attempts', 'nextAt', 'sealed', 'failed'].includes(key))
+    return Object.keys(entry).every((key) => ['tokenHash', 'householdId', 'since', 'attempts', 'nextAt', 'sealed', 'failed', 'userId', 'deviceId'].includes(key))
       && typeof entry.householdId === 'string' && /^[a-z0-9_-]{1,128}$/.test(entry.householdId)
       && instant(entry.since) && instant(entry.nextAt)
       && Number.isSafeInteger(entry.attempts) && (entry.attempts as number) >= 0
       && (entry.sealed === undefined || (typeof entry.sealed === 'string' && SEALED_PATTERN.test(entry.sealed)))
-      && (entry.failed === undefined || entry.failed === 'key_unavailable' || entry.failed === 'no_token' || entry.failed === 'gave_up');
+      && (entry.userId === undefined || (typeof entry.userId === 'string' && /^[^\u0000-\u001f\u007f]{1,64}$/.test(entry.userId)))
+      && (entry.deviceId === undefined || (typeof entry.deviceId === 'string' && /^[^\u0000-\u001f\u007f]{1,256}$/.test(entry.deviceId)))
+      && (entry.failed === undefined || ['key_unavailable', 'no_token', 'gave_up', 'key_lost'].includes(entry.failed as string))
+      // A token whose key was lost has no sealed copy left: only the administrator dismisses it.
+      && (entry.failed !== 'key_lost' || entry.sealed === undefined);
   });
 }
 
-/** Whether a token is both recorded live and queued for revocation (a state JellyPass never writes). */
-function loginTokensConflict(logins: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined, revocations: readonly PendingTokenRevocation[] | undefined): boolean {
-  if (!logins || !revocations?.length) return false;
-  const queued = new Set(revocations.map((entry) => entry.tokenHash));
-  return Object.values(logins).some((login) => Object.values(login.sessions).some((session) => Object.keys(session.tokens).some((hash) => queued.has(hash))));
+/**
+ * What makes household sign-in's sessions and queue together a state JellyPass never writes, or undefined: a token both
+ * recorded live and queued for revocation, or more tokens in all than MAX_LOGIN_TOKENS. The same check for the loader
+ * and for every writer.
+ */
+function loginStateProblem(logins: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined, revocations: readonly PendingTokenRevocation[] | undefined): string | undefined {
+  const queued = new Set((revocations ?? []).map((entry) => entry.tokenHash));
+  const live = Object.values(logins ?? {}).flatMap((login) => Object.values(login.sessions).flatMap((session) => Object.keys(session.tokens)));
+  if (live.some((hash) => queued.has(hash))) return 'a token both recorded and queued for revocation';
+  if (live.length + queued.size > MAX_LOGIN_TOKENS) return `more than ${MAX_LOGIN_TOKENS} household sign-in tokens recorded and queued`;
+  return undefined;
 }
+
+function loginTokenTotal(logins: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined, revocations: readonly PendingTokenRevocation[] | undefined): number {
+  return Object.values(logins ?? {}).reduce((sum, login) => sum + Object.values(login.sessions).reduce((count, session) => count + Object.keys(session.tokens).length, 0), 0) + (revocations?.length ?? 0);
+}
+
+const KEY_ID = /^[0-9a-f]{32}$/;
 
 /** A household's countries when its filter is off. */
 const NO_COUNTRIES: readonly string[] = Object.freeze([]);
@@ -2224,12 +2280,14 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   if (extra.keptRestricted !== undefined && !validKeptRestricted(extra.keptRestricted)) throw new Error('state file has an invalid keptRestricted');
   if (extra.forgottenWithoutSeerrAt !== undefined && !Number.isFinite(Date.parse(extra.forgottenWithoutSeerrAt))) throw new Error('state file has an invalid forgottenWithoutSeerrAt');
   // Household sign-in is new in 10: an older file has none, so every household starts with it off and no password.
-  if (candidate.version !== 10 && (extra.householdLogins !== undefined || extra.householdLoginRevocations !== undefined)) {
+  if (candidate.version !== 10 && (extra.householdLogins !== undefined || extra.householdLoginRevocations !== undefined || extra.householdLoginKeyId !== undefined)) {
     throw new Error('state file has household sign-in before schema 10');
   }
   if (extra.householdLogins !== undefined && !validHouseholdLogins(extra.householdLogins)) throw new Error('state file has an invalid householdLogins');
   if (extra.householdLoginRevocations !== undefined && !validLoginRevocations(extra.householdLoginRevocations)) throw new Error('state file has an invalid householdLoginRevocations');
-  if (loginTokensConflict(extra.householdLogins, extra.householdLoginRevocations)) throw new Error('state file has an invalid householdLogins: a token both recorded and queued for revocation');
+  const loginProblem = loginStateProblem(extra.householdLogins, extra.householdLoginRevocations);
+  if (loginProblem) throw new Error(`state file has an invalid householdLogins: ${loginProblem}`);
+  if (extra.householdLoginKeyId !== undefined && !(typeof extra.householdLoginKeyId === 'string' && KEY_ID.test(extra.householdLoginKeyId))) throw new Error('state file has an invalid householdLoginKeyId');
   if (candidate.version === 7 || candidate.version === 8) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();

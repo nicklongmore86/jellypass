@@ -190,7 +190,7 @@ describe('household sign-in: the administrator', { timeout: 60_000 }, () => {
     assert.equal((await adminCall(app, 'PUT', '/v1/groups/grove/household-login/password', { password: PASSWORD, extra: 1 })).status, 400);
     assert.equal((await adminCall(app, 'PUT', '/v1/groups/nowhere/household-login/password', { password: PASSWORD })).status, 404);
     const saved = await setPassword(app);
-    assert.deepEqual(Object.keys(saved.json()).sort(), ['devices', 'passwordChangedAt', 'passwordSet', 'required', 'revocations', 'status']);
+    assert.deepEqual(Object.keys(saved.json()).sort(), ['devices', 'passwordChangedAt', 'passwordSet', 'required', 'revocations', 'status', 'tokenKey']);
     const view = (await adminCall(app, 'GET', '/v1/groups/grove/household-login')).json();
     assert.equal(view.passwordSet, true);
     assert.equal(view.required, false);
@@ -710,7 +710,7 @@ describe('household sign-in: the service', { timeout: 60_000 }, () => {
     const login = new HouseholdLogin({
       store,
       jellyfin,
-      vault: await TokenVault.open(keyFile),
+      vault: TokenVault.atFile(keyFile),
       memberIds: (id) => store.getGroup(id)?.userIds,
       addresses: () => ['https://jelly-grove.example.test'],
       now: () => Date.now() + offset,
@@ -748,7 +748,7 @@ describe('household sign-in: the service', { timeout: 60_000 }, () => {
     const restarted = new HouseholdLogin({
       store: reloaded,
       jellyfin,
-      vault: await TokenVault.open(keyFile),
+      vault: TokenVault.atFile(keyFile),
       memberIds: (id) => reloaded.getGroup(id)?.userIds,
       addresses: () => [origin],
       scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },

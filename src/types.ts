@@ -271,6 +271,12 @@ export interface GrantState {
    * PendingTokenRevocation), oldest first. New in 10.
    */
   householdLoginRevocations?: PendingTokenRevocation[];
+  /**
+   * The token key's identifier (HMAC of a fixed label under the key, 32 hex digits; see token-vault.ts), recorded once a
+   * key is in use: a key file that is missing, damaged or another key is told apart from no key yet, and never replaced
+   * unasked. New in 10.
+   */
+  householdLoginKeyId?: string;
 }
 
 /**
@@ -287,11 +293,6 @@ export interface HouseholdLoginState {
   passwordChangedAt?: string;
   /** The household's device sessions, by a random public ID (32 hex digits) that is never a secret. */
   sessions: Record<string, HouseholdDeviceSession>;
-  /**
-   * The household's sign-in generation: raised by "sign out every device", a password change or clear, and turning
-   * "Require household sign-in" on or off. An unlock checked under one generation is refused once another began.
-   */
-  epoch?: number;
   /**
    * Devices recently signed out by a change of the whole household (a password change, "sign out every device"): SHA-256
    * of their device secret (hex) and until when (ISO 8601) an unlock carrying it skips the wait other clients' failures
@@ -358,10 +359,15 @@ export interface PendingTokenRevocation {
   /** The token, sealed (see HouseholdMintedToken.sealed). Without it, or without the key, it cannot be sent. */
   sealed?: string;
   /**
-   * Why it could not be revoked at Jellyfin so far, shown to the administrator: no key to unseal it with, no sealed copy,
-   * or Jellyfin kept failing for longer than the give-up time. It is still retried.
+   * Why it could not be revoked at Jellyfin so far, shown to the administrator: no key to unseal it with (it is retried
+   * when the key is back), no sealed copy, Jellyfin kept failing for longer than the give-up time (still retried), or its
+   * key was declared lost by the administrator (`key_lost`: it can never be sent; the household address refuses it
+   * until the administrator signs it out at Jellyfin another way and dismisses it).
    */
-  failed?: 'key_unavailable' | 'no_token' | 'gave_up';
+  failed?: 'key_unavailable' | 'no_token' | 'gave_up' | 'key_lost';
+  /** Whose token it was, and the Jellyfin DeviceId it was issued to, so the administrator can find it at Jellyfin. */
+  userId?: string;
+  deviceId?: string;
 }
 
 /**

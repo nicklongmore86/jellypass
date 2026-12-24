@@ -2125,11 +2125,14 @@ export const ADMIN_APP_JS = `
       group.householdLogin = { required: view.required, passwordSet: view.passwordSet, passwordChangedAt: view.passwordChangedAt, devices: view.devices.length, revocations: view.revocations };
     }
     // Tokens household sign-in still has to sign out at Jellyfin: zero before a rollback (docs/household-access.md).
+    const keyFault = view.tokenKey && !view.tokenKey.available && view.tokenKey.fault;
     const revocations = view.revocations || { pending: 0, failed: 0 };
     byId('login-revocations').textContent = !revocations.pending
       ? 'No token of this household is waiting to be signed out at Jellyfin.'
       : revocations.pending + ' token' + (revocations.pending === 1 ? '' : 's') + ' of this household still to be signed out at Jellyfin'
         + (revocations.failed ? '; ' + revocations.failed + ' could not be revoked at Jellyfin so far (no token key, or Jellyfin keeps failing), see the household access guide.' : '; JellyPass keeps trying.');
+    // The token key is shared by every household: without it no household that requires household sign-in can sign in.
+    if (keyFault) byId('login-revocations').textContent = 'The household sign-in token key is ' + ({ missing: 'missing', unreadable: 'unreadable', malformed: 'damaged', mismatch: 'not the one tokens were sealed with' }[keyFault] || 'unusable') + ': households that require household sign-in cannot sign in, and tokens cannot be revoked at Jellyfin. Put the original household-login.key back next to the state file, or reset it (see the household access guide). ' + byId('login-revocations').textContent;
     byId('login-state').textContent = view.required
       ? 'On: this household’s address lists and signs in profiles only on devices signed in with the household password.'
       : view.passwordSet ? 'Off: a password is set; turn the switch on to require it.' : 'Off: no household password yet.';
