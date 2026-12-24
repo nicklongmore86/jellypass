@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import { ALICE, ANN, CAROL, HOST_A, HOST_B } from './support/household-app.mjs';
 import {
   PASSWORD, OTHER_PASSWORD, adminCall, appWorld, controlWrites, holdScrypt, holdSignIns, member, openSocket, refused, setPassword,
-  setRequired, signIn, startApp, streaming, tokenHeader, turnOn, unlock, until,
+  savedPublished, setRequired, signIn, startApp, streaming, tokenHeader, turnOn, unlock, until,
 } from './support/household-login.mjs';
 
 const NEW_USER = 'da2a0000da2a0000da2a0000da2a0000';
@@ -284,6 +284,7 @@ describe('household sign-in: narrow endings and saving', { timeout: 60_000 }, ()
     await turnOn(app);
     const { cookie } = await unlock(app);
     const { token } = await signIn(app, 'Alice', 'alice-pass', { headers: { Cookie: cookie } });
+    await savedPublished(app);
     const writes = controlWrites(t, app.stateFile);
     writes.mode = 'hold';
     // An ordinary change whose write is in flight (it holds), then an ending, whose own write fails.
@@ -416,6 +417,8 @@ describe('household sign-in: restart', { timeout: 60_000 }, () => {
     await turnOn(app, 'mill');
     await unlock(app);
     await unlock(app, { host: HOST_B });
+    await savedPublished(app);
+    await savedPublished(app, 'mill');
     return app;
   }
 

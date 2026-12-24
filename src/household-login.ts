@@ -194,8 +194,14 @@ export function deviceSecrets(request: IncomingMessage): { cookies: string[]; he
 }
 
 /**
- * Whether a request target holds something shaped like a device secret, as sent or percent-decoded (up to three times,
- * each escape on its own, so a malformed escape elsewhere hides nothing; a secret is ASCII, so only ASCII escapes matter).
+ * Whether a request target holds something shaped like a device secret, as sent or percent-decoded, each escape on its
+ * own (so a malformed escape elsewhere hides nothing; a secret is ASCII, so only ASCII escapes matter).
+ *
+ * The bound: the target is checked as sent and after each of three decoding passes, so a secret encoded up to three
+ * times over (`%25252541` for `A`) is found, and one encoded four or more times is not. Neither Jellyfin nor a browser
+ * decodes a path or query more than twice (the request target once, UrlDecodeQueryFeature once more), so a secret
+ * hidden deeper is never read as one; the check only keeps secrets out of Jellyfin's and proxies' logs, while the secret
+ * in a URL authorizes nothing (only the cookie and the device header do).
  */
 export function secretInTarget(target: string): boolean {
   let text = target;
@@ -280,8 +286,24 @@ export interface Admission {
   readonly protected: boolean;
   readonly sessionId?: string | undefined;
   readonly tokenHash?: string | undefined;
-  /** Set once it was ended: its relay must not start an upstream request or answer. */
+  /** Protected: the household's generation when it was let in (see GrantStore.loginAdmissionLive). */
+  readonly generation?: string | undefined;
+  /** Switch off: how many times the switch had been turned on when it was let in (see GrantStore.loginSwitchedOn). */
+  readonly switchedOn?: number | undefined;
+  /** Set once it was ended while its connection was open: its relay must not start an upstream request or answer. */
   ended: boolean;
+}
+
+/**
+ * A device session or token recorded as pending and saved (GrantStore.addLoginSession, addLoginToken), not yet usable.
+ * publish() rechecks, synchronously, everything the record was decided against, and `still()` (the caller's own checks:
+ * its admission not ended, its answer still deliverable), then makes it usable and starts its save; false (the record
+ * removed, as any ending) if anything changed. The caller publishes it right before it writes the answer that hands it
+ * out, with nothing awaited in between, and abandons it (removed) when it will not answer. Either happens once.
+ */
+export interface LoginGrant {
+  publish(still?: () => boolean): boolean;
+  abandon(): void;
 }
 
 /**
@@ -414,7 +436,7 @@ export class UnlockLimiter {
 
 /** What an unlock came to. */
 export type UnlockResult =
-  | { status: 'unlocked'; secret: string; device: DeviceView }
+  | { status: 'unlocked'; secret: string; device: DeviceView; grant: LoginGrant }
   | { status: 'invalid_password' | 'not_set_up' | 'changed' | 'not_saved' }
   | LimitRefusal;
 
@@ -512,7 +534,7 @@ export class HouseholdLogin {
   /**
    * Checks the password within the unlock limits, then asks the store to record a session (see addLoginSession), which
    * decides against what begin() captured: a change since (the password, an ending, the replaced session signed out)
-   * commits nothing.
+   * commits nothing. An unlocked session is usable only once the caller publishes its `grant` as it answers.
    */
   public async unlock(start: UnlockStart, input: { password: unknown; carrier: 'cookie' | 'device'; label: string; network: string; signal?: AbortSignal }): Promise<UnlockResult> {
     const { householdId, origin, generation, stored, replaces } = start;
@@ -533,7 +555,7 @@ export class HouseholdLogin {
       secretHash: secretHash(secret),
     });
     if (typeof added !== 'object') return { status: added };
-    return { status: 'unlocked', secret, device: deviceView(added.id, added.session) };
+    return { status: 'unlocked', secret, device: deviceView(added.id, added.session), grant: added };
   }
 
   public view(householdId: string): HouseholdLoginView {

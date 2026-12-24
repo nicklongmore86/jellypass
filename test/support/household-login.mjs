@@ -169,6 +169,8 @@ export function controlWrites(t, stateFile, { stage = 'write' } = {}) {
   const control = {
     mode: 'pass',
     writes: 0,
+    failHeld: false,
+    holdIf: undefined,
     contents: [],
     waiting: [],
     release() { for (const resolve of this.waiting.splice(0)) resolve(); },
@@ -178,7 +180,14 @@ export function controlWrites(t, stateFile, { stage = 'write' } = {}) {
     if (typeof file === 'string' && matches) {
       control.writes += 1;
       if (stage === 'write' && control.mode === 'fail') throw Object.assign(new Error('no space left (test)'), { code: 'ENOSPC' });
-      if (control.mode === 'hold') await new Promise((resolve) => control.waiting.push(resolve));
+      // `holdIf(contents)`: holds only the writes it picks (by what they write), whatever the mode.
+      const held = control.mode === 'hold' || control.holdIf?.(String(rest[0])) === true;
+      if (held) await new Promise((resolve) => control.waiting.push(resolve));
+      // `failHeld`: the next write released from a hold fails (a hold comes after the fail check otherwise).
+      if (held && control.failHeld) {
+        control.failHeld = false;
+        throw Object.assign(new Error('no space left (test)'), { code: 'ENOSPC' });
+      }
       control.contents.push(String(rest[0]));
     }
     return original.call(this, file, ...rest);
@@ -198,6 +207,17 @@ export function controlWrites(t, stateFile, { stage = 'write' } = {}) {
     control.release();
   });
   return control;
+}
+
+/**
+ * Waits until the state file holds the household's sessions and tokens published (no pending mark): a record is saved
+ * without its mark just after it was handed out, and a restart before that drops it.
+ */
+export async function savedPublished(app, householdId = 'grove') {
+  await until(async () => {
+    const sessions = Object.values(JSON.parse(await fsp.readFile(app.stateFile, 'utf8')).householdLogins?.[householdId]?.sessions ?? {});
+    return sessions.length > 0 && sessions.every((session) => session.pending === undefined && Object.values(session.tokens).every((token) => token.pending === undefined));
+  }, `${householdId}'s published records to be saved`);
 }
 
 /** Holds every scrypt derivation, while `hold` is true, until release(); `started` counts those it held. */

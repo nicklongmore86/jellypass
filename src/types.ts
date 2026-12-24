@@ -314,8 +314,9 @@ export interface HouseholdDeviceSession {
   /** Jellyfin tokens issued to it on the household address, by SHA-256 hash (hex). */
   tokens: Record<string, HouseholdLoginToken>;
   /**
-   * Set while the unlock that records it is not yet decided: that attempt's ID (32 hex). It authorizes nothing, and a
-   * file holding it (a restart before the unlock's final check) is loaded without it.
+   * Set until the unlock that records it is published (see LoginGrant): that attempt's ID (32 hex). It authorizes
+   * nothing, and a file holding it (a restart before the unlock was handed out, or before its record was saved again
+   * after) is loaded without it.
    */
   pending?: string;
 }

@@ -18,7 +18,7 @@ import { authorizationFieldList, authorizationFields, deviceKey, kidsScope, requ
 import { isSameOriginRequest } from './auth.js';
 import {
   browserLabel, deviceCookie, deviceSecrets, DEVICE_COOKIE, DEVICE_HEADER, expiredDeviceCookie, secretHash, secretInTarget, StateNotSavedError,
-  tokenHash, unlockNetwork, type Admission, type HouseholdLogin,
+  tokenHash, unlockNetwork, type Admission, type HouseholdLogin, type LoginGrant,
 } from './household-login.js';
 import { LOGIN_PAGE_PATH, serveLoginPage } from './household-login-page.js';
 import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
@@ -283,6 +283,10 @@ export class HouseholdGateway {
   readonly #login: HouseholdLogin | undefined;
   /** What each request was let in on, so an ended one starts no upstream request (see #requestOptions). */
   readonly #admissions = new WeakMap<IncomingMessage, Admission>();
+  /** What strictToken read of each request to a household that requires sign-in: identity and relay read it alone. */
+  readonly #presented = new WeakMap<IncomingMessage, Presented>();
+  /** Tokens whose logout at Jellyfin is under way (see #revoke), by hash: how many logouts of each. */
+  readonly #loggingOut = new Map<string, number>();
   readonly #webSocketIdleTimeoutMs: number;
   readonly #webSocketUpstreamIdleTimeoutMs: number;
   readonly #debug: boolean;
@@ -809,7 +813,7 @@ export class HouseholdGateway {
     if (!login) return { required: false };
     const store = login.store;
     if (!store.loginRequired(householdId)) {
-      const admission: Admission = { householdId, protected: false, ended: false };
+      const admission: Admission = { householdId, protected: false, switchedOn: store.loginSwitchedOn(householdId), ended: false };
       this.#admissions.set(request, admission);
       return { required: false, admission };
     }
@@ -825,6 +829,7 @@ export class HouseholdGateway {
     const secrets = deviceSecrets(request);
     const distinct = new Set([...secrets.cookies, ...secrets.headers]);
     if (presented === 'malformed' || distinct.size > 1) return denied();
+    this.#presented.set(request, presented);
     const secret = [...distinct][0];
     const session = secret === undefined ? undefined : store.loginSession(householdId, origin, secretHash(secret));
     let sessionId = session?.id;
@@ -883,7 +888,7 @@ export class HouseholdGateway {
     // Ended in memory now, its connections closed; its write is the store's (retried if it fails), and a failed one is
     // answered not_saved once Jellyfin was asked to sign the token out too.
     const signedOut = signingOut ? store.endLoginToken(householdId, hash as string).then(() => true, () => false) : undefined;
-    const admission: Admission = { householdId, protected: true, sessionId, tokenHash: signingOut ? undefined : hash, ended: false };
+    const admission: Admission = { householdId, protected: true, sessionId, tokenHash: signingOut ? undefined : hash, generation: store.loginGeneration(householdId), ended: false };
     this.#admissions.set(request, admission);
     return { required: true, sessionId, viaToken: session ? undefined : hash, admission, signedOut };
   }
@@ -970,9 +975,14 @@ export class HouseholdGateway {
     } finally {
       response.off('close', onClose);
     }
-    if (response.destroyed) return;
+    if (response.destroyed) {
+      if (result.status === 'unlocked') result.grant.abandon();
+      return;
+    }
     switch (result.status) {
       case 'unlocked': {
+        // Usable from here, rechecked now with nothing awaited before the answer; ended meanwhile, it is refused as changed.
+        if (!result.grant.publish(() => !response.destroyed)) return writeJson(response, 409, { error: 'household_sign_in_changed' });
         const device = { label: result.device.label, createdAt: result.device.createdAt, carrier: result.device.carrier };
         if (carrier === 'cookie') writeJson(response, 200, { status: 'unlocked', device }, { 'Set-Cookie': deviceCookie(result.secret) });
         else writeJson(response, 201, { status: 'unlocked', deviceSecret: result.secret, device });
@@ -1005,7 +1015,8 @@ export class HouseholdGateway {
     // Authorization line and joins the others' repeats.
     const deviceIds = requestDeviceIds(request.rawHeaders, jellyfinQueryPairs(requestUrl.searchParams));
     if (remember && deviceIds.length) {
-      const fields = [request.headers.authorization, request.headers['x-emby-authorization']].flat()
+      const carriers = this.#carrierHeaders(request);
+      const fields = [carriers.authorization, carriers['x-emby-authorization']].flat()
         .map((value) => (typeof value === 'string' ? authorizationFields(value) : undefined))
         .find((candidate) => Boolean(candidate?.get('deviceid')));
       const field = (name: string) => urlDecode(fields?.get(name) ?? '').trim().slice(0, 200);
@@ -1102,10 +1113,12 @@ export class HouseholdGateway {
       return;
     }
     const credentials = this.#credentials(request, requestUrl);
-    // Under household sign-in, nothing new is accepted or sent for the request once what let it in ended (see
-    // HouseholdAppRequest.alive): every Jellyfin call made with its credentials checks first.
+    // Nothing new is accepted, read or sent for the request once what let it in ended (see HouseholdAppRequest.alive),
+    // during the request or in work it left running: every Jellyfin call made with its credentials checks first. With
+    // the switch off that is only the switch being turned on, so the household app works as on main until then.
     const admission = this.#admissions.get(request);
-    const alive = admission?.protected ? () => !admission.ended : undefined;
+    const store = this.#login?.store;
+    const alive = admission && store ? () => store.loginAdmissionLive(admission) : undefined;
     const admitted = () => {
       if (alive && !alive()) throw new Error('household sign-in ended');
     };
@@ -1183,7 +1196,7 @@ export class HouseholdGateway {
     } catch {
       credentials = undefined;
     }
-    if (!credentials || !hasLoginClient(request.headers)) return fail(400, 'invalid_request');
+    if (!credentials || !hasLoginClient(this.#carrierHeaders(request))) return fail(400, 'invalid_request');
     const nameKey = `${householdId}\u0000${credentials.Username.toLowerCase().slice(0, MAX_LOGIN_NAME_KEY)}`;
     const nameClientKey = `${client}\u0000${nameKey}`;
     const refuse = () => {
@@ -1232,12 +1245,18 @@ export class HouseholdGateway {
           await this.#revoke(signedIn.token);
           return unavailable();
         }
-        const committed = await this.#commitSignIn(householdId, gate, generation, signedIn, (userId) => this.#inScopeNow(request, householdId, userId));
+        // On a bound device (bound since the sign-in began included), Jellyfin's administrators are looked up again if
+        // the last result went stale meanwhile, so the synchronous rechecks of the scope (as the token is recorded and
+        // published) have a current one; if Jellyfin cannot say, they fail closed (see KidsAdmin.scopeNow).
+        if (gate.required) await this.#scopeOf(request, new URL(request.url ?? '/', 'http://localhost'), householdId, [...scope.householdMemberIds], false);
+        let committed = await this.#commitSignIn(householdId, gate, generation, signedIn, (userId) => this.#inScopeNow(request, householdId, userId));
+        const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
+        // A recorded token is usable from here, rechecked now with nothing awaited before the answer that hands it out.
+        if (typeof committed === 'object') committed = committed.publish(() => !response.destroyed && !gate.admission?.ended) ? 'pass' : 'revoke';
         if (committed !== 'pass') {
           if (committed === 'revoke') await this.#revoke(signedIn.token);
           return response.destroyed ? undefined : fail(committed === 'not_saved' ? 503 : 401, committed === 'not_saved' ? 'not_saved' : SIGN_IN_REQUIRED.error);
         }
-        const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
         response.writeHead(200, sanitizedHeaders(answer.headers, encoded.length));
         response.end(encoded);
         return;
@@ -1462,15 +1481,16 @@ export class HouseholdGateway {
   /**
    * Whether a sign-in's token may be handed out. With the switch off (as on main) it passes unless the switch was
    * turned on since it began (its connection was then ended), so it is signed out instead. On a household that requires
-   * sign-in the token is recorded under the session it began on (GrantStore.addLoginToken): `pass` once it is, or is
-   * already this session's for this user; a token already recorded elsewhere is refused and left alone (`refuse`);
-   * anything else is signed out once (`revoke`), or refused as not saved (`not_saved`, also signed out). `inScope` (the
-   * household's members, on a bound device its Kids scope, as they are now) is checked as the token is recorded, as it
-   * is activated and once more before it is handed out; out of scope by then, the token is ended and signed out.
+   * sign-in the token is recorded under the session it began on (GrantStore.addLoginToken), and saved: its LoginGrant,
+   * which the caller publishes as it answers (failing that, it is signed out); `pass` when it is already this session's
+   * for this user; a token already recorded elsewhere (pending included) is refused and left alone (`refuse`); anything
+   * else is signed out once (`revoke`), or refused as not saved (`not_saved`, also signed out). `inScope` (the
+   * household's members, on a bound device its Kids scope, as they are now) is checked as the token is recorded and as
+   * it is published, and so is that no logout of this token is under way (see #revoke).
    */
   async #commitSignIn(
     householdId: string, gate: Gate, generation: string | undefined, signedIn: { token: string; userId: string }, inScope: (userId: string) => boolean,
-  ): Promise<'pass' | 'refuse' | 'revoke' | 'not_saved'> {
+  ): Promise<LoginGrant | 'pass' | 'refuse' | 'revoke' | 'not_saved'> {
     const store = this.#login?.store;
     if (!store) return 'pass';
     if (!gate.required || generation === undefined || gate.sessionId === undefined) {
@@ -1483,12 +1503,13 @@ export class HouseholdGateway {
       viaToken: gate.viaToken,
       hash: tokenHash(signedIn.token),
       userId: signedIn.userId,
-      allowed: () => inScope(signedIn.userId),
+      allowed: () => inScope(signedIn.userId) && !this.#loggingOut.has(tokenHash(signedIn.token)),
     }).catch((error: unknown) => {
       console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in token could not be recorded', error: error instanceof Error ? error.message : String(error) }));
       return 'changed' as const;
     });
-    if (outcome === 'recorded' || outcome === 'owned') {
+    if (typeof outcome === 'object') return outcome;
+    if (outcome === 'owned') {
       if (gate.admission?.ended) return 'refuse';
       if (inScope(signedIn.userId)) return 'pass';
       await store.endLoginToken(householdId, tokenHash(signedIn.token)).catch(() => undefined);
@@ -1511,11 +1532,25 @@ export class HouseholdGateway {
   }
 
   /**
-   * Signs a session out at Jellyfin. Best effort: a failure is only logged. Never a token a live record of household
-   * sign-in holds (Jellyfin may hand one token out twice): a cleanup must not end a sign-in that was let in.
+   * Signs a session out at Jellyfin. Best effort: a failure is only logged. Never a token a record of household sign-in
+   * holds, published or pending (Jellyfin may hand one token out twice): a cleanup must not end a sign-in that was let
+   * in or may yet be. While the logout is under way no sign-in records that token (see #commitSignIn), so none is let in
+   * that Jellyfin is about to sign out. The limit: a logout that timed out here may still reach Jellyfin later.
    */
   async #revoke(token: string): Promise<void> {
-    if (this.#login?.store.loginTokenHeld(tokenHash(token))) return;
+    const hash = tokenHash(token);
+    if (this.#login?.store.loginTokenHeld(hash)) return;
+    this.#loggingOut.set(hash, (this.#loggingOut.get(hash) ?? 0) + 1);
+    try {
+      await this.#logout(token);
+    } finally {
+      const left = (this.#loggingOut.get(hash) ?? 1) - 1;
+      if (left > 0) this.#loggingOut.set(hash, left);
+      else this.#loggingOut.delete(hash);
+    }
+  }
+
+  async #logout(token: string): Promise<void> {
     const authorization = `MediaBrowser Client="JellyPass", Device="JellyPass", DeviceId="jellypass-household-gateway", Version="1.0", Token="${encodeURIComponent(token)}"`;
     try {
       const response = await this.#fetch(this.#targetUrl('/Sessions/Logout'), {
@@ -1817,17 +1852,28 @@ export class HouseholdGateway {
    */
   #credentials(request: IncomingMessage, requestUrl: URL): JellyfinCredentials {
     const headers = new Headers({ Accept: 'application/json' });
-    for (const name of ['authorization', 'x-emby-authorization', 'x-emby-token', 'x-mediabrowser-token']) {
-      const value = request.headers[name];
+    const query = new URLSearchParams();
+    // On a household that requires sign-in, what strictToken read (as the relayed request carries it too).
+    const presented = this.#presented.get(request);
+    for (const name of TOKEN_HEADERS) {
+      const value = presented ? presented.headers.get(name) : request.headers[name];
       if (typeof value === 'string') headers.set(name, value);
     }
-    const query = new URLSearchParams();
-    for (const [name, value] of jellyfinQueryPairs(requestUrl.searchParams)) {
+    for (const [name, value] of presented ? presented.query : jellyfinQueryPairs(requestUrl.searchParams)) {
       if (TOKEN_PARAMETERS.has(name.toLowerCase()) && value) {
         query.append(name, value);
       }
     }
     return { headers, query };
+  }
+
+  /** `headers` (the request's, by default) with its token headers as strictToken read them, if it did. */
+  #carrierHeaders(request: IncomingMessage, headersInput: IncomingHttpHeaders = request.headers): IncomingHttpHeaders {
+    const headers = { ...headersInput };
+    const presented = this.#presented.get(request);
+    if (presented) for (const name of TOKEN_HEADERS) headers[name] = presented.headers.get(name);
+    for (const name of TOKEN_HEADERS) if (headers[name] === undefined) delete headers[name];
+    return headers;
   }
 
   /**
@@ -2034,7 +2080,8 @@ export class HouseholdGateway {
   }
 
   #requestOptions(request: IncomingMessage, headersInput?: IncomingHttpHeaders): RequestOptions {
-    const headers = { ...(headersInput ?? request.headers) };
+    // Jellyfin gets the credentials identity was checked with: one value per token header, no repeated token parameter.
+    const headers = this.#carrierHeaders(request, headersInput);
     // A device secret never reaches Jellyfin (or its logs): neither its header nor its cookie.
     delete headers[DEVICE_HEADER];
     if (headers.cookie !== undefined) {
@@ -2060,7 +2107,7 @@ export class HouseholdGateway {
       hostname: this.#target.hostname,
       port: this.#target.port || (this.#target.protocol === 'https:' ? 443 : 80),
       method: request.method,
-      path: targetPath(this.#target, request.url ?? '/'),
+      path: targetPath(this.#target, this.#presented.get(request)?.target ?? request.url ?? '/'),
       headers,
       // A connection household sign-in ended (see Connections) starts no upstream request: it fails before connecting.
       ...(this.#admissions.get(request)?.ended ? { signal: AbortSignal.abort() } : {}),
@@ -2784,30 +2831,48 @@ function tokenlessAllowed(method: string, route: string): boolean {
     || route === '/branding/css' || route === '/branding/css.css' || /^\/items\/[^/]+\/images(?:\/|$)/.test(route);
 }
 
+/** A request's Jellyfin credentials as strictToken read them: identity and the relayed request use these alone. */
+interface Presented {
+  /** The one token they carry, if any. */
+  token: string | undefined;
+  /** Each token header given (in lower case), with its one value: identical repeated lines are one. */
+  headers: ReadonlyMap<string, string>;
+  /** The token query parameters, each distinct name (in any case) and value once. */
+  query: ReadonlyArray<[string, string]>;
+  /** The request target with the repeated copies of a token query parameter left out, when it had any. */
+  target?: string;
+}
+
 /**
- * The one Jellyfin token a request to a household that requires sign-in carries, read strictly, or `malformed` when
+ * The Jellyfin credentials a request to a household that requires sign-in carries, read strictly, or `malformed` when
  * the request could be read more than one way (see docs/household-access.md, "Household sign-in"). Every form Jellyfin
- * 10.11 or 12 reads one is taken: `Token` in an `Authorization` or `X-Emby-Authorization` line (`MediaBrowser`/`Emby`),
- * a `Bearer` credential, `X-Emby-Token` and `X-MediaBrowser-Token`, and an `api_key`, `ApiKey` or `access_token` query
- * value (media URLs). Refused as malformed: one of those headers on more than one line, another scheme, a `Bearer` that
- * is not one token, unbalanced quotes, a field named twice, a `token` field Jellyfin would not read as `Token`, a token
- * header holding more than a token, a token query key given twice (in any case or encoding), a `%` in the query not
- * followed by two hex digits, and two distinct tokens. Identical copies of one token pass. With every carrier single and
- * well formed, the identity check (#credentials, which reads each header's first line) and the relayed request read the
- * same token this does. jellyfin-web 12's placeholders (`Token="null"`) are no token.
+ * 10.11 or 12 reads a token in is taken: `Token` in an `Authorization` or `X-Emby-Authorization` line
+ * (`MediaBrowser`/`Emby`), a `Bearer` credential, `X-Emby-Token` and `X-MediaBrowser-Token`, and an `api_key`, `ApiKey`
+ * or `access_token` query value (media URLs). Identical copies pass: a header repeated on identical lines, a token
+ * parameter repeated with the same value (in any case or encoding), one token in several carriers. Refused as
+ * malformed: one of those headers on lines that differ, another scheme, a `Bearer` that is not one token, unbalanced
+ * quotes, a field named twice, a `token` field Jellyfin would not read as `Token`, a token header holding more than a
+ * token, token parameters with different values (an empty one included), a `%` not followed by two hex digits in a
+ * token parameter, a token parameter given more than once inside a query Jellyfin decodes whole (`?api_key%3D...`), and
+ * two distinct tokens. Other query parameters are not looked at. jellyfin-web 12's placeholders (`Token="null"`) are no
+ * token.
  */
-function strictToken(request: IncomingMessage, requestUrl: URL): { token: string | undefined } | 'malformed' {
+function strictToken(request: IncomingMessage, requestUrl: URL): Presented | 'malformed' {
   const tokens = new Set<string>();
-  const seen = new Set<string>();
+  const headers = new Map<string, string>();
   const take = (token: string) => {
     if (token !== '' && !TOKEN_PLACEHOLDERS.has(token.toLowerCase())) tokens.add(token);
   };
   for (let index = 0; index + 1 < request.rawHeaders.length; index += 2) {
     const name = (request.rawHeaders[index] as string).toLowerCase();
     if (!TOKEN_HEADERS.has(name)) continue;
-    if (seen.has(name)) return 'malformed';
-    seen.add(name);
     const value = (request.rawHeaders[index + 1] as string).trim();
+    const before = headers.get(name);
+    if (before !== undefined) {
+      if (before !== value) return 'malformed';
+      continue;
+    }
+    headers.set(name, value);
     if (name === 'x-emby-token' || name === 'x-mediabrowser-token') {
       if (!SINGLE_TOKEN.test(value)) return 'malformed';
       take(value);
@@ -2827,15 +2892,44 @@ function strictToken(request: IncomingMessage, requestUrl: URL): { token: string
     if ((field === undefined ? undefined : urlDecode(field[1]) || undefined) !== exact) return 'malformed';
     if (exact !== undefined) take(exact);
   }
-  if (/%(?![0-9a-f]{2})/i.test(requestUrl.search)) return 'malformed';
-  let keys = 0;
-  for (const [name, value] of jellyfinQueryPairs(requestUrl.searchParams)) {
-    if (!TOKEN_PARAMETERS.has(name.toLowerCase())) continue;
-    keys += 1;
-    if (keys > 1 || (value !== '' && !SINGLE_TOKEN.test(value))) return 'malformed';
-    take(value);
+  const isToken = ([name]: [string, string]) => TOKEN_PARAMETERS.has(name.toLowerCase());
+  const own = [...requestUrl.searchParams];
+  if (own.length === 1 && encodedPairs(own).filter(isToken).length > 1) return 'malformed';
+  const values = new Set<string>();
+  const query: Array<[string, string]> = [];
+  for (const [name, value] of jellyfinQueryPairs(requestUrl.searchParams).filter(isToken)) {
+    if (value !== '' && !SINGLE_TOKEN.test(value)) return 'malformed';
+    values.add(value);
+    if (!query.some(([given, was]) => given.toLowerCase() === name.toLowerCase() && was === value)) query.push([name, value]);
   }
-  return tokens.size > 1 ? 'malformed' : { token: [...tokens][0] };
+  if (values.size > 1) return 'malformed';
+  for (const value of values) take(value);
+  if (tokens.size > 1) return 'malformed';
+  // The target as relayed: each `&`-separated part as given, a token parameter's repeats left out. A malformed escape
+  // only matters in a part that holds a token parameter (as written, or inside a key Jellyfin decodes whole).
+  const url = request.url ?? '/';
+  const at = url.indexOf('?');
+  let target: string | undefined;
+  if (at >= 0) {
+    const seen = new Set<string>();
+    const kept: string[] = [];
+    for (const part of url.slice(at + 1).split('&')) {
+      const pairs = part === '' ? [] : jellyfinQueryPairs(new URLSearchParams(part));
+      if (!pairs.some(isToken)) {
+        kept.push(part);
+        continue;
+      }
+      if (/%(?![0-9a-f]{2})/i.test(part)) return 'malformed';
+      const [name, value] = pairs[0] as [string, string];
+      const key = `${name.toLowerCase()}\n${value}`;
+      if (pairs.length === 1 && seen.has(key)) continue;
+      seen.add(key);
+      kept.push(part);
+    }
+    const relayed = kept.join('&');
+    if (relayed !== url.slice(at + 1)) target = `${url.slice(0, at)}?${relayed}`;
+  }
+  return { token: [...tokens][0], headers, query, ...(target === undefined ? {} : { target }) };
 }
 
 function writeJson(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {

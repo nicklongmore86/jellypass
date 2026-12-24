@@ -35,8 +35,11 @@ listed at the top of the release notes.
   their open connections. See
   [Household sign-in](docs/household-access.md#household-sign-in) for the API,
   the unlock limits and the known limits. On a household that requires it,
-  token credentials are read strictly: a repeated or malformed carrier is
-  refused.
+  token credentials are read strictly: carriers that differ, or a malformed
+  one, are refused, while identical copies pass and Jellyfin is sent one.
+  Household app work started for a device or profile that is then signed out
+  (or, with the switch off, when the switch is turned on) starts nothing more
+  in Jellyfin or Seerr; a Seerr request already sent is still recorded.
 
 ### Changed
 

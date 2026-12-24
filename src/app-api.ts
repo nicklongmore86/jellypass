@@ -250,9 +250,10 @@ export interface HouseholdAppRequest {
    */
   kids?: { profileIds: readonly string[]; deviceBound: boolean; refused(path: 'app_get_this' | 'app_search' | 'app_discover'): void };
   /**
-   * Set for a request household sign-in let in: whether what let it in still holds. Checked synchronously right before
-   * a change is accepted and before each later upstream call made for it; once false, nothing new is accepted or sent
-   * (answered `unauthorized`), while work already accepted or sent completes with its bookkeeping.
+   * Set for every request on a household address once household sign-in is configured: whether what let it in still
+   * holds (with the switch off, that the switch was not turned on since). Checked synchronously right before a change is
+   * accepted and before each later upstream call made for it, in the background too; once false, nothing new is
+   * accepted or started (answered `unauthorized`), while work already sent completes with its bookkeeping.
    */
   alive?: () => boolean;
 }

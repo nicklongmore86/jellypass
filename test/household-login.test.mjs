@@ -11,7 +11,7 @@ import { GrantStore } from '../dist/store.js';
 import { ALICE, ANN, BOB, HOST_B } from './support/household-app.mjs';
 import {
   PASSWORD, adminCall, appWorld, member, mediaBrowser, refused, setPassword, signIn, startApp, tokenHeader, turnOn,
-  unlock, unlockDevice,
+  savedPublished, unlock, unlockDevice,
 } from './support/household-login.mjs';
 import { makeTempDir } from './support/temp-dir.mjs';
 
@@ -148,6 +148,7 @@ describe('household sign-in: the state file', () => {
     await turnOn(app);
     const { cookie } = await unlock(app);
     await signIn(app, 'Alice', 'alice-pass', { headers: { Cookie: cookie } });
+    await savedPublished(app);
     return JSON.parse(await readFile(app.stateFile, 'utf8'));
   }
 

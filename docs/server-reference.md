@@ -1134,8 +1134,10 @@ a profile's own sign-out included, still takes effect at once and is answered
 `503` with `code: "not_saved"`; JellyPass keeps retrying the write, from 1
 second up to once a minute, and logs each failure. An unlock or profile sign-in
 whose write fails is refused (`503`, `not_saved`) and keeps nothing. A session
-or token the file holds marked as not yet decided (JellyPass stopped between
-writing it and its final check) is dropped when the file is loaded.
+or token the file holds marked as not yet decided is dropped when the file is
+loaded: one JellyPass stopped before handing out, or one handed out just before
+it stopped, ahead of the write that removes the mark (that device unlocks or
+signs in again).
 
 ### Upgrade
 
