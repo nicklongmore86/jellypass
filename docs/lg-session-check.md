@@ -16,24 +16,27 @@ Plain HTTP results are invalid for both Secure cookie tests. Use the proxy's HTT
 
 ## On the TV
 
-1. Have your normal server address handy. In the stock Jellyfin app's server picker, enter the private HTTPS test server address. Leave **Automatically connect on app launch** unchecked for the test entry.
-2. Read the first-visit result and photograph the full screen, including the run code and browser engine.
-3. Fully close Jellyfin using the TV's app controls. Launch it again, select the same test server, and photograph the repeat result.
-4. Switch the TV off and then on. If the model has Quick Start+ enabled, a normal off/on can resume a suspended app. For a test of a cold start, disable Quick Start+ temporarily if available and restore your setting afterward. Open Jellyfin, select the same test server, and photograph the repeat result.
-5. Return to the server picker. Remove the test entry if the installed app provides a remove action, then select your normal server and restore your usual auto-connect choice. The referenced wrapper has no per-entry removal UI. On that build, reconnect to the normal server and have the operator remove the temporary proxy mapping and stop the script. The disabled test address may remain in the recent-server list until it ages out.
+1. Have your normal server address handy. If Jellyfin auto-connects to it, use **Select Server** in the normal Jellyfin client's user menu to open the app's server picker. In the picker, enter the private HTTPS test server address and leave **Automatically connect on app launch** unchecked for the test entry.
+2. Photograph the completed first visit. Include the run code, visit number, all results, and browser engine.
+3. Fully close Jellyfin using the TV's app controls. Launch it again, select the same test server, and photograph the completed result.
+4. Switch the TV off and then on. Quick Start+ can resume a suspended app. For a cold-start test, temporarily disable Quick Start+ if available and restore your setting afterward. Open Jellyfin, select the same test server, and photograph the completed result.
+5. Choose **Return to server list** on the diagnostic page. You can also fully close and reopen the app with test auto-connect disabled. Remove the test entry if the installed app offers that action, then select your normal server and restore your usual auto-connect choice. On wrapper build 407a130, the disabled test address may remain in recents until it ages out. Stop the script and remove the temporary proxy mapping.
 
-The photographs should show the same run code. A changed code means the test expired or the process restarted. A repeat result means the page made a new request during that run. It cannot tell a reload from an app restart or power cycle. If the TV resumes the old screen without showing a repeat result, reconnect to the test server to force a new visit before taking the photo.
+Each successive photo must show the **same run code and a higher visit number**. The screen also shows the time since the previous visit. A changed run code means the run expired or the server restarted. A higher number confirms a new page check. Use the steps above to establish what happened between visits, since reloading or reconnecting also increments the number. If the TV resumes the old screen with the same number, record that it resumed. Reconnect to gather a fresh result and label it as a reconnect.
 
 ## Read the results
 
-**Saved now only** means the iframe read the value immediately after trying to save it. **Came back** means the iframe presented a matching value before any new write on that visit. **Unavailable** means neither check succeeded.
+**Saved now only** means the value was readable immediately after saving it. On a repeat visit, this means the earlier value did not come back. **Came back** means the iframe presented a matching value before any new write on that visit. **Unavailable** means the check ran but found neither a matching previous value nor a readable newly saved value. **Not tested** means the check stopped before that row could be evaluated. Reconnect and photograph a completed check.
+
+Chromium 51–66 rejects cookies with an explicit `SameSite=None` in cross-site use. This includes Chromium 53 on webOS 4.x and affects both Secure rows. The cookie without a SameSite attribute tests the engine's default behavior. [Chromium compatibility notes](https://www.chromium.org/updates/same-site/incompatible-clients/)
 
 | Result | What it means for household login |
 | --- | --- |
+| Cookie without SameSite | If it comes back, the engine default worked on this TV. Defaults vary by engine and version. |
 | SameSite=Lax cookie | If it comes back, a conventional cookie worked in the tested app context. |
 | SameSite=None Secure cookie | If it comes back, a cross-site HTTPS session cookie is a candidate for this TV. |
 | SameSite=None Secure Partitioned cookie | If it comes back while the unpartitioned Secure cookie does not, partitioned cookies are a candidate. Older engines may ignore the attribute. A positive result alone does not establish isolation between embedding sites. |
 | localStorage | If it comes back, an in-frame client can recover a saved value on this TV. Script-accessible storage has different security properties from an HttpOnly cookie. |
 | In-page secret via custom header | A successful result shows that the page can send a custom header to its server. The page gets a fresh copy of the secret from the server on each visit, so this says nothing about persistence. |
 
-The script uses random throwaway values and keeps one expiring run in memory. It does not record client addresses. Run it with one TV so an unrelated visit cannot turn the TV's first visit into a repeat visit. Desktop iframe results are a smoke test. Storage policy and app lifecycle behavior must be checked on the actual LG TV.
+The script uses random throwaway values and keeps one expiring run with up to 256 page visits in memory. It does not record client addresses. Run it with one TV so an unrelated visit cannot turn the TV's first visit into a repeat visit. Desktop iframe results are a smoke test. Storage policy and app lifecycle behavior must be checked on the actual LG TV.

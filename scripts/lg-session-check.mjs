@@ -5,7 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const web = '/web/';
+// The wrapper remembers this ID by address across process restarts.
+const serverId = '6c672d73657373696f6e2d636865636b';
+const maxVisits = 256;
+const randomValue = /^[a-f0-9]{32}$/;
 const cookieTests = [
+  ['default', ''],
   ['lax', 'SameSite=Lax'],
   ['none', 'SameSite=None; Secure'],
   ['partitioned', 'SameSite=None; Secure; Partitioned'],
@@ -25,11 +30,14 @@ p { margin: .5em 0; }
 li { margin: .25em 0; }
 #verdict { color: #ffdf78; font-weight: bold; }
 #engine, #instructions { font-size: .8em; }
+button { font: inherit; padding: .3em .8em; color: #101217; background: #fff; }
+button:focus { outline: 4px solid #ffdf78; }
 </style>
 <h1>LG session check</h1>
 <p id="verdict" role="status">Checking this device…</p>
 <p id="run"></p>
 <ul>
+<li>Cookie without SameSite — <span id="default">Checking</span></li>
 <li>Cookie SameSite=Lax — <span id="lax">Checking</span></li>
 <li>Cookie SameSite=None Secure — <span id="none">Checking</span></li>
 <li>Cookie SameSite=None Secure Partitioned — <span id="partitioned">Checking</span></li>
@@ -37,10 +45,18 @@ li { margin: .25em 0; }
 <li>In-page secret via custom header — <span id="header">Checking</span></li>
 </ul>
 <p id="engine"></p>
-<p id="instructions">Photograph each visit. Keep this server running between visits.</p>
+<p id="instructions">A repeat visit alone does not prove an app restart or TV power cycle.</p>
+<button id="return" type="button">Return to server list</button>
 <script>
 (function () {
   'use strict';
+  var cookieNames = ['default', 'lax', 'none', 'partitioned'];
+  var unfinished = cookieNames.concat(['storage', 'header']);
+  var returnButton = document.getElementById('return');
+  returnButton.onclick = function () {
+    window.top.postMessage({ type: 'selectServer' }, '*');
+  };
+  returnButton.focus();
   var secure = window.location.protocol === 'https:';
   var engine = navigator.userAgent.match(/(?:AppleWebKit|Chrome|Chromium|Firefox|Safari)\\/[\\d.]+/g);
   show('engine', 'Browser engine: ' + (engine ? engine.join(' · ') : navigator.userAgent));
@@ -49,7 +65,7 @@ li { margin: .25em 0; }
     document.getElementById(id).textContent = value;
   }
 
-  function request(path, header, callback) {
+  function request(path, header, callback, retry) {
     var xhr = new XMLHttpRequest();
     xhr.open('POST', path, true);
     xhr.timeout = 10000;
@@ -68,11 +84,21 @@ li { margin: .25em 0; }
       }
       callback(data);
     };
-    xhr.onerror = xhr.ontimeout = failed;
+    xhr.onerror = xhr.ontimeout = function () {
+      if (retry) {
+        request(path, header, callback, false);
+      } else {
+        failed();
+      }
+    };
     xhr.send();
   }
 
   function failed() {
+    var index;
+    for (index = 0; index < unfinished.length; index += 1) {
+      show(unfinished[index], 'Not tested');
+    }
     show('verdict', 'Check did not finish. Reopen the test server and try again.');
   }
 
@@ -83,7 +109,7 @@ li { margin: .25em 0; }
     return saved ? 'Saved now only' : 'Unavailable';
   }
 
-  request('session', 'start', function (visit) {
+  request('session?visit=__VISIT_ID__', 'start', function (visit) {
     var storageReturned = false;
     var storageSaved = false;
     try {
@@ -94,30 +120,42 @@ li { margin: .25em 0; }
       // Some iframe policies throw even when accessing the storage object.
     }
 
-    show('run', 'Run ' + visit.run.slice(0, 8) + ' · ' + (visit.repeat ? 'Repeat visit' : 'First visit'));
+    var elapsed = visit.previousMs === null
+      ? 'First visit'
+      : (visit.previousMs / 1000).toFixed(1) + ' s since previous visit';
+    show('run', 'Run ' + visit.run.slice(0, 8) + ' · Visit ' + visit.number + ' · ' + elapsed);
     show('storage', result(storageReturned, storageSaved));
+    unfinished = cookieNames.concat(['header']);
 
     request('verify?run=' + visit.run, visit.secret, function (verified) {
-      var names = ['lax', 'none', 'partitioned'];
-      var anyReturned = storageReturned;
+      var returnedCount = storageReturned ? 1 : 0;
       var index;
       var name;
-      for (index = 0; index < names.length; index += 1) {
-        name = names[index];
-        if (!secure && name !== 'lax') {
+      for (index = 0; index < cookieNames.length; index += 1) {
+        name = cookieNames[index];
+        if (!secure && (name === 'none' || name === 'partitioned')) {
           show(name, 'Invalid over plain HTTP');
         } else {
           show(name, result(visit.cookies[name], verified.cookies[name]));
-          anyReturned = anyReturned || visit.cookies[name];
+          if (visit.cookies[name]) {
+            returnedCount += 1;
+          }
         }
       }
       show('header', verified.header ? 'Reached server on this page' : 'Secret was not verified');
-      var verdict = visit.repeat
-        ? (anyReturned ? 'Stored state came back.' : 'No tested storage came back.')
-        : 'First visit. Close and reopen the app to check what comes back.';
+      var verdict = 'First visit. Close and reopen the app to check what comes back.';
+      if (visit.number > 1) {
+        if (returnedCount === cookieNames.length + 1) {
+          verdict = 'All storage methods came back.';
+        } else if (returnedCount > 0) {
+          verdict = 'At least one method came back; see the list.';
+        } else {
+          verdict = 'No tested storage came back.';
+        }
+      }
       show('verdict', verdict + (secure ? '' : ' Secure cookie results require HTTPS.'));
     });
-  });
+  }, true);
 
   window.addEventListener('pageshow', function (event) {
     if (event.persisted) {
@@ -129,7 +167,6 @@ li { margin: .25em 0; }
 </html>`;
 
 export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}) {
-  const serverId = makeSecret();
   let run;
 
   function currentRun() {
@@ -140,7 +177,8 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
         secret: makeSecret(),
         storage: makeSecret(),
         cookies: Object.fromEntries(cookieTests.map(([name]) => [name, makeSecret()])),
-        visited: false,
+        visits: new Map(),
+        lastVisitAt: null,
         expires: time + ttlMs,
       };
     }
@@ -157,7 +195,7 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
   function setCookies(res, activeRun) {
     const maxAge = Math.ceil((activeRun.expires - now()) / 1000);
     res.setHeader('Set-Cookie', cookieTests.map(([name, attributes]) =>
-      `lg_check_${name}=${activeRun.cookies[name]}; Path=/web/; HttpOnly; Max-Age=${maxAge}; ${attributes}`));
+      `lg_check_${name}=${activeRun.cookies[name]}; Path=/web/; HttpOnly; Max-Age=${maxAge}${attributes ? '; ' + attributes : ''}`));
   }
 
   return createServer((req, res) => {
@@ -170,7 +208,7 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
       res.end(typeof body === 'string' ? body : JSON.stringify(body));
     };
 
-    if (!req.url.startsWith('/')) {
+    if (!/^\/(?!\/)/.test(req.url) || /[\\#]|%(?![a-f0-9]{2})/i.test(req.url)) {
       send(400, { error: 'Invalid request target' });
       return;
     }
@@ -196,22 +234,43 @@ export function createDiagnostic({ ttlMs = 30 * 60 * 1000, now = Date.now } = {}
       }
     }
     if (req.method === 'GET' && (url.pathname === web || url.pathname === '/web/index.html')) {
-      send(200, page, 'text/html; charset=utf-8');
+      send(200, page.replace('__VISIT_ID__', makeSecret()), 'text/html; charset=utf-8');
       return;
     }
     const header = req.headers['x-lg-session-check'];
-    if (req.method === 'POST' && url.pathname === '/web/session' && header === 'start') {
+    if (req.method === 'POST' && url.pathname === '/web/session') {
+      const visitId = url.searchParams.get('visit');
+      if (header !== 'start' || !randomValue.test(visitId) || url.searchParams.size !== 1) {
+        send(400, { error: 'Invalid visit request' });
+        return;
+      }
       const activeRun = currentRun();
-      const repeat = activeRun.visited;
-      activeRun.visited = true;
+      let visit = activeRun.visits.get(visitId);
+      if (!visit) {
+        if (activeRun.visits.size === maxVisits) {
+          send(429, { error: 'Run visit limit reached' });
+          return;
+        }
+        const time = now();
+        visit = {
+          number: activeRun.visits.size + 1,
+          previousMs: activeRun.lastVisitAt === null ? null : Math.max(0, time - activeRun.lastVisitAt),
+          cookies: readCookies(req, activeRun),
+        };
+        activeRun.visits.set(visitId, visit);
+        activeRun.lastVisitAt = time;
+      }
+      // A retry may carry cookies from the lost response. Use the original snapshot.
       setCookies(res, activeRun);
-      send(200, {
-        run: activeRun.id, repeat, storage: activeRun.storage, secret: activeRun.secret,
-        cookies: readCookies(req, activeRun),
-      });
+      send(200, { run: activeRun.id, storage: activeRun.storage, secret: activeRun.secret, ...visit });
       return;
     }
-    if (req.method === 'POST' && url.pathname === '/web/verify' && header) {
+    if (req.method === 'POST' && url.pathname === '/web/verify') {
+      if (!randomValue.test(header) || !randomValue.test(url.searchParams.get('run'))
+          || url.searchParams.size !== 1) {
+        send(400, { error: 'Invalid verification request' });
+        return;
+      }
       if (!run || run.expires <= now() || url.searchParams.get('run') !== run.id) {
         send(409, { error: 'Run expired or changed' });
         return;
