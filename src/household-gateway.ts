@@ -16,7 +16,7 @@ import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-respons
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
 import { authorizationFieldList, authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
 import { isSameOriginRequest } from './auth.js';
-import { browserLabel, deviceCookie, deviceSecrets, DEVICE_COOKIE, DEVICE_HEADER, DEVICE_SECRET_PATTERN, expiredDeviceCookie, tokenHash, type HouseholdLogin, type LiveSession } from './household-login.js';
+import { browserLabel, deviceCookie, deviceSecrets, DEVICE_COOKIE, DEVICE_HEADER, DEVICE_SECRET_PATTERN, expiredDeviceCookie, HouseholdLoginError, tokenHash, type HouseholdLogin, type LiveSession } from './household-login.js';
 import { LOGIN_PAGE_PATH, serveLoginPage } from './household-login-page.js';
 import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
@@ -343,8 +343,12 @@ export class HouseholdGateway {
       if (route === LOGOUT_PATH && request.method === 'POST') {
         // A profile's sign-out: its token is refused from now on and its other connections close, before the sign-out
         // is relayed (this request itself is not one of them).
-        const plain = new Map(presentedTokens(request, requestUrl).tokens.map((token) => [tokenHash(token), token]));
-        for (const hash of gate.tokens) await this.#login?.forgetToken(householdId, hash, plain.get(hash));
+        for (const hash of gate.tokens) {
+          // Refused and closed in memory even when it could not be saved (it is saved later; see HouseholdLogin).
+          await this.#login?.forgetToken(householdId, hash).catch((error: unknown) => {
+            if (!(error instanceof HouseholdLoginError && error.code === 'not_saved')) throw error;
+          });
+        }
       } else {
         // Its open streams close the moment its session ends or the profile signs out.
         const untrack = gate.tokens.map((hash) => this.#login?.track(hash, () => response.destroy()));
@@ -811,6 +815,9 @@ export class HouseholdGateway {
     if (found.conflict) return { status: 401, body: SIGN_IN_REQUIRED };
     const session = found.session;
     const presented = presentedTokens(request, requestUrl);
+    // One token at most, however many forms carry it: two distinct ones (even two recorded for the same session) could
+    // have one checked and another used, so neither is.
+    if (presented.tokens.length > 1) return { status: 401, body: SIGN_IN_REQUIRED };
     if (presented.tokens.length) {
       let owner: string | undefined;
       const hashes: string[] = [];
@@ -820,7 +827,6 @@ export class HouseholdGateway {
         if (!recorded || (owner !== undefined && owner !== recorded.sessionId)) return { status: 401, body: SIGN_IN_REQUIRED };
         owner = recorded.sessionId;
         hashes.push(hash);
-        login.learnToken(hash, token);
       }
       if (session && session.id !== owner) return { status: 401, body: SIGN_IN_REQUIRED };
       // A sign-in that carries a recorded token (and no cookie) signs in on that token's session.
@@ -844,6 +850,8 @@ export class HouseholdGateway {
       case 'signOut':
         return { status: 401, body: SIGN_IN_REQUIRED };
       case 'quickConnect':
+        // Quick Connect is never offered on a household host; a locked device is told to sign in to the household first.
+        return session ? pass : { status: 401, body: SIGN_IN_REQUIRED };
       case 'quickConnectEnabled':
       case 'forgotPassword':
       case 'branding':
@@ -886,12 +894,13 @@ export class HouseholdGateway {
       writeJson(response, 404, { error: 'not_found' });
       return;
     }
-    const pathname = (request.url ?? '/').split('?', 1)[0] as string;
-    if (serveLoginPage(request, response, pathname)) return;
+    // A device secret in the request target is refused before anything, the sign-in page and its files included.
     if (secretInTarget(request.url ?? '/')) {
       writeJson(response, 400, { error: 'device_secret_in_url' });
       return;
     }
+    const pathname = (request.url ?? '/').split('?', 1)[0] as string;
+    if (serveLoginPage(request, response, pathname)) return;
     const secrets = deviceSecrets(request);
     const found = login.session(householdId, origin, [...secrets.cookies, ...secrets.headers]);
     const fromCookie = secrets.headers.length === 0;
@@ -920,10 +929,20 @@ export class HouseholdGateway {
         writeJson(response, 403, { error: 'cross_origin_request_refused' });
         return;
       }
-      if (found.session) await login.endSession(householdId, found.session.id, 'device_sign_out');
       const clear = fromCookie ? { 'Set-Cookie': expiredDeviceCookie() } : {};
-      if (!found.session) writeJson(response, 401, SIGN_IN_REQUIRED, clear);
-      else writeJson(response, 200, { status: 'signed_out' }, clear);
+      if (!found.session) {
+        writeJson(response, 401, SIGN_IN_REQUIRED, clear);
+        return;
+      }
+      try {
+        await login.endSession(householdId, found.session.id, 'device_sign_out');
+      } catch (error) {
+        if (!(error instanceof HouseholdLoginError && error.code === 'not_saved')) throw error;
+        // Signed out now (refused, connections closed, tokens being revoked), but not saved yet: the device is told.
+        writeJson(response, 503, { error: 'sign_out_not_saved' }, clear);
+        return;
+      }
+      writeJson(response, 200, { status: 'signed_out' }, clear);
       return;
     }
     const carrier = route === `${HOUSEHOLD_LOGIN_PATH}/v1/unlock` ? 'cookie' : route === `${HOUSEHOLD_LOGIN_PATH}/v1/devices` ? 'device' : undefined;
@@ -960,6 +979,8 @@ export class HouseholdGateway {
         label: carrier === 'cookie' ? browserLabel(request.headers['user-agent']) : (body.label as string | undefined) ?? '',
         network: clientNetwork(this.#clientAddress(request)),
         signal: gone.signal,
+        // The device's own secrets in the carrier it unlocks for: its live session there is replaced in the same write.
+        secrets: carrier === 'cookie' ? secrets.cookies : secrets.headers,
       });
     } finally {
       response.off('close', onClose);
@@ -968,8 +989,6 @@ export class HouseholdGateway {
     switch (result.status) {
       case 'unlocked': {
         const device = { label: result.session.label, createdAt: result.session.createdAt, expiresAt: result.session.expiresAt, carrier: result.session.carrier };
-        // A device already signed in through its cookie starts afresh: its old session ends with the new one's start.
-        if (found.session && found.session.carrier === carrier) await login.endSession(householdId, found.session.id, 'device_sign_out');
         if (carrier === 'cookie') writeJson(response, 200, { status: 'unlocked', device }, { 'Set-Cookie': deviceCookie(result.secret) });
         else writeJson(response, 201, { status: 'unlocked', deviceSecret: result.secret, device });
         return;
@@ -979,6 +998,9 @@ export class HouseholdGateway {
         return;
       case 'not_set_up':
         writeJson(response, 409, { error: 'household_sign_in_not_set_up' });
+        return;
+      case 'changed':
+        writeJson(response, 409, { error: 'household_sign_in_changed' });
         return;
       case 'limited':
         writeJson(response, 429, { error: 'too_many_unlock_attempts' }, { 'Retry-After': String(result.retryAfterSeconds) });
@@ -1206,19 +1228,44 @@ export class HouseholdGateway {
         this.#knownNetworks.add(householdId, client);
         // After the password was right, so nobody else can cause it or learn from how long it takes.
         if (!await this.#isProtected(member)) {
-          await this.#revoke(signedIn.token);
+          await this.#revokeIssued(householdId, signedIn.token);
           return unavailable();
         }
+        // The household, its members and the device's Kids scope may have changed while Jellyfin answered: checked again,
+        // now, before the client has the token. One that may no longer be handed out is revoked (durably) instead.
+        const stillAllowed = (current: readonly string[] | undefined) => current !== undefined && isMemberId([...current], signedIn.userId);
+        let allowed = stillAllowed(this.#memberIds(householdId));
+        if (allowed) {
+          // Kids mode may have been turned on, or the device bound, meanwhile.
+          const members = this.#memberIds(householdId) as string[];
+          const current = await this.#scopeOf(request, new URL(request.url ?? '/', 'http://localhost'), householdId, members, false).catch(() => undefined);
+          allowed = current !== undefined && isMemberId([...current.effectiveMemberIds], signedIn.userId);
+        }
+        if (!allowed) {
+          await this.#revokeIssued(householdId, signedIn.token);
+          return fail(401, 'invalid_credentials');
+        }
         // Household sign-in: the token is recorded against the device session that asked for it before the client has
-        // it, so it works from its first use. A session that ended meanwhile gets no token: it is revoked at once.
-        if (session && this.#login) {
-          const recorded = await this.#login.recordToken(householdId, session.id, { token: signedIn.token, userId: signedIn.userId, deviceId: loginDeviceId(request.headers) }).catch((error: unknown) => {
-            console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in token could not be recorded', error: error instanceof Error ? error.message : String(error) }));
-            return false;
-          });
+        // it, so it works from its first use. A session that ended meanwhile, a switch turned on or off, or a member
+        // removed meanwhile gets no token: it is revoked instead (see HouseholdLogin.recordToken).
+        if (this.#login && (session || this.#login.settings(householdId).required)) {
+          let recorded = false;
+          let unavailableNow = false;
+          if (session) {
+            recorded = await this.#login.recordToken(householdId, session.id, {
+              token: signedIn.token,
+              userId: signedIn.userId,
+              deviceId: loginDeviceId(request.headers),
+              allowed: () => stillAllowed(this.#memberIds(householdId)),
+            }).catch((error: unknown) => {
+              unavailableNow = error instanceof HouseholdLoginError && error.code === 'sign_in_unavailable';
+              console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in token could not be recorded', error: error instanceof Error ? error.message : String(error) }));
+              return false;
+            });
+          }
           if (!recorded) {
-            await this.#revoke(signedIn.token);
-            return fail(401, SIGN_IN_REQUIRED.error);
+            await this.#revokeIssued(householdId, signedIn.token);
+            return unavailableNow ? fail(503, 'household_sign_in_unavailable') : fail(401, SIGN_IN_REQUIRED.error);
           }
         }
         const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
@@ -1226,7 +1273,7 @@ export class HouseholdGateway {
         response.end(encoded);
         return;
       }
-      if (signedIn) await this.#revoke(signedIn.token);
+      if (signedIn) await this.#revokeIssued(householdId, signedIn.token);
       return refuse();
     }
     if (answer && answer.status < 500) return refuse();
@@ -1438,6 +1485,25 @@ export class HouseholdGateway {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Signs out a token the gateway was issued but does not hand out: queued durably (sealed, see
+   * HouseholdLogin.revokeIssued) when household sign-in is configured, so it is revoked even if JellyPass stops first;
+   * best effort at once otherwise, or when it cannot be queued.
+   */
+  async #revokeIssued(householdId: string, token: string): Promise<void> {
+    if (this.#login) {
+      try {
+        await this.#login.revokeIssued(householdId, token);
+        return;
+      } catch (error) {
+        // Queued in memory and being revoked, only not saved yet.
+        if (error instanceof HouseholdLoginError && error.code === 'not_saved') return;
+        console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in token could not be queued for revocation; revoking it now', error: error instanceof Error ? error.message : String(error) }));
+      }
+    }
+    await this.#revoke(token);
   }
 
   /** Signs a session out at Jellyfin. Best effort: a failure is only logged. */

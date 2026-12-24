@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { reconcileTick } from './reconcile-tick.js';
 import { SelfCheck, versionCheckResult } from './self-check.js';
 import { AccessService } from './access-service.js';
@@ -17,6 +18,7 @@ import { BackgroundTasks, createShutdown } from './shutdown.js';
 import { keysAtStoredAddresses, mergedEnvironment, missingRequired, readAdminTokenFile, setInEnvironment, settingsPaths, SettingsStore, setupRequired, tokenFiles } from './settings.js';
 import { SetupWizard } from './setup.js';
 import { GrantStore } from './store.js';
+import { TOKEN_KEY_FILE, TokenVault } from './token-vault.js';
 import { TmdbClient, TmdbError } from './tmdb.js';
 
 /** What stops the current phase (setup mode, or JellyPass running) on SIGINT or SIGTERM, and exits. */
@@ -206,9 +208,10 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
         store,
         jellyfin: {
           logout: (token: string) => jellyfin.logoutToken(token),
-          deleteDevice: (deviceId: string) => jellyfin.deleteDevice(deviceId),
           tokenWorks: (token: string) => jellyfin.tokenWorks(token),
         },
+        // The token key, in its own 0600 file next to the state file (see token-vault.ts): back it up with the state file.
+        vault: await TokenVault.open(path.join(path.dirname(config.stateFile), TOKEN_KEY_FILE)),
       },
     } : {}),
     ...(config.householdAppEnabled && seerr && members && catalogue ? {

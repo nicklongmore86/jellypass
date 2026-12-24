@@ -4,6 +4,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { HouseholdAddressEntry } from './household-addresses.js';
+import { MAX_SESSION_AGE_MS, MAX_SESSIONS_PER_HOUSEHOLD, MAX_TOKENS_PER_SESSION, scryptWithinBounds } from './household-login.js';
+import { SEALED_PATTERN } from './token-vault.js';
 import { normalizeOriginCountries, validOriginFilters } from './origin-filter.js';
 import { forgetPersonIn, itemsOnlyFor, peopleIn, type ForgetPerson, type PersonRecords } from './person-records.js';
 import type {
@@ -71,8 +73,13 @@ export interface HiddenTitle {
   tmdbId: number;
   hiddenAt: string;
 }
-/** The most tokens kept queued for revocation at Jellyfin (see GrantState.householdLoginRevocations). */
+/**
+ * Past this many tokens queued for revocation at Jellyfin, household sign-in issues no new token (see
+ * household-login.ts); what is queued is never dropped to make room. A state file may hold up to
+ * MAX_STORED_LOGIN_REVOCATIONS (every live token of every household could be queued at once).
+ */
 export const MAX_LOGIN_REVOCATIONS = 10_000;
+const MAX_STORED_LOGIN_REVOCATIONS = 1_000_000;
 /** The most deferred webhooks remembered (see GrantStore.deferWebhook); beyond it the oldest are left to the backfill. */
 export const MAX_DEFERRED_REQUESTS = 1000;
 
@@ -406,13 +413,28 @@ export class GrantStore {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
     if (!own(this.#state.groups, groupId)) throw new Error('group not found');
-    if (value !== undefined && !validHouseholdLogins({ [groupId]: value })) throw new Error('invalid household sign-in state');
+    const { [groupId]: _, ...others } = this.#state.householdLogins ?? {};
+    const merged = value === undefined ? others : { ...others, [groupId]: value };
+    if (value !== undefined && !validHouseholdLogins(merged)) throw new Error('invalid household sign-in state');
     const revoke = options.revoke ?? [];
     if (!validLoginRevocations(revoke)) throw new Error('invalid household sign-in revocations');
+    const queued = this.#mergedRevocations(revoke);
+    if (!validLoginRevocations(queued) || loginTokensConflict(merged, queued)) throw new Error('invalid household sign-in revocations');
     // In the same write as the change that ended them, so a token is never forgotten without being queued for revocation.
-    if (revoke.length) this.#queueRevocations(revoke);
+    // Applied in memory first: when the write fails, the change is still in effect, and the next write that succeeds
+    // (see flush) saves it.
+    if (revoke.length) this.#state.householdLoginRevocations = queued;
     this.#setLogin(groupId, value === undefined ? undefined : clone(value));
     await this.#save();
+  }
+
+  /**
+   * Writes the state as it is in memory now (after a write failed: household sign-in retries until one succeeds).
+   * Rejects when the write fails again.
+   */
+  public flush(): Promise<void> {
+    this.#assertOpen();
+    return this.#save();
   }
 
   /** The tokens still to be revoked at Jellyfin (see GrantState.householdLoginRevocations), oldest first. */
@@ -423,17 +445,16 @@ export class GrantStore {
   /** Replaces the tokens still to be revoked at Jellyfin; an empty list removes the field. */
   public async setLoginRevocations(list: PendingTokenRevocation[]): Promise<void> {
     this.#assertOpen();
-    if (!validLoginRevocations(list)) throw new Error('invalid household sign-in revocations');
+    if (!validLoginRevocations(list) || loginTokensConflict(this.#state.householdLogins, list)) throw new Error('invalid household sign-in revocations');
     if (list.length) this.#state.householdLoginRevocations = clone(list);
     else delete this.#state.householdLoginRevocations;
     await this.#save();
   }
 
-  /** Appends tokens to revoke at Jellyfin, keeping at most the newest MAX_LOGIN_REVOCATIONS. */
-  #queueRevocations(revoke: readonly PendingTokenRevocation[]): void {
+  /** The revocation queue with these appended (a token queued again keeps one entry, the new one); none is dropped. */
+  #mergedRevocations(revoke: readonly PendingTokenRevocation[]): PendingTokenRevocation[] {
     const queued = new Set(revoke.map((entry) => entry.tokenHash));
-    const list = [...(this.#state.householdLoginRevocations ?? []).filter((entry) => !queued.has(entry.tokenHash)), ...clone(revoke)];
-    this.#state.householdLoginRevocations = list.slice(-MAX_LOGIN_REVOCATIONS);
+    return [...(this.#state.householdLoginRevocations ?? []).filter((entry) => !queued.has(entry.tokenHash)), ...clone(revoke)];
   }
 
   /** Replaces one household's sign-in in memory; undefined removes it. */
@@ -450,9 +471,10 @@ export class GrantStore {
     const login = own(this.#state.householdLogins, groupId);
     if (!login) return;
     const now = new Date().toISOString();
-    this.#queueRevocations(Object.values(login.sessions).flatMap((session) => Object.entries(session.tokens).map(([tokenHash, token]) => ({
-      tokenHash, householdId: groupId, deviceId: token.deviceId, since: now, attempts: 0, nextAt: now,
+    const queued = this.#mergedRevocations(Object.values(login.sessions).flatMap((session) => Object.entries(session.tokens).map(([tokenHash, token]) => ({
+      tokenHash, householdId: groupId, since: now, attempts: 0, nextAt: now, sealed: token.sealed,
     }))));
+    if (queued.length) this.#state.householdLoginRevocations = queued;
     this.#setLogin(groupId, undefined);
   }
 
@@ -1939,31 +1961,44 @@ const SESSION_ID = /^[0-9a-f]{32}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /**
- * Whether a state file's householdLogins is a map of well-formed HouseholdLoginState: a password hash with sane scrypt
- * parameters, `required` never on without one, and sessions whose every field has its shape. Anything else stops the
- * load, so a damaged file never starts with household sign-in half-read (and so open).
+ * Whether a state file's householdLogins is a map of well-formed HouseholdLoginState: a password hash with scrypt
+ * parameters inside the safe bounds, `required` never on without one, sessions whose every field has its shape, no
+ * more sessions or tokens than JellyPass ever keeps, timestamps in the order JellyPass writes them, and no device secret
+ * or token owned twice (in two sessions, or two households). Anything else stops the load, so a damaged or hand-made file
+ * never starts with household sign-in half-read (and so open).
  */
 export function validHouseholdLogins(value: unknown): boolean {
   const record = (entry: unknown): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
   const instant = (entry: unknown) => typeof entry === 'string' && ISO_INSTANT.test(entry) && Number.isFinite(Date.parse(entry));
   const text = (entry: unknown, max: number) => typeof entry === 'string' && entry.length <= max && !/[\u0000-\u001f\u007f]/.test(entry);
   if (!record(value)) return false;
+  const secrets = new Set<string>();
+  const tokens = new Set<string>();
+  const once = (seen: Set<string>, key: string) => !seen.has(key) && Boolean(seen.add(key));
   return Object.entries(value).every(([groupId, login]) => /^[a-z0-9_-]{1,128}$/.test(groupId) && record(login)
-    && Object.keys(login).every((key) => ['required', 'password', 'passwordChangedAt', 'sessions'].includes(key))
+    && Object.keys(login).every((key) => ['required', 'password', 'passwordChangedAt', 'sessions', 'epoch', 'knownDevices'].includes(key))
     && typeof login.required === 'boolean'
     && (login.password === undefined ? !login.required : validPasswordHash(login.password))
     && (login.passwordChangedAt === undefined || instant(login.passwordChangedAt))
-    && record(login.sessions)
+    && (login.epoch === undefined || (Number.isSafeInteger(login.epoch) && (login.epoch as number) >= 0))
+    && (login.knownDevices === undefined || (record(login.knownDevices) && Object.keys(login.knownDevices).length <= MAX_SESSIONS_PER_HOUSEHOLD
+      && Object.entries(login.knownDevices).every(([hash, until]) => HEX_HASH.test(hash) && instant(until))))
+    && record(login.sessions) && Object.keys(login.sessions).length <= MAX_SESSIONS_PER_HOUSEHOLD
     && Object.entries(login.sessions).every(([id, session]) => SESSION_ID.test(id) && record(session)
       && Object.keys(session).every((key) => ['secretHash', 'carrier', 'label', 'origin', 'createdAt', 'lastSeenAt', 'expiresAt', 'tokens'].includes(key))
-      && typeof session.secretHash === 'string' && HEX_HASH.test(session.secretHash)
+      && typeof session.secretHash === 'string' && HEX_HASH.test(session.secretHash) && once(secrets, session.secretHash)
       && (session.carrier === 'cookie' || session.carrier === 'device')
       && text(session.label, 120) && typeof session.origin === 'string' && /^https?:\/\/[^/\s]+$/.test(session.origin)
       && instant(session.createdAt) && instant(session.lastSeenAt) && instant(session.expiresAt)
-      && record(session.tokens)
-      && Object.entries(session.tokens).every(([hash, token]) => HEX_HASH.test(hash) && record(token)
-        && Object.keys(token).every((key) => ['userId', 'deviceId', 'mintedAt'].includes(key))
-        && text(token.userId, 64) && token.userId !== '' && text(token.deviceId, 256) && instant(token.mintedAt))));
+      && Date.parse(session.createdAt as string) <= Date.parse(session.lastSeenAt as string)
+      && Date.parse(session.createdAt as string) < Date.parse(session.expiresAt as string)
+      && Date.parse(session.expiresAt as string) <= Date.parse(session.createdAt as string) + MAX_SESSION_AGE_MS
+      && record(session.tokens) && Object.keys(session.tokens).length <= MAX_TOKENS_PER_SESSION
+      && Object.entries(session.tokens).every(([hash, token]) => HEX_HASH.test(hash) && once(tokens, hash) && record(token)
+        && Object.keys(token).every((key) => ['userId', 'deviceId', 'mintedAt', 'sealed'].includes(key))
+        && text(token.userId, 64) && token.userId !== '' && text(token.deviceId, 256) && instant(token.mintedAt)
+        && Date.parse(token.mintedAt as string) >= Date.parse(session.createdAt as string)
+        && typeof token.sealed === 'string' && SEALED_PATTERN.test(token.sealed))));
 }
 
 function validPasswordHash(value: unknown): boolean {
@@ -1974,20 +2009,38 @@ function validPasswordHash(value: unknown): boolean {
     && hash.algorithm === 'scrypt' && power(hash.N)
     && Number.isSafeInteger(hash.r) && (hash.r as number) >= 1 && (hash.r as number) <= 32
     && Number.isSafeInteger(hash.p) && (hash.p as number) >= 1 && (hash.p as number) <= 16
+    && scryptWithinBounds(hash as unknown as { N: number; r: number; p: number })
     && Number.isSafeInteger(hash.keyLength) && (hash.keyLength as number) >= 16 && (hash.keyLength as number) <= 128
     && typeof hash.salt === 'string' && BASE64.test(hash.salt) && Buffer.from(hash.salt, 'base64').length >= 16
     && typeof hash.hash === 'string' && BASE64.test(hash.hash) && Buffer.from(hash.hash, 'base64').length === hash.keyLength;
 }
 
-/** Whether a state file's householdLoginRevocations is a list of well-formed PendingTokenRevocation. */
+/**
+ * Whether a state file's householdLoginRevocations is a list of well-formed PendingTokenRevocation, each token queued
+ * once.
+ */
 export function validLoginRevocations(value: unknown): boolean {
   const instant = (entry: unknown) => typeof entry === 'string' && ISO_INSTANT.test(entry) && Number.isFinite(Date.parse(entry));
-  return Array.isArray(value) && value.length <= 10_000 && value.every((entry) => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry)
-    && HEX_HASH.test((entry as Record<string, unknown>).tokenHash as string)
-    && typeof (entry as Record<string, unknown>).householdId === 'string'
-    && typeof (entry as Record<string, unknown>).deviceId === 'string'
-    && instant((entry as Record<string, unknown>).since) && instant((entry as Record<string, unknown>).nextAt)
-    && Number.isSafeInteger((entry as Record<string, unknown>).attempts) && ((entry as Record<string, unknown>).attempts as number) >= 0);
+  const seen = new Set<string>();
+  return Array.isArray(value) && value.length <= MAX_STORED_LOGIN_REVOCATIONS && value.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const entry = item as Record<string, unknown>;
+    if (!HEX_HASH.test(entry.tokenHash as string) || seen.has(entry.tokenHash as string)) return false;
+    seen.add(entry.tokenHash as string);
+    return Object.keys(entry).every((key) => ['tokenHash', 'householdId', 'since', 'attempts', 'nextAt', 'sealed', 'failed'].includes(key))
+      && typeof entry.householdId === 'string' && /^[a-z0-9_-]{1,128}$/.test(entry.householdId)
+      && instant(entry.since) && instant(entry.nextAt)
+      && Number.isSafeInteger(entry.attempts) && (entry.attempts as number) >= 0
+      && (entry.sealed === undefined || (typeof entry.sealed === 'string' && SEALED_PATTERN.test(entry.sealed)))
+      && (entry.failed === undefined || entry.failed === 'key_unavailable' || entry.failed === 'no_token' || entry.failed === 'gave_up');
+  });
+}
+
+/** Whether a token is both recorded live and queued for revocation (a state JellyPass never writes). */
+function loginTokensConflict(logins: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined, revocations: readonly PendingTokenRevocation[] | undefined): boolean {
+  if (!logins || !revocations?.length) return false;
+  const queued = new Set(revocations.map((entry) => entry.tokenHash));
+  return Object.values(logins).some((login) => Object.values(login.sessions).some((session) => Object.keys(session.tokens).some((hash) => queued.has(hash))));
 }
 
 /** A household's countries when its filter is off. */
@@ -2176,6 +2229,7 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   }
   if (extra.householdLogins !== undefined && !validHouseholdLogins(extra.householdLogins)) throw new Error('state file has an invalid householdLogins');
   if (extra.householdLoginRevocations !== undefined && !validLoginRevocations(extra.householdLoginRevocations)) throw new Error('state file has an invalid householdLoginRevocations');
+  if (loginTokensConflict(extra.householdLogins, extra.householdLoginRevocations)) throw new Error('state file has an invalid householdLogins: a token both recorded and queued for revocation');
   if (candidate.version === 7 || candidate.version === 8) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();

@@ -523,6 +523,7 @@ export function makeServers(
       }
       if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'kids' && await kidsRoute(request, response, url, segments, options?.kids)) return;
       if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'household-login' && await householdLoginRoute(request, response, segments, householdLogin)) return;
+      if (segments.length >= 2 && segments[0] === 'v1' && segments[1] === 'household-login' && await householdLoginServerRoute(request, response, segments, householdLogin)) return;
       if (segments.length === 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'addresses') {
         if (request.method === 'GET') {
           const groupId = validId(segments[2], 'groupId').toLowerCase();
@@ -759,9 +760,9 @@ export function makeServers(
 }
 
 /** What GET /v1/groups says of a household's sign-in: never a secret, a hash or a device's details. */
-function loginSummary(login: HouseholdLogin, groupId: string): { required: boolean; passwordSet: boolean; passwordChangedAt: string | null; devices: number } {
+function loginSummary(login: HouseholdLogin, groupId: string): { required: boolean; passwordSet: boolean; passwordChangedAt: string | null; devices: number; revocations: { pending: number; failed: number } } {
   const view = login.view(groupId);
-  return { required: view.required, passwordSet: view.passwordSet, passwordChangedAt: view.passwordChangedAt, devices: view.devices.length };
+  return { required: view.required, passwordSet: view.passwordSet, passwordChangedAt: view.passwordChangedAt, devices: view.devices.length, revocations: view.revocations };
 }
 
 /**
@@ -803,6 +804,39 @@ async function householdLoginRoute(request: IncomingMessage, response: ServerRes
       const deviceId = rest[1] === undefined ? undefined : rest[1];
       if (deviceId !== undefined && !/^[0-9a-f]{32}$/.test(deviceId)) throw new HouseholdLoginError('device not found', 'device_not_found', 404);
       json(response, 200, { status: 'signed_out', ...await login.signOutDevices(groupId, deviceId) });
+    }
+  } catch (error) {
+    if (!(error instanceof HouseholdLoginError)) throw error;
+    json(response, error.status, { error: error.message, code: error.code });
+  }
+  return true;
+}
+
+/**
+ * Household sign-in across households, on the admin listener: `GET /v1/household-login` (`{ tokenKeyAvailable,
+ * revocations: { pending, failed } }`: tokens still to be signed out at Jellyfin, which must reach zero before a
+ * rollback), `POST /v1/household-login/revocations/retry` (retry every one now) and
+ * `DELETE /v1/household-login/revocations/failed` (drop those that could not be sent, once root signed them out at
+ * Jellyfin another way). True when it answered.
+ */
+async function householdLoginServerRoute(request: IncomingMessage, response: ServerResponse, segments: string[], login: HouseholdLogin | undefined): Promise<boolean> {
+  const rest = segments.slice(2).join('/');
+  const method = request.method ?? 'GET';
+  const known = (rest === '' && method === 'GET') || (rest === 'revocations/retry' && method === 'POST') || (rest === 'revocations/failed' && method === 'DELETE');
+  if (!known) return false;
+  if (!login) {
+    json(response, 404, { error: 'household_login_not_configured' });
+    return true;
+  }
+  try {
+    if (rest === '') {
+      json(response, 200, { tokenKeyAvailable: login.tokenKeyAvailable, revocations: login.revocations() });
+    } else if (rest === 'revocations/retry') {
+      requireJsonIfBody(request);
+      json(response, 200, { status: 'retrying', revocations: await login.retryRevocations() });
+    } else {
+      requireJsonIfBody(request);
+      json(response, 200, { status: 'dismissed', revocations: await login.dismissFailedRevocations() });
     }
   } catch (error) {
     if (!(error instanceof HouseholdLoginError)) throw error;

@@ -9,6 +9,7 @@ import { AccessService, accessTag } from '../dist/access-service.js';
 import { JellyfinClient } from '../dist/jellyfin.js';
 import { makeServers } from '../dist/server.js';
 import { GrantStore } from '../dist/store.js';
+import { TokenVault } from '../dist/token-vault.js';
 import { createSignInApi, SignInError } from '../dist/app-js/api.js';
 import { clearSignIn, deviceId, jellyfinToken, storeSignIn } from '../dist/app-js/session.js';
 import { OWN_MOVIE, REQUEST, TMDB_KEY, createFakeSeerr, createFakeTmdb, get as getWithHeaders, post as postWithHeaders, world } from './support/household-app.mjs';
@@ -1307,7 +1308,8 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     const originalBob = user(await client.getUsers(), fixture.bobId);
     t.after(() => client.updatePolicy(fixture.bobId, originalBob.Policy));
     await client.updatePolicy(fixture.bobId, { ...originalBob.Policy, IsHidden: false });
-    const householdStore = new GrantStore(path.join(await makeTempDir(t, 'jfa-real-login-'), 'grants.json'));
+    const householdDir = await makeTempDir(t, 'jfa-real-login-');
+    const householdStore = new GrantStore(path.join(householdDir, 'grants.json'));
     await householdStore.load();
     await householdStore.upsertGroup({ id: 'loginhouse', name: 'Login House', userIds: [fixture.bobId] });
     const jellyfin = await recordedJellyfin(t);
@@ -1315,7 +1317,8 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
       householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'media-', loginFailureDelayMs: 0 },
       householdLogin: {
         store: householdStore,
-        jellyfin: { logout: (token) => client.logoutToken(token), deleteDevice: (id) => client.deleteDevice(id), tokenWorks: (token) => client.tokenWorks(token) },
+        jellyfin: { logout: (token) => client.logoutToken(token), tokenWorks: (token) => client.tokenWorks(token) },
+        vault: await TokenVault.open(path.join(householdDir, 'household-login.key')),
         scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },
         unlockFailureDelayMs: 0,
         revokeRetry: { firstMs: 50, maxMs: 200, signOutDelayMs: 50 },
@@ -1373,6 +1376,19 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     assert.equal((await getWithHeaders(port, `/Users/Me?${keyParameter}=${token}`, { Host: HOST })).json().Id, fixture.bobId);
     assert.match(await rawUpgrade(port, `/socket?${keyParameter}=${token}&deviceId=jellypass-real-login`, HOST), /^HTTP\/1\.1 101 /);
     assert.ok(jellyfin.seen.every((line) => !line.includes('jpd_')), 'no device secret reached Jellyfin');
+    // One token per request: the same token in two forms works; two distinct tokens never do, however each is given.
+    assert.equal((await getWithHeaders(port, `/Users/Me?${keyParameter}=${token}`, { Host: HOST, Authorization: WEB(token) })).json().Id, fixture.bobId);
+    for (const headers of [{ Authorization: WEB(token), 'X-Emby-Token': direct.AccessToken }, { Authorization: `Bearer ${direct.AccessToken}`, 'X-Emby-Authorization': WEB(token) }]) {
+      const answer = await getWithHeaders(port, '/Users/Me', { Host: HOST, ...headers });
+      assert.deepEqual([answer.status, answer.text], [401, '{"error":"household_sign_in_required"}'], JSON.stringify(Object.keys(headers)));
+    }
+    assert.match(await rawUpgrade(port, `/socket?${keyParameter}=${token}&api_key=${direct.AccessToken}&deviceId=jellypass-real-login`, HOST), /^HTTP\/1\.1 40[01] /);
+    // Jellyfin itself does not take a literal Bearer credential (so on a household host, with the switch off, it is no
+    // token at all and gets nobody past a Kids or membership check); with the switch on it is refused as unrecorded.
+    assert.equal((await fetch(`${baseUrl}/Users/Me`, { headers: { Authorization: `Bearer ${token}` } })).status, 401);
+    assert.equal((await fetch(`${baseUrl}/Users/Me`, { headers: { Authorization: `Bearer ${token}`, 'X-Emby-Authorization': WEB() } })).status, 401);
+    const bearerHere = await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: `Bearer ${direct.AccessToken}` });
+    assert.deepEqual([bearerHere.status, bearerHere.text], [401, '{"error":"household_sign_in_required"}']);
 
     // A profile's sign-out: refused at once, and signed out at Jellyfin.
     assert.equal((await postWithHeaders(port, '/Sessions/Logout', { Host: HOST, Authorization: WEB(token) }, {})).status, 204);
@@ -1397,6 +1413,15 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     await waitFor(async () => (await fetch(`${baseUrl}/Users/Me`, { headers: { Authorization: WEB(again) } })).status === 401);
     assert.deepEqual((await getWithHeaders(port, '/Users/Public', { ...plain, Cookie: cookie })).json(), [], 'the device is locked again');
     await waitFor(async () => householdStore.getLoginRevocations().length === 0);
+
+    // Turning household sign-in off signs out, at Jellyfin, every token it recorded; the pending count reaches zero.
+    const relocked = await postWithHeaders(port, '/jellypass/household/v1/unlock', { Host: HOST, 'Sec-Fetch-Site': 'same-origin' }, { password: 'real household password' });
+    const cookie2 = String(relocked.headers['set-cookie']).split(';', 1)[0];
+    const third = (await postWithHeaders(port, '/Users/AuthenticateByName', { ...plain, Cookie: cookie2, 'Sec-Fetch-Site': 'same-origin' }, { Username: 'Bob', Pw: '' })).json().AccessToken;
+    assert.equal((await request(baseUrl, '/Users/Me', { token: third })).Id, fixture.bobId);
+    assert.equal((await admin('PUT', '/v1/groups/loginhouse/household-login', { required: false })).status, 200);
+    await waitFor(async () => (await fetch(`${baseUrl}/Users/Me`, { headers: { Authorization: WEB(third) } })).status === 401);
+    await waitFor(async () => (await admin('GET', '/v1/household-login')).json().revocations.pending === 0);
   });
 
   it('finds a title\'s items by TMDB ID with JellyPass\'s key, the "Request" decision input for "Jellyfin already has it"', async () => {

@@ -1205,4 +1205,29 @@ describe('Kids mode with household sign-in required', { timeout: 60_000 }, () =>
     assert.equal((await get(app.port, '/Users/Me', on(KIDS_TV, token))).status, 200);
     assert.deepEqual((await get(app.port, '/Users/Public', on(OTHER_DEVICE, token))).json().map((user) => user.Id).includes(ALICE), true, 'a grown-up device lists grown-ups, as without household sign-in');
   });
+
+  // Jellyfin 10.11.11 and 12.4 ignore `Authorization: Bearer <token>` (401 over HTTP, 403 on /socket; checked live in
+  // real-jellyfin.test.mjs), and so does the fake. The gateway relays it as no token at all with the switch off, and
+  // refuses it (it is a token, and not one recorded) with the switch on: either way nobody is let past Kids mode.
+  it('lets no grown-up past Kids mode with a literal Bearer credential, household sign-in off or on', async (t) => {
+    const { app, aliceTvToken } = await boundApp(t);
+    const bearer = (token, extra = {}) => ({ Host: HOST_A, Authorization: `Bearer ${token}`, 'X-Emby-Authorization': header(KIDS_TV), ...extra });
+    // Off (as on main): relayed without a token, so Jellyfin answers as to anyone.
+    const me = await get(app.port, '/Users/Me', bearer(aliceTvToken));
+    assert.equal(me.status, 401, me.text);
+    assert.deepEqual((await get(app.port, '/Users/Public', bearer(aliceTvToken))).json().map((user) => user.Id), [ANN], 'the kids TV still lists only the kids profile');
+    // On: a Bearer credential is a token like any other, and must be one recorded for this device; two distinct ones never pass.
+    assert.equal((await admin(app, 'PUT', '/v1/groups/grove/household-login/password', { password: 'kids household password' })).status, 200);
+    assert.equal((await admin(app, 'PUT', '/v1/groups/grove/household-login', { required: true })).status, 200);
+    const unlocked = await get(app.port, '/jellypass/household/v1/devices', { Host: HOST_A, 'Content-Type': 'application/json' }, { method: 'POST', body: JSON.stringify({ password: 'kids household password', label: 'Kids TV' }) });
+    const device = { 'X-JellyPass-Device': unlocked.json().deviceSecret };
+    const kid = await get(app.port, '/Users/AuthenticateByName', { ...on(KIDS_TV, undefined, device), 'Content-Type': 'application/json' }, { method: 'POST', body: JSON.stringify({ Username: 'Ann', Pw: 'ann-pass' }) });
+    const annToken = kid.json().AccessToken;
+    for (const headers of [bearer(aliceTvToken, device), { ...on(KIDS_TV, annToken, device), 'X-Emby-Token': aliceTvToken }, { ...bearer(aliceTvToken, device), 'X-Emby-Authorization': header(KIDS_TV, annToken) }]) {
+      const answer = await get(app.port, '/Users/Me', headers);
+      assert.equal(answer.status, 401, answer.text);
+      assert.deepEqual(answer.json(), { error: 'household_sign_in_required' });
+    }
+    assert.equal((await get(app.port, '/Users/Me', on(KIDS_TV, annToken, device))).status, 200, 'the kids profile alone works');
+  });
 });

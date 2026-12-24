@@ -1102,7 +1102,10 @@ Jellyfin Enhanced's `/jellyfinenhanced/activity` and `/jellyfinenhanced/active-s
 The state file is the only JellyPass application data that must persist. It
 contains grants, access groups, synchronization status, Jellyfin user
 IDs, and a catalog containing media names and IDs. Protect it as private data.
-An install set up with the [setup wizard](#setup-wizard) also keeps its
+Household sign-in adds `household-login.key` in the same directory: the key its
+sealed tokens in the state file are unsealed with, to sign them out at
+Jellyfin. Back it up and restore it together with the state file, and keep it
+secret. An install set up with the [setup wizard](#setup-wizard) also keeps its
 settings in `data/settings.json` and its admin token in `data/admin-token`
 (by default; both are in the directory of `SETTINGS_FILE` when that is set):
 back them up too, and keep them secret (they hold the Jellyfin API key, the
@@ -1113,6 +1116,8 @@ For a consistent filesystem backup:
 ```sh
 docker compose stop jellypass
 cp -p data/grants.json data/grants.json.backup
+# Once household sign-in has started once (seals its recorded tokens; restore it with the state file):
+cp -p data/household-login.key data/household-login.key.backup
 # With the setup wizard:
 cp -p data/settings.json data/settings.json.backup
 cp -p data/admin-token data/admin-token.backup
@@ -1301,11 +1306,17 @@ The phone and Samsung app changes require separate app releases. See the
 [4.10.0 notes](../CHANGELOG.md#4100---2026-12-22).
 
 The next release adds [household sign-in](household-access.md#household-sign-in)
-and moves the state file to schema 10, keeping the schema 9 file as
-`<state-file>.v9.bak`. Every household starts with it off. 4.10.0 and older
-refuse a schema 10 file: to roll back, turn household sign-in off for every
-household, stop JellyPass and restore the latest `.v9.bak` (later changes are
-lost). See the [Unreleased notes](../CHANGELOG.md#unreleased).
+and moves the state file to schema 10, keeping the earlier file as
+`<state-file>.v9.bak` (`.v8.bak` or `.v7.bak` from those schemas). It also
+creates `household-login.key` beside the state file, which seals the tokens
+household sign-in records: back it up with the state file. Every household
+starts with it off. 4.10.0 and older refuse a schema 10 file. To roll back,
+turn household sign-in off for every household, wait until
+`GET /v1/household-login` shows `"pending": 0`, then stop JellyPass and restore
+that backup (later changes are lost). The older version reopens every household
+address without a household password. See
+[State and rollback](household-access.md#state-and-rollback) and the
+[Unreleased notes](../CHANGELOG.md#unreleased).
 
 Request cancelling keeps the state file at schema v7, adding `appWithdrawals`
 and a `withdrawn` mark on cancelled records. Before rolling back to 3.4.0 or
@@ -1555,16 +1566,19 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `PUT` | `/v1/grants/{itemId}/groups` | Replace assigned groups; supports `?dryRun=true`. |
 | `PUT` | `/v1/grants/{itemId}/manual` | Set manual users/groups; supports `?dryRun=true`. |
 | `POST` | `/v1/grants/{itemId}/remap` | Move a grant to another Jellyfin item (`{"toItemId": "..."}`), merging with any grant already there; supports `?dryRun=true`. |
-| `GET` | `/v1/groups` | List groups with each household's canonical address (`householdUrl`) and every address that selects it (`householdAddresses`, canonical first, the legacy one last), while the household gateway is on, its country filter (`originCountries`, empty while off), and its household sign-in summary (`householdLogin`: `required`, `passwordSet`, `passwordChangedAt`, `devices` as a count). |
+| `GET` | `/v1/groups` | List groups with each household's canonical address (`householdUrl`) and every address that selects it (`householdAddresses`, canonical first, the legacy one last), while the household gateway is on, its country filter (`originCountries`, empty while off), and its household sign-in summary (`householdLogin`: `required`, `passwordSet`, `passwordChangedAt`, `devices` as a count, and `revocations`: `{pending, failed}`). |
 | `GET` | `/v1/groups/{groupId}/addresses` | A household's mapped `origin` and `aliases`, its `legacy` address if any, and `householdUrl`. |
 | `PUT` | `/v1/groups/{groupId}/addresses` | Set a household's addresses: `{"origin": "https://media.example.com", "aliases": [...]}`. `409 address_conflict` for an address another household (or the legacy rule) has, `400 address_invalid` for one that is not an origin. Takes effect at once. |
 | `DELETE` | `/v1/groups/{groupId}/addresses` | Remove a household's mapped addresses (its legacy one stays). |
-| `GET` | `/v1/groups/{groupId}/household-login` | A household's [household sign-in](household-access.md#household-sign-in): `required`, `passwordSet`, `passwordChangedAt`, and its signed-in `devices` (each with `id`, `label`, `carrier`, `origin`, `createdAt`, `lastSeenAt`, `expiresAt` and how many `profiles` are signed in on it; never a secret or token). |
-| `PUT` | `/v1/groups/{groupId}/household-login` | `{"required": true}` or `false`: the **Require household sign-in** switch. Turning it on is refused without a password (`409 household_password_not_set`) and refuses every token issued before; the phone app, TVs and third-party apps cannot sign in to that household while it is on. |
+| `GET` | `/v1/groups/{groupId}/household-login` | A household's [household sign-in](household-access.md#household-sign-in): `required`, `passwordSet`, `passwordChangedAt`, and its signed-in `devices` (each with `id`, `label`, `carrier`, `origin`, `createdAt`, `lastSeenAt`, `expiresAt` and how many `profiles` are signed in on it; never a secret or token), and `revocations`: `{pending, failed}`, the household's tokens still to be signed out at Jellyfin and how many of them could not be so far. |
+| `PUT` | `/v1/groups/{groupId}/household-login` | `{"required": true}` or `false`: the **Require household sign-in** switch. Turning it on is refused without a password (`409 household_password_not_set`) and refuses every token issued before; the phone app, TVs and third-party apps cannot sign in to that household while it is on. Turning it off signs out, at Jellyfin, every token it recorded. |
 | `PUT` | `/v1/groups/{groupId}/household-login/password` | Set or change the household password: `{"password": "..."}` (8 to 256 characters, no control characters; `400 password_invalid` otherwise). Signs out every device of the household. |
 | `DELETE` | `/v1/groups/{groupId}/household-login/password` | Clear it, signing out every device. Refused while the switch is on (`409 household_sign_in_required_on`). |
 | `DELETE` | `/v1/groups/{groupId}/household-login/devices` | Sign out every device of the household: their tokens are refused at once, their connections closed, and they are revoked at Jellyfin. |
-| `DELETE` | `/v1/groups/{groupId}/household-login/devices/{deviceId}` | Sign out one device (`404 device_not_found` for an unknown one). |
+| `DELETE` | `/v1/groups/{groupId}/household-login/devices/{deviceId}` | Sign out one device (`404 device_not_found` for an unknown one). Every household sign-in change that ends sessions or tokens answers `503` with `code: "not_saved"` when it is in effect but the state file could not be written; JellyPass keeps retrying the write. |
+| `GET` | `/v1/household-login` | Across households: `tokenKeyAvailable` (whether `household-login.key` could be read) and `revocations`: `{pending, failed}`, the tokens household sign-in still has to sign out at Jellyfin, and how many could not be so far (no key, or Jellyfin kept failing for 7 days). Must show `"pending": 0` before a rollback. |
+| `POST` | `/v1/household-login/revocations/retry` | Retry every queued revocation now (after restoring the key and restarting, or once Jellyfin is back). |
+| `DELETE` | `/v1/household-login/revocations/failed` | Drop the revocations that could not be sent, once you signed those tokens out at Jellyfin another way (Jellyfin's dashboard, Devices). |
 | `GET` | `/v1/groups/{groupId}/kids` | A household's Kids mode: `enabled`, `profileIds`, each member with `name`, `isAdministrator` and `kidsProfile`, and the bound `devices` (each DeviceId only as a hash, `device`). |
 | `PUT` | `/v1/groups/{groupId}/kids` | `{"enabled": true}` and/or `{"profileIds": [...]}`. A kids profile must be a member, never a Jellyfin administrator, and a kids profile of one household only (`400` otherwise), checked on every save that sets profiles or leaves Kids mode on, a switch-only one included; turning Kids mode off is never refused and does not need Jellyfin, so it works while Jellyfin is down. A kids profile promoted to administrator later is dropped from Kids mode within 10 seconds, and from the saved profiles with a warning. Turning Kids mode off ignores bindings and keeps profiles and bindings. |
 | `GET` | `/v1/groups/{groupId}/kids/recent-devices` | Devices recently used with the household (seen on its address since JellyPass started, and Jellyfin's `GET /Devices`), kept only when the user who last used one is a member; bound ones left out. Each is identified by `key` (a hash), never by its DeviceId. |
@@ -1624,7 +1638,9 @@ uses its own token and is not origin- or type-checked.
   relies on the HTTP host authority and the exact address map; JellyPass never
   reads `X-Forwarded-Host` to choose a household.
 - Restrict state-file and backup permissions; they contain media names and
-  Jellyfin user identifiers.
+  Jellyfin user identifiers. With `household-login.key` beside it, the state file
+  also yields the Jellyfin tokens of devices signed in through household sign-in
+  (see [The token key](household-access.md#revoking-tokens-at-jellyfin)).
 - Maintain a separate Jellyfin administrator recovery origin.
 - Review [SECURITY.md](../SECURITY.md) and report vulnerabilities privately through
   GitHub Security Advisories.

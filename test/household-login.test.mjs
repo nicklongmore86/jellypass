@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { describe, it } from 'node:test';
 import { HouseholdLogin, tokenHash, MAX_SESSIONS_PER_HOUSEHOLD, MAX_TOKENS_PER_SESSION, SESSION_IDLE_MS } from '../dist/household-login.js';
 import { GrantStore } from '../dist/store.js';
+import { TokenVault } from '../dist/token-vault.js';
 import { ADMIN_HOST, ALICE, ANN, BOB, HOST_A, HOST_B, ITEMS, TOKENS, get, startApp, world } from './support/household-app.mjs';
 import { makeTempDir } from './support/temp-dir.mjs';
 
@@ -189,13 +190,13 @@ describe('household sign-in: the administrator', { timeout: 60_000 }, () => {
     assert.equal((await adminCall(app, 'PUT', '/v1/groups/grove/household-login/password', { password: PASSWORD, extra: 1 })).status, 400);
     assert.equal((await adminCall(app, 'PUT', '/v1/groups/nowhere/household-login/password', { password: PASSWORD })).status, 404);
     const saved = await setPassword(app);
-    assert.deepEqual(Object.keys(saved.json()).sort(), ['devices', 'passwordChangedAt', 'passwordSet', 'required', 'status']);
+    assert.deepEqual(Object.keys(saved.json()).sort(), ['devices', 'passwordChangedAt', 'passwordSet', 'required', 'revocations', 'status']);
     const view = (await adminCall(app, 'GET', '/v1/groups/grove/household-login')).json();
     assert.equal(view.passwordSet, true);
     assert.equal(view.required, false);
     const groups = (await adminCall(app, 'GET', '/v1/groups')).json();
     const grove = (groups.groups ?? groups).find((group) => group.id === 'grove');
-    assert.deepEqual({ ...grove.householdLogin, passwordChangedAt: typeof grove.householdLogin.passwordChangedAt }, { required: false, passwordSet: true, passwordChangedAt: 'string', devices: 0 });
+    assert.deepEqual({ ...grove.householdLogin, passwordChangedAt: typeof grove.householdLogin.passwordChangedAt }, { required: false, passwordSet: true, passwordChangedAt: 'string', devices: 0, revocations: { pending: 0, failed: 0 } });
     const stored = JSON.parse(await readFile(app.stateFile, 'utf8')).householdLogins.grove.password;
     assert.equal(stored.algorithm, 'scrypt');
     assert.ok(stored.N >= 1024 && stored.r >= 1 && stored.p >= 1);
@@ -691,6 +692,7 @@ describe('household sign-in: limits', { timeout: 60_000 }, () => {
 describe('household sign-in: the service', { timeout: 60_000 }, () => {
   async function service(t, options = {}) {
     const file = path.join(await makeTempDir(t, 'jfa-login-'), 'grants.json');
+    const keyFile = path.join(path.dirname(file), 'household-login.key');
     const store = new GrantStore(file);
     await store.load();
     await store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN] });
@@ -702,16 +704,13 @@ describe('household sign-in: the service', { timeout: 60_000 }, () => {
         if (jellyfin.failures > 0) { jellyfin.failures -= 1; throw new Error('Jellyfin POST /Sessions/Logout returned 503'); }
         return true;
       },
-      async deleteDevice(deviceId) {
-        calls.push(['deleteDevice', deviceId]);
-        if (jellyfin.failures > 0) { jellyfin.failures -= 1; throw new Error('Jellyfin DELETE /Devices returned 503'); }
-      },
     };
     // Real time, which a test may move ahead (the retry schedule runs on timers).
     let offset = 0;
     const login = new HouseholdLogin({
       store,
       jellyfin,
+      vault: await TokenVault.open(keyFile),
       memberIds: (id) => store.getGroup(id)?.userIds,
       addresses: () => ['https://jelly-grove.example.test'],
       now: () => Date.now() + offset,
@@ -722,22 +721,43 @@ describe('household sign-in: the service', { timeout: 60_000 }, () => {
     t.after(() => login.close());
     await login.setPassword('grove', PASSWORD);
     await login.setRequired('grove', true);
-    return { file, store, login, jellyfin, calls, advance: (ms) => { offset += ms; }, origin: 'https://jelly-grove.example.test' };
+    return { file, keyFile, store, login, jellyfin, calls, advance: (ms) => { offset += ms; }, origin: 'https://jelly-grove.example.test' };
   }
 
   it('retries a revocation Jellyfin could not take, and keeps it queued across a restart', async (t) => {
-    const { file, login, jellyfin, calls, origin } = await service(t);
+    const { file, keyFile, store, login, jellyfin, calls, origin } = await service(t);
     const unlocked = await login.unlock('grove', origin, { password: PASSWORD, carrier: 'device', label: 'TV', network: '10.0.0.1' });
     const sessionId = unlocked.session.id;
     await login.recordToken('grove', sessionId, { token: 'retry-token', userId: ALICE, deviceId: 'tv-1' });
-    jellyfin.failures = 2;
+    jellyfin.failures = 1_000;
     await login.endSession('grove', sessionId);
     assert.equal(login.token('grove', origin, tokenHash('retry-token')), undefined, 'refused at once');
     const queued = JSON.parse(await readFile(file, 'utf8')).householdLoginRevocations;
     assert.equal(queued.length, 1, 'queued in the same write that ended the session');
     assert.equal(queued[0].tokenHash, tokenHash('retry-token'));
     assert.ok(!JSON.stringify(queued).includes('retry-token'));
-    await until(() => calls.filter(([kind]) => kind === 'logout').length >= 3, 'two failures then success');
+    await until(() => calls.filter(([kind]) => kind === 'logout').length >= 2, 'it failed twice');
+    // JellyPass stops while Jellyfin still fails, and starts again from the files on disk.
+    await login.close();
+    await store.close();
+    calls.length = 0;
+    jellyfin.failures = 1;
+    const reloaded = new GrantStore(file);
+    await reloaded.load();
+    assert.equal(reloaded.getLoginRevocations().length, 1, 'still queued after the restart');
+    const restarted = new HouseholdLogin({
+      store: reloaded,
+      jellyfin,
+      vault: await TokenVault.open(keyFile),
+      memberIds: (id) => reloaded.getGroup(id)?.userIds,
+      addresses: () => [origin],
+      scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },
+      revokeRetry: { firstMs: 20, maxMs: 40, signOutDelayMs: 0 },
+    });
+    t.after(() => restarted.close());
+    await restarted.start();
+    await until(() => calls.filter(([kind]) => kind === 'logout').length >= 2, 'one more failure then success');
+    assert.deepEqual(calls.map(([kind, token]) => [kind, token]), [['logout', 'retry-token'], ['logout', 'retry-token']], 'exactly that token, unsealed with the key from its file');
     await until(async () => (JSON.parse(await readFile(file, 'utf8')).householdLoginRevocations ?? []).length === 0, 'the queue emptied');
   });
 
@@ -769,34 +789,6 @@ describe('household sign-in: the service', { timeout: 60_000 }, () => {
     assert.deepEqual(calls, [['logout', 'gone-token']]);
   });
 
-  it('revokes by DeviceId after a restart, when only the token\'s hash is known, unless another live token shares it', async (t) => {
-    const { file, store, login, calls, origin } = await service(t);
-    const first = await login.unlock('grove', origin, { password: PASSWORD, carrier: 'device', label: 'A', network: '10.0.0.1' });
-    const second = await login.unlock('grove', origin, { password: PASSWORD, carrier: 'device', label: 'B', network: '10.0.0.2' });
-    await login.recordToken('grove', first.session.id, { token: 'old-token-1', userId: ALICE, deviceId: 'shared-device' });
-    await login.recordToken('grove', second.session.id, { token: 'old-token-2', userId: ANN, deviceId: 'shared-device' });
-    await login.recordToken('grove', first.session.id, { token: 'old-token-3', userId: ANN, deviceId: 'own-device' });
-    await login.close();
-    // Restarted: nothing in memory.
-    const reloaded = new GrantStore(file);
-    await reloaded.load();
-    const restarted = new HouseholdLogin({
-      store: reloaded,
-      jellyfin: { logout: async (token) => { calls.push(['logout', token]); return true; }, deleteDevice: async (id) => { calls.push(['deleteDevice', id]); } },
-      memberIds: (id) => reloaded.getGroup(id)?.userIds,
-      addresses: () => [origin],
-      scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },
-      revokeRetry: { firstMs: 20, maxMs: 40, signOutDelayMs: 0 },
-    });
-    t.after(() => restarted.close());
-    calls.length = 0;
-    await restarted.endSession('grove', first.session.id, 'admin_sign_out');
-    await until(() => reloaded.getLoginRevocations().length === 0, 'revocations done');
-    assert.deepEqual(calls, [['deleteDevice', 'own-device']], 'the shared DeviceId is left to Jellyfin while another live token uses it');
-    assert.equal(restarted.token('grove', origin, tokenHash('old-token-1')), undefined, 'still refused');
-    void store;
-  });
-
   it('ends sessions that were idle too long, and refuses a session ended in the middle of recording', async (t) => {
     const { login, origin, advance } = await service(t);
     const unlocked = await login.unlock('grove', origin, { password: PASSWORD, carrier: 'cookie', label: 'Browser', network: '10.0.0.1' });
@@ -817,7 +809,7 @@ describe('household sign-in: the service', { timeout: 60_000 }, () => {
     const change = login.setPassword('grove', OTHER_PASSWORD);
     const results = await Promise.all(attempts);
     await change;
-    assert.ok(results.every((result) => ['unlocked', 'invalid_password', 'busy', 'limited'].includes(result.status)));
+    assert.ok(results.every((result) => ['unlocked', 'invalid_password', 'busy', 'limited', 'changed'].includes(result.status)));
     assert.ok(results.some((result) => result.status === 'busy'), 'a full queue answers busy, it does not pile up');
     assert.equal(login.view('grove').devices.length, 0, 'every session from the old password ended with it');
   });
@@ -831,7 +823,7 @@ describe('household sign-in: state file (schema 10)', { timeout: 60_000 }, () =>
   }
   const base = { version: 10, grants: {}, groups: { grove: { id: 'grove', name: 'Grove', userIds: [ALICE], appEnabled: true, tvAddonEnabled: false } }, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
   const password = { algorithm: 'scrypt', N: 1024, r: 8, p: 1, keyLength: 32, salt: Buffer.alloc(16, 1).toString('base64'), hash: Buffer.alloc(32, 2).toString('base64') };
-  const session = { secretHash: 'a'.repeat(64), carrier: 'cookie', label: 'Browser', origin: 'https://jelly-grove.example.test', createdAt: '2026-12-01T00:00:00.000Z', lastSeenAt: '2026-12-01T00:00:00.000Z', expiresAt: '2027-03-01T00:00:00.000Z', tokens: { ['b'.repeat(64)]: { userId: ALICE, deviceId: 'd', mintedAt: '2026-12-01T00:00:00.000Z' } } };
+  const session = { secretHash: 'a'.repeat(64), carrier: 'cookie', label: 'Browser', origin: 'https://jelly-grove.example.test', createdAt: '2026-12-01T00:00:00.000Z', lastSeenAt: '2026-12-01T00:00:00.000Z', expiresAt: '2027-03-01T00:00:00.000Z', tokens: { ['b'.repeat(64)]: { userId: ALICE, deviceId: 'd', mintedAt: '2026-12-01T00:00:00.000Z', sealed: `v1.${'A'.repeat(16)}.${'B'.repeat(20)}.${'C'.repeat(22)}` } } };
 
   it('loads a valid household sign-in entry and keeps it byte for byte', async (t) => {
     const text = JSON.stringify({ ...base, householdLogins: { grove: { required: true, password, passwordChangedAt: '2026-12-01T00:00:00.000Z', sessions: { ['c'.repeat(32)]: session } } } });

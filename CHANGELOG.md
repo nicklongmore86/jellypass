@@ -26,13 +26,20 @@ up the state file first. The upgrade keeps the schema 9 file as
 `grants.json.v9.bak` (or a timestamped `grants.json.v9.<time>.<id>.bak`, named
 in the log, when a different backup is already there). Every household starts
 with household sign-in off, so nothing changes until an administrator turns it
-on. 4.10.0 and older refuse a schema 10 state file and leave it unchanged. To
-roll back, stop JellyPass and restore the latest `.v9.bak` to the state path.
-Changes made since the upgrade are lost, including grants, groups and household
-sign-in. Tokens issued through household sign-in are not revoked by a rollback.
-Before rolling back, turn household sign-in off for every household, or sign
-their devices out. The household app API is unchanged (`v1`, `apiVersion` 7),
-so the phone and Samsung apps need no update.
+on. 4.10.0 and older refuse a schema 10 state file and leave it unchanged.
+JellyPass also creates `household-login.key` next to the state file (mode
+`0600`): the key that seals the tokens household sign-in records, so it can sign
+exactly them out at Jellyfin after a restart. Back it up with the state file and
+restore both together. To roll back: turn household sign-in off for every
+household (which signs its tokens out at Jellyfin), wait until
+`GET /v1/household-login` (or the admin site) shows no pending revocations,
+then stop JellyPass and restore the backup the upgrade wrote (the latest
+`.v9.bak`, or `.v8.bak`/`.v7.bak` if you upgraded from that schema) to the state
+path. Changes made since the upgrade are lost, including grants, groups and
+household sign-in. **The older version has no household sign-in: it reopens
+every household address without a household password.** The household app API
+is unchanged (`v1`, `apiVersion` 7), so the phone and Samsung apps need no
+update.
 
 ### Added
 
@@ -63,7 +70,14 @@ so the phone and Samsung apps need no update.
   admin site or with `DELETE /v1/groups/{id}/household-login/devices[/{deviceId}]`.
   A device can also sign itself out on the household address. JellyPass then
   refuses that device's tokens at once, closes their WebSockets and streams,
-  and revokes them at Jellyfin, retrying if Jellyfin cannot be reached.
+  and revokes them at Jellyfin by the token itself (never by deleting a
+  device another session may share), retrying if Jellyfin cannot be reached,
+  after a restart too. Tokens that could not be revoked so far are shown in the
+  admin site and in `GET /v1/household-login`;
+  `POST /v1/household-login/revocations/retry` retries them now, and
+  `DELETE /v1/household-login/revocations/failed` clears those you signed out
+  at Jellyfin another way. Turning **Require household sign-in** off signs out
+  every token it recorded, too.
   Changing or resetting the password signs out every device of the household,
   and so does removing the household. Removing a member ends that member's
   tokens. Removing an address ends the device sessions that were unlocked on it.
@@ -73,6 +87,21 @@ so the phone and Samsung apps need no update.
 - Jellyfin's own address still accepts a blank password for a profile that has
   none, so household sign-in protects only the household's JellyPass address.
   Managed profile passwords are a later step.
+- Anyone who can read both the state file and `household-login.key` (the data
+  directory, or a backup of it) can unseal the tokens of devices signed in
+  through household sign-in now. Keep the data directory as private as
+  Jellyfin's own.
+- If the state file cannot be written when devices are signed out, they are
+  signed out in memory at once and their tokens revoked at Jellyfin, the admin
+  API answers `503` (`not_saved`) and JellyPass keeps retrying the write. If
+  the disk never recovers before JellyPass stops, those device sessions come
+  back after a restart (their tokens no longer work at Jellyfin).
+- An attacker with on the order of a thousand or more networks can keep new
+  devices on new networks waiting to unlock while the attack lasts. Devices
+  already signed in, and known devices, are not affected.
+- `GET /Branding/Configuration` stays public, as on every Jellyfin server: the
+  login disclaimer you write in Jellyfin is shown verbatim to anyone who
+  reaches a household address.
 
 
 ## [4.10.0] - 2026-12-22

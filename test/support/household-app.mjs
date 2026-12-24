@@ -20,6 +20,7 @@ import { makeServers } from '../../dist/server.js';
 import { BackgroundTasks } from '../../dist/shutdown.js';
 import { GrantStore } from '../../dist/store.js';
 import { TmdbClient } from '../../dist/tmdb.js';
+import { TokenVault } from '../../dist/token-vault.js';
 import { seerrFixture } from './seerr-fixtures.mjs';
 import { tmdbFixture } from './tmdb-fixtures.mjs';
 import { makeTempDir } from './temp-dir.mjs';
@@ -1166,7 +1167,8 @@ export async function startApp(t, state = world(), options = {}) {
     ...(options.householdLogin === false ? {} : {
       householdLogin: {
         store,
-        jellyfin: { logout: (token) => jellyfinClient.logoutToken(token), deleteDevice: (deviceId) => jellyfinClient.deleteDevice(deviceId) },
+        jellyfin: { logout: (token) => jellyfinClient.logoutToken(token), tokenWorks: (token) => jellyfinClient.tokenWorks(token) },
+        vault: await TokenVault.open(path.join(path.dirname(stateFile), 'household-login.key')),
         scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },
         unlockFailureDelayMs: options.unlockFailureDelayMs ?? 0,
         ...(options.householdLoginOptions ?? {}),

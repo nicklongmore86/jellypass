@@ -105,7 +105,8 @@ button:disabled { opacity: 0.6; cursor: progress; }
 [hidden] { display: none !important; }
 `;
 
-const SCRIPT = `'use strict';
+/** The page's script (exported for tests, which run it against a stand-in page). */
+export const PAGE_SCRIPT = `'use strict';
 (function () {
   var params = new URLSearchParams(location.search);
   // Only back into this address's own Jellyfin web or household app: never another site, never a scheme.
@@ -173,13 +174,16 @@ const SCRIPT = `'use strict';
         return;
       }
       var wait = Number(response.headers.get('Retry-After'));
-      error.textContent = response.status === 401 ? 'That household password is not right. Check it and try again.'
-        : response.status === 429 ? 'Too many tries. Wait ' + (wait > 0 ? wait + ' seconds' : 'a moment') + ' and try again.'
-        : response.status === 409 ? 'Household sign-in is not set up for this address.'
-        : 'Signing in did not work just now. Try again shortly.';
-      input.setAttribute('aria-invalid', 'true');
-      input.focus();
-      input.select();
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        error.textContent = response.status === 401 ? 'That household password is not right. Check it and try again.'
+          : response.status === 429 ? 'Too many tries. Wait ' + (wait > 0 ? wait + ' seconds' : 'a moment') + ' and try again.'
+          : response.status === 409 && body && body.error === 'household_sign_in_changed' ? 'Household sign-in changed while this device was signing in. Try again.'
+          : response.status === 409 ? 'Household sign-in is not set up for this address.'
+          : 'Signing in did not work just now. Try again shortly.';
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        input.select();
+      });
     }, function () {
       error.textContent = 'This address cannot be reached. Check the connection and try again.';
     }).then(function () {
@@ -191,8 +195,15 @@ const SCRIPT = `'use strict';
   $('sign-out').addEventListener('click', function () {
     var button = $('sign-out');
     button.disabled = true;
-    call('sign-out', {}).then(function () {
-      return load('This device is signed out of the household.');
+    // Signed out only when the server says so: any other answer says it did not work, or was not saved.
+    call('sign-out', {}).then(function (response) {
+      if (response.ok) return load('This device is signed out of the household.');
+      if (response.status === 401) return load('This device was not signed in to the household.');
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        status.textContent = body && body.error === 'sign_out_not_saved'
+          ? 'This device is signed out for now, but JellyPass could not save that, so it may be signed in again after a restart. Tell the server\u2019s administrator.'
+          : 'Signing out did not work just now. Try again shortly.';
+      });
     }, function () {
       status.textContent = 'Signing out did not work just now. Try again shortly.';
     }).then(function () { button.disabled = false; });
@@ -204,7 +215,7 @@ const SCRIPT = `'use strict';
 const FILES: Record<string, { body: Buffer; type: string }> = {
   [LOGIN_PAGE_PATH]: { body: Buffer.from(PAGE), type: 'text/html; charset=utf-8' },
   [`${LOGIN_PAGE_PATH}household.css`]: { body: Buffer.from(STYLES), type: 'text/css; charset=utf-8' },
-  [`${LOGIN_PAGE_PATH}household.js`]: { body: Buffer.from(SCRIPT), type: 'text/javascript; charset=utf-8' },
+  [`${LOGIN_PAGE_PATH}household.js`]: { body: Buffer.from(PAGE_SCRIPT), type: 'text/javascript; charset=utf-8' },
 };
 
 /**

@@ -287,6 +287,17 @@ export interface HouseholdLoginState {
   passwordChangedAt?: string;
   /** The household's device sessions, by a random public ID (32 hex digits) that is never a secret. */
   sessions: Record<string, HouseholdDeviceSession>;
+  /**
+   * The household's sign-in generation: raised by "sign out every device", a password change or clear, and turning
+   * "Require household sign-in" on or off. An unlock checked under one generation is refused once another began.
+   */
+  epoch?: number;
+  /**
+   * Devices recently signed out by a change of the whole household (a password change, "sign out every device"): SHA-256
+   * of their device secret (hex) and until when (ISO 8601) an unlock carrying it skips the wait other clients' failures
+   * cause. Never more than MAX_SESSIONS_PER_HOUSEHOLD.
+   */
+  knownDevices?: Record<string, string>;
 }
 
 /** A household password as node:crypto's scrypt derived it, with every parameter it was derived with. */
@@ -326,19 +337,31 @@ export interface HouseholdDeviceSession {
 export interface HouseholdMintedToken {
   /** The Jellyfin user it signed in. */
   userId: string;
-  /** The DeviceId the client signed in with, to revoke the token at Jellyfin when its value is not at hand. Never logged raw. */
+  /** The DeviceId the client signed in with, as sent. Never logged raw, and never used to revoke anything. */
   deviceId: string;
   mintedAt: string;
+  /** The token itself, sealed with the token key (see token-vault.ts), to sign exactly it out at Jellyfin later. */
+  sealed: string;
 }
 
-/** A token whose device session ended but which Jellyfin has not yet confirmed revoked; retried with a growing wait. */
+/**
+ * A token whose device session ended (or that a refused sign-in issued) but which Jellyfin has not yet confirmed signed
+ * out; retried with a growing wait, never dropped until Jellyfin confirms it or the administrator dismisses it. Its
+ * sealed copy is removed with it.
+ */
 export interface PendingTokenRevocation {
   tokenHash: string;
   householdId: string;
-  deviceId: string;
   since: string;
   attempts: number;
   nextAt: string;
+  /** The token, sealed (see HouseholdMintedToken.sealed). Without it, or without the key, it cannot be sent. */
+  sealed?: string;
+  /**
+   * Why it could not be revoked at Jellyfin so far, shown to the administrator: no key to unseal it with, no sealed copy,
+   * or Jellyfin kept failing for longer than the give-up time. It is still retried.
+   */
+  failed?: 'key_unavailable' | 'no_token' | 'gave_up';
 }
 
 /**
