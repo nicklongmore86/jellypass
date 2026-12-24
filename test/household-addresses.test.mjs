@@ -112,7 +112,7 @@ describe('household address map', () => {
     };
     const app = await startApp(t, world(), { stateFile, households: [] });
     const migrated = JSON.parse(await readFile(app.stateFile, 'utf8'));
-    assert.equal(migrated.version, 9);
+    assert.equal(migrated.version, 10);
     const originalGroups = Object.fromEntries(Object.entries(migrated.groups).map(([id, { appEnabled, tvAddonEnabled, ...group }]) => {
       assert.equal(appEnabled, true);
       assert.equal(tvAddonEnabled, false);

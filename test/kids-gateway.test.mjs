@@ -855,14 +855,15 @@ describe('Kids mode on a household host', { timeout: 60_000 }, () => {
 describe('Kids mode state (grants.json)', () => {
   const V9 = { version: 9, grants: {}, groups: { grove: { id: 'grove', name: 'Grove', userIds: [ALICE, ANN], appEnabled: true, tvAddonEnabled: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }, mill: { id: 'mill', name: 'Mill', userIds: [BOB], appEnabled: true, tvAddonEnabled: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } }, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
 
-  it('loads a 4.6.0-shaped state unchanged, without writing it', async (t) => {
+  it('loads a 4.6.0-shaped state with nothing changed but its schema version (v10), keeping the v9 file as a backup', async (t) => {
     const file = path.join(await makeTempDir(t, 'jfa-kids-'), 'grants.json');
     const text = `${JSON.stringify(V9, null, 2)}\n`;
     await writeFile(file, text);
     const store = new GrantStore(file);
     await store.load();
     assert.equal(store.getHouseholdKids('grove'), undefined);
-    assert.equal(await readFile(file, 'utf8'), text);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...V9, version: 10 });
+    assert.equal(await readFile(`${file}.v9.bak`, 'utf8'), text);
   });
 
   it('keeps the map through group saves and a reload, prunes a member who leaves and drops it with its group', async (t) => {
@@ -1180,3 +1181,28 @@ for (const enabled of [true, false]) for (const getThis of [true, false]) for (c
     }
   });
 }
+
+describe('Kids mode with household sign-in required', { timeout: 60_000 }, () => {
+  it('keeps every Kids restriction: a device signed in to the household still lists and signs in only kids profiles', async (t) => {
+    const { app, aliceTvToken } = await boundApp(t);
+    assert.equal((await admin(app, 'PUT', '/v1/groups/grove/household-login/password', { password: 'kids household password' })).status, 200);
+    assert.equal((await admin(app, 'PUT', '/v1/groups/grove/household-login', { required: true })).status, 200);
+    // The TV unlocks the household (cookieless), keeping its own DeviceId, which Kids mode binds.
+    const unlocked = await get(app.port, '/jellypass/household/v1/devices', { Host: HOST_A, 'Content-Type': 'application/json' }, { method: 'POST', body: JSON.stringify({ password: 'kids household password', label: 'Kids TV' }) });
+    assert.equal(unlocked.status, 201, unlocked.text);
+    const device = { 'X-JellyPass-Device': unlocked.json().deviceSecret };
+    // A token Alice had before the switch is refused, as every one is.
+    assert.equal((await get(app.port, '/Users/Me', on(KIDS_TV, aliceTvToken))).status, 401);
+    const listed = (await get(app.port, '/Users/Public', on(KIDS_TV, undefined, device))).json().map((user) => user.Id);
+    assert.deepEqual(listed, [ANN], 'only the kids profile on the kids TV');
+    const grownUp = await get(app.port, '/Users/AuthenticateByName', { ...on(KIDS_TV, undefined, device), 'Content-Type': 'application/json' }, { method: 'POST', body: JSON.stringify({ Username: 'Alice', Pw: 'alice-pass' }) });
+    assert.equal(grownUp.status, 401);
+    assert.equal(grownUp.text, INVALID_CREDENTIALS, 'refused by Kids mode as before');
+    const kid = await get(app.port, '/Users/AuthenticateByName', { ...on(KIDS_TV, undefined, device), 'Content-Type': 'application/json' }, { method: 'POST', body: JSON.stringify({ Username: 'Ann', Pw: 'ann-pass' }) });
+    assert.equal(kid.status, 200, kid.text);
+    // Ann's recorded token still carries the kids TV's scope: a request naming another device with it is not widened.
+    const token = kid.json().AccessToken;
+    assert.equal((await get(app.port, '/Users/Me', on(KIDS_TV, token))).status, 200);
+    assert.deepEqual((await get(app.port, '/Users/Public', on(OTHER_DEVICE, token))).json().map((user) => user.Id).includes(ALICE), true, 'a grown-up device lists grown-ups, as without household sign-in');
+  });
+});

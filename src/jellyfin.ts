@@ -376,6 +376,34 @@ export class JellyfinClient {
     });
   }
 
+  /**
+   * Signs a token out at Jellyfin (`POST /Sessions/Logout` as that token): true when Jellyfin did, false when it does not
+   * know the token (401: already revoked). Throws when Jellyfin could not say; its message names no token.
+   */
+  public async logoutToken(token: string): Promise<boolean> {
+    const response = await this.#fetch('/Sessions/Logout', {
+      method: 'POST',
+      signal: AbortSignal.timeout(15_000),
+      headers: { Accept: 'application/json', Authorization: authorizationHeader('JellyPass', 'jellypass-household-sign-in', token) },
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 401) return false;
+    if (!response.ok) throw new JellyfinError(`Jellyfin POST /Sessions/Logout returned ${response.status}`, response.status);
+    return true;
+  }
+
+  /** Whether Jellyfin accepts this token (`GET /Users/Me` with it): true on 200, false on 401, throws otherwise. */
+  public async tokenWorks(token: string): Promise<boolean> {
+    const response = await this.#fetch('/Users/Me', {
+      signal: AbortSignal.timeout(15_000),
+      headers: { Accept: 'application/json', Authorization: authorizationHeader('JellyPass', 'jellypass-household-sign-in', token) },
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 401) return false;
+    if (!response.ok) throw new JellyfinError(`Jellyfin GET /Users/Me returned ${response.status}`, response.status);
+    return true;
+  }
+
   /** Every device Jellyfin knows (admin `GET /Devices`): its DeviceId, client and the user who last used it. */
   public async getDevices(): Promise<JellyfinDevice[]> {
     const answer = await this.#request<{ Items?: unknown } | undefined>('/Devices');

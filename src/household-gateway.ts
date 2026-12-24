@@ -14,7 +14,10 @@ import { DEFAULT_WS_IDLE_TIMEOUT_MS, DEFAULT_WS_UPSTREAM_IDLE_TIMEOUT_MS, type L
 import { JellyfinError } from './jellyfin.js';
 import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-response.js';
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
-import { authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
+import { authorizationFieldList, authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
+import { isSameOriginRequest } from './auth.js';
+import { browserLabel, deviceCookie, deviceSecrets, DEVICE_COOKIE, DEVICE_HEADER, DEVICE_SECRET_PATTERN, expiredDeviceCookie, tokenHash, type HouseholdLogin, type LiveSession } from './household-login.js';
+import { LOGIN_PAGE_PATH, serveLoginPage } from './household-login-page.js';
 import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
 import { applyTvCors, corsFamily } from './tv-cors.js';
@@ -88,6 +91,14 @@ const DEFAULT_SIGN_OUT_TIMEOUT_MS = 15_000;
 /** The client metadata Jellyfin requires of every sign-in: without any of it Jellyfin refuses with a 400. */
 const LOGIN_CLIENT_FIELDS = ['client', 'device', 'deviceid', 'version'];
 const APP_PATH = '/jellypass/app';
+/** Household sign-in's page and API (see household-login.ts); never proxied to Jellyfin. */
+const HOUSEHOLD_LOGIN_PATH = '/jellypass/household';
+/** The one answer to every request household sign-in refuses: no live device session, or a token none recorded. */
+const SIGN_IN_REQUIRED = { error: 'household_sign_in_required' };
+/** What jellyfin-web 12 sends as its token before anyone signs in: no token at all. */
+const TOKEN_PLACEHOLDERS = new Set(['null', 'undefined']);
+/** Largest unlock request body, in bytes. */
+const MAX_UNLOCK_BODY_BYTES = 4 * 1024;
 /** The TV add-on's files, on a household host it is on for (see docs/tv-addon.md). */
 const TV_PATH = '/jellypass/tv';
 /** The routes Jellyfin answers with Jellyfin web's page: `/web/` (the trailing slash is not part of a route) and `/web/index.html`. */
@@ -189,6 +200,22 @@ export interface HouseholdGatewayOptions {
     seen(householdId: string, device: SeenDevice): void;
     refused(path: KidsRefusalPath): void;
   };
+  /**
+   * Household sign-in (household-login.ts): its page and API at /jellypass/household on every household address, and,
+   * for a household that requires it, the gate in front of everything else (see HouseholdGateway.#gate). Without it
+   * /jellypass/household answers 404 and nothing is gated.
+   */
+  householdLogin?: HouseholdLogin;
+}
+
+/** What household sign-in decided a request may do (see HouseholdGateway.#gate). */
+interface GateDecision {
+  /** The household requires household sign-in. */
+  required: boolean;
+  /** The live device session the request's cookie or device secret names, if any. */
+  session?: LiveSession;
+  /** The recorded tokens the request carries (hashes), all of one live session. */
+  tokens: string[];
 }
 
 /** Jellyfin's whole answer, as read by {@link HouseholdGateway.#sendWhole}. */
@@ -242,6 +269,7 @@ export class HouseholdGateway {
   readonly #appAssets: HouseholdGatewayOptions['appAssets'];
   readonly #tvAddon: HouseholdGatewayOptions['tvAddon'];
   readonly #kids: HouseholdGatewayOptions['kids'];
+  readonly #login: HouseholdLogin | undefined;
   readonly #webSocketIdleTimeoutMs: number;
   readonly #webSocketUpstreamIdleTimeoutMs: number;
   readonly #debug: boolean;
@@ -274,6 +302,7 @@ export class HouseholdGateway {
     this.#appAssets = options.app ? options.appAssets : undefined;
     this.#tvAddon = options.tvAddon;
     this.#kids = options.kids;
+    this.#login = options.householdLogin;
   }
 
   /**
@@ -301,6 +330,26 @@ export class HouseholdGateway {
       // Jellyfin might route it otherwise than the gateway reads it, so no check here can be trusted to apply.
       writeJson(response, 400, { error: 'invalid_request' }, NEVER_STORE);
       return;
+    }
+    if (decision.kind === 'householdLogin') {
+      await this.#householdLoginRoute(request, response, route as string, householdId, origin);
+      return;
+    }
+    // Household sign-in comes before every other check: for a household that requires it, nothing is listed, signed in
+    // or accepted without a live device session, and a token works only if one was recorded for it.
+    const gate = this.#gate(request, response, requestUrl, route as string, decision, householdId, origin);
+    if (gate === undefined) return;
+    if (gate.tokens.length) {
+      if (route === LOGOUT_PATH && request.method === 'POST') {
+        // A profile's sign-out: its token is refused from now on and its other connections close, before the sign-out
+        // is relayed (this request itself is not one of them).
+        const plain = new Map(presentedTokens(request, requestUrl).tokens.map((token) => [tokenHash(token), token]));
+        for (const hash of gate.tokens) await this.#login?.forgetToken(householdId, hash, plain.get(hash));
+      } else {
+        // Its open streams close the moment its session ends or the profile signs out.
+        const untrack = gate.tokens.map((hash) => this.#login?.track(hash, () => response.destroy()));
+        response.once('close', () => untrack.forEach((done) => done?.()));
+      }
     }
     // Every membership check below but sign-out's uses the request's scope: on a device bound to the household's Kids
     // mode, the kids profiles alone (see kids-scope.ts). Sign-out uses every member, so it never waits for the scope.
@@ -352,7 +401,7 @@ export class HouseholdGateway {
         await this.#proxyPublicUsers(request, response, memberIds);
         return;
       case 'branding':
-        await this.#proxyBrandingConfiguration(request, response);
+        await this.#proxyBrandingConfiguration(request, response, gate.required ? (gate.session ? 'signed_in' : 'signed_out') : undefined);
         return;
       // Quick Connect signs in whoever authorizes the code, member or not, so no household host offers it: whether it
       // is enabled is always false, and every other Quick Connect call is refused alike, without asking Jellyfin.
@@ -373,7 +422,7 @@ export class HouseholdGateway {
         await this.#proxySignOut(request, response, requestUrl, householdId, [...householdMemberIds], this.#app as HouseholdAppHandler);
         return;
       case 'signIn':
-        await this.#proxyHouseholdLogin(request, response, householdId, memberIds, scope);
+        await this.#proxyHouseholdLogin(request, response, householdId, memberIds, scope, gate.required ? gate.session : undefined);
         return;
       case 'signInById':
         await this.#refuseSignInById(request, response);
@@ -459,7 +508,7 @@ export class HouseholdGateway {
       if (further === undefined && route.startsWith('/users/')) return undefined;
       // Preserve existing 400s for ambiguous app/sign-in/Quick Connect paths. Unknown relay paths stay fixed 404s.
       if (further && historicallyRefusedPluginRoute(further)) return undefined;
-      if (further && ['app', 'signIn', 'signInById', 'publicUsers', 'quickConnect', 'quickConnectEnabled'].includes(this.#decideRoute(method, further, query, tv).kind)) return undefined;
+      if (further && ['app', 'householdLogin', 'signIn', 'signInById', 'publicUsers', 'quickConnect', 'quickConnectEnabled'].includes(this.#decideRoute(method, further, query, tv).kind)) return undefined;
       return decision;
     }
     const further = furtherDecodedRoute(route);
@@ -471,6 +520,7 @@ export class HouseholdGateway {
   #decideRoute(method: string | undefined, route: string, query: URLSearchParams, tv: boolean): RouteDecision {
     if (!['GET', 'HEAD', 'POST', 'DELETE', 'OPTIONS'].includes(method ?? 'GET')) return { kind: 'unknownRoute' };
     if (isAppRoute(route)) return { kind: 'app' };
+    if (route === HOUSEHOLD_LOGIN_PATH || route.startsWith(`${HOUSEHOLD_LOGIN_PATH}/`)) return { kind: 'householdLogin' };
     if (tv && (route === TV_PATH || route.startsWith(`${TV_PATH}/`))) return { kind: 'tvAsset' };
     if (tv && (method === 'GET' || method === 'HEAD') && WEB_PAGE_ROUTES.has(route)) return { kind: 'webPage' };
     if (method === 'GET' && route === PUBLIC_USERS_PATH) return { kind: 'publicUsers' };
@@ -500,7 +550,7 @@ export class HouseholdGateway {
   }
 
   /** Answers or relays a WebSocket upgrade. Throws, or rejects, only on an error of its own: the caller then closes `socket`. */
-  public handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, householdId: string): void | Promise<void> {
+  public handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, householdId: string, origin?: string): void | Promise<void> {
     const exchange = this.#exchange();
     // Node's HTTP server detaches its own socket error listener before emitting 'upgrade', so a client
     // reset (ECONNRESET/EPIPE) on an unguarded upgrade socket is an unhandled 'error' event that kills the process.
@@ -539,6 +589,19 @@ export class HouseholdGateway {
       return;
     }
     const requestUrl = new URL(request.url ?? '/', 'http://localhost');
+    let gate: GateDecision | undefined;
+    if (this.#login && origin !== undefined) {
+      const refusal = this.#gateRefusal(request, requestUrl, route, decision, householdId, origin, true);
+      if (typeof refusal === 'object' && 'status' in refusal) {
+        const body = JSON.stringify(refusal.body);
+        socket.end(`HTTP/1.1 ${refusal.status} ${refusal.status === 400 ? 'Bad Request' : 'Unauthorized'}\r\n${neverStoreHeaders()}Content-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+        return;
+      }
+      gate = refusal;
+      // A recorded token's socket closes the moment its session ends or the profile signs out.
+      const untrack = gate.tokens.map((hash) => this.#login?.track(hash, () => socket.destroy()));
+      socket.once('close', () => untrack.forEach((done) => done?.()));
+    }
     const credentials = this.#credentials(request, requestUrl);
     if (!carriesToken(credentials)) {
       this.#relayUpgrade(request, socket, head, exchange);
@@ -702,6 +765,230 @@ export class HouseholdGateway {
     return sockets.length;
   }
 
+
+  /**
+   * Household sign-in's decision on a request (see #gateRefusal), with a refusal answered here: undefined once answered.
+   */
+  #gate(request: IncomingMessage, response: ServerResponse, requestUrl: URL, route: string, decision: RouteDecision, householdId: string, origin: string): GateDecision | undefined {
+    if (!this.#login) return { required: false, tokens: [] };
+    const outcome = this.#gateRefusal(request, requestUrl, route, decision, householdId, origin, false);
+    if (!('status' in outcome)) {
+      if (outcome.tokens.length) this.#login.seen(householdId, clientNetwork(this.#clientAddress(request)));
+      return outcome;
+    }
+    if (outcome.status === 200) writeJson(response, 200, [], NEVER_STORE);
+    else if (outcome.status === 302) {
+      response.writeHead(302, { Location: outcome.location as string, ...NEVER_STORE, 'Content-Length': '0' });
+      response.end();
+    } else writeJson(response, outcome.status, outcome.body, NEVER_STORE);
+    return undefined;
+  }
+
+  /**
+   * What household sign-in decides for a request, on a household that requires it (on any other, everything passes as
+   * before): a refusal (`status`), or what it may do.
+   *
+   * - A device secret in the request target is refused (400 `device_secret_in_url`): secrets travel only in the cookie
+   *   or the X-JellyPass-Device header.
+   * - Its device secrets (every cookie and header line) must name at most one live session, of this household and this
+   *   address; anything else is refused.
+   * - Every token it carries, in every form Jellyfin reads one or might (see presentedTokens), must have been recorded for
+   *   one and the same live session of this household on this address, and for that session's cookie or header if it
+   *   carries one too. jellyfin-web 12's `Token="null"` placeholder is no token. A token is enough on its own after
+   *   that, so players and casting devices that are given it keep working; a DeviceId proves nothing.
+   * - Without a token, only what a client needs to start is relayed (see tokenlessAllowed): the sign-in page's files,
+   *   Jellyfin web's files, public server information and branding, item images, and Quick Connect's and password
+   *   recovery's fixed refusals. With a live session it may also list the household's profiles and sign in (from its own
+   *   origin when its session is a cookie's); without one the profile list is `[]`, every sign-in route is refused, and
+   *   a browser asking for Jellyfin web's entry page is sent to the sign-in page.
+   */
+  #gateRefusal(request: IncomingMessage, requestUrl: URL, route: string, decision: RouteDecision, householdId: string, origin: string, upgrade: boolean): GateDecision | { status: number; body?: unknown; location?: string } {
+    const login = this.#login as HouseholdLogin;
+    if (!login.settings(householdId).required) return { required: false, tokens: [] };
+    if (secretInTarget(request.url ?? '/')) return { status: 400, body: { error: 'device_secret_in_url' } };
+    const secrets = deviceSecrets(request);
+    const found = login.session(householdId, origin, [...secrets.cookies, ...secrets.headers]);
+    if (found.conflict) return { status: 401, body: SIGN_IN_REQUIRED };
+    const session = found.session;
+    const presented = presentedTokens(request, requestUrl);
+    if (presented.tokens.length) {
+      let owner: string | undefined;
+      const hashes: string[] = [];
+      for (const token of presented.tokens) {
+        const hash = tokenHash(token);
+        const recorded = login.token(householdId, origin, hash);
+        if (!recorded || (owner !== undefined && owner !== recorded.sessionId)) return { status: 401, body: SIGN_IN_REQUIRED };
+        owner = recorded.sessionId;
+        hashes.push(hash);
+        login.learnToken(hash, token);
+      }
+      if (session && session.id !== owner) return { status: 401, body: SIGN_IN_REQUIRED };
+      // A sign-in that carries a recorded token (and no cookie) signs in on that token's session.
+      const own = session ?? login.liveSession(householdId, owner as string);
+      return { required: true, ...(own ? { session: own } : {}), tokens: hashes };
+    }
+    const method = request.method ?? 'GET';
+    if (upgrade) return { status: 401, body: SIGN_IN_REQUIRED };
+    // A preflight carries no credentials and acts on nothing.
+    if (method === 'OPTIONS') return { required: true, ...(session ? { session } : {}), tokens: [] };
+    const pass: GateDecision = { required: true, ...(session ? { session } : {}), tokens: [] };
+    switch (decision.kind) {
+      case 'publicUsers':
+        return session ? pass : { status: 200 };
+      case 'signIn':
+        if (!session) return { status: 401, body: SIGN_IN_REQUIRED };
+        // A browser's cookie goes with requests other sites make: a sign-in on it must come from this address's own pages.
+        if (session.carrier === 'cookie' && secrets.headers.length === 0 && !isSameOriginRequest(request)) return { status: 403, body: { error: 'cross_origin_request_refused' } };
+        return pass;
+      case 'signInById':
+      case 'signOut':
+        return { status: 401, body: SIGN_IN_REQUIRED };
+      case 'quickConnect':
+      case 'quickConnectEnabled':
+      case 'forgotPassword':
+      case 'branding':
+      case 'webPage':
+      case 'tvAsset':
+      case 'unknownRoute':
+      case 'notFound':
+        return pass;
+      case 'app':
+        return isAppApiRoute(route) ? { status: 401, body: SIGN_IN_REQUIRED } : pass;
+      case 'userImage':
+        return session && (method === 'GET' || method === 'HEAD') ? pass : { status: 401, body: SIGN_IN_REQUIRED };
+      case 'proxy':
+        if (!session && (method === 'GET' || method === 'HEAD') && (route === '/' || route === '/web') && !/^\/web\/index\.html$/i.test(requestUrl.pathname)) {
+          return { status: 302, location: `${LOGIN_PAGE_PATH}?next=${encodeURIComponent('/web/')}` };
+        }
+        return tokenlessAllowed(method, route) ? pass : { status: 401, body: SIGN_IN_REQUIRED };
+      default:
+        return { status: 401, body: SIGN_IN_REQUIRED };
+    }
+  }
+
+  /**
+   * Household sign-in's own page and API at /jellypass/household (see household-login.ts and household-login-page.ts),
+   * on every household address, whether the household requires it or not:
+   *
+   * - `GET /jellypass/household/` and its two files: the sign-in page.
+   * - `GET /jellypass/household/v1/status`: `{ required, available, unlocked, device }` for this device.
+   * - `POST /jellypass/household/v1/unlock` `{password}`: a browser's unlock; sets the device cookie.
+   * - `POST /jellypass/household/v1/devices` `{password, label?}`: a cookieless device's unlock; its device secret comes
+   *   back once in the body (201) and is sent in the X-JellyPass-Device header from then on.
+   * - `POST /jellypass/household/v1/sign-out`: signs this device out of the household.
+   *
+   * Every POST must declare a JSON body; one authenticated by the cookie must come from the address's own pages.
+   */
+  async #householdLoginRoute(request: IncomingMessage, response: ServerResponse, route: string, householdId: string, origin: string): Promise<void> {
+    for (const [name, value] of Object.entries(NEVER_STORE)) response.setHeader(name, value);
+    const login = this.#login;
+    if (!login) {
+      writeJson(response, 404, { error: 'not_found' });
+      return;
+    }
+    const pathname = (request.url ?? '/').split('?', 1)[0] as string;
+    if (serveLoginPage(request, response, pathname)) return;
+    if (secretInTarget(request.url ?? '/')) {
+      writeJson(response, 400, { error: 'device_secret_in_url' });
+      return;
+    }
+    const secrets = deviceSecrets(request);
+    const found = login.session(householdId, origin, [...secrets.cookies, ...secrets.headers]);
+    const fromCookie = secrets.headers.length === 0;
+    if (route === `${HOUSEHOLD_LOGIN_PATH}/v1/status` && (request.method === 'GET' || request.method === 'HEAD')) {
+      const settings = login.settings(householdId);
+      const device = found.session ? login.device(householdId, found.session.id) : undefined;
+      writeJson(response, 200, {
+        required: settings.required,
+        available: settings.passwordSet,
+        unlocked: device !== undefined,
+        device: device ? { label: device.label, createdAt: device.createdAt, expiresAt: device.expiresAt, carrier: device.carrier } : null,
+      });
+      return;
+    }
+    if (request.method !== 'POST') {
+      writeJson(response, 404, { error: 'not_found' });
+      return;
+    }
+    if (!/^application\/json\s*(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+      writeJson(response, 415, { error: 'unsupported_media_type' });
+      return;
+    }
+    if (route === `${HOUSEHOLD_LOGIN_PATH}/v1/sign-out`) {
+      await readLimitedBody(request, MAX_UNLOCK_BODY_BYTES).catch(() => undefined);
+      if (fromCookie && secrets.cookies.length && !isSameOriginRequest(request)) {
+        writeJson(response, 403, { error: 'cross_origin_request_refused' });
+        return;
+      }
+      if (found.session) await login.endSession(householdId, found.session.id, 'device_sign_out');
+      const clear = fromCookie ? { 'Set-Cookie': expiredDeviceCookie() } : {};
+      if (!found.session) writeJson(response, 401, SIGN_IN_REQUIRED, clear);
+      else writeJson(response, 200, { status: 'signed_out' }, clear);
+      return;
+    }
+    const carrier = route === `${HOUSEHOLD_LOGIN_PATH}/v1/unlock` ? 'cookie' : route === `${HOUSEHOLD_LOGIN_PATH}/v1/devices` ? 'device' : undefined;
+    if (!carrier) {
+      writeJson(response, 404, { error: 'not_found' });
+      return;
+    }
+    if (carrier === 'cookie' && !isSameOriginRequest(request)) {
+      writeJson(response, 403, { error: 'cross_origin_request_refused' });
+      return;
+    }
+    let body: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse((await readLimitedBody(request, MAX_UNLOCK_BODY_BYTES)).toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+      body = parsed as Record<string, unknown>;
+    } catch {
+      if (!response.destroyed) writeJson(response, 400, { error: 'invalid_request' });
+      return;
+    }
+    if (Object.keys(body).some((key) => key !== 'password' && !(carrier === 'device' && key === 'label')) || typeof body.password !== 'string'
+      || (body.label !== undefined && typeof body.label !== 'string')) {
+      writeJson(response, 400, { error: 'invalid_request' });
+      return;
+    }
+    const gone = new AbortController();
+    const onClose = () => { if (!response.writableFinished) gone.abort(); };
+    response.once('close', onClose);
+    let result: Awaited<ReturnType<HouseholdLogin['unlock']>>;
+    try {
+      result = await login.unlock(householdId, origin, {
+        password: body.password,
+        carrier,
+        label: carrier === 'cookie' ? browserLabel(request.headers['user-agent']) : (body.label as string | undefined) ?? '',
+        network: clientNetwork(this.#clientAddress(request)),
+        signal: gone.signal,
+      });
+    } finally {
+      response.off('close', onClose);
+    }
+    if (response.destroyed) return;
+    switch (result.status) {
+      case 'unlocked': {
+        const device = { label: result.session.label, createdAt: result.session.createdAt, expiresAt: result.session.expiresAt, carrier: result.session.carrier };
+        // A device already signed in through its cookie starts afresh: its old session ends with the new one's start.
+        if (found.session && found.session.carrier === carrier) await login.endSession(householdId, found.session.id, 'device_sign_out');
+        if (carrier === 'cookie') writeJson(response, 200, { status: 'unlocked', device }, { 'Set-Cookie': deviceCookie(result.secret) });
+        else writeJson(response, 201, { status: 'unlocked', deviceSecret: result.secret, device });
+        return;
+      }
+      case 'invalid_password':
+        writeJson(response, 401, { error: 'invalid_household_password' });
+        return;
+      case 'not_set_up':
+        writeJson(response, 409, { error: 'household_sign_in_not_set_up' });
+        return;
+      case 'limited':
+        writeJson(response, 429, { error: 'too_many_unlock_attempts' }, { 'Retry-After': String(result.retryAfterSeconds) });
+        return;
+      case 'busy':
+        writeJson(response, 503, { error: 'busy' }, { 'Retry-After': '1' });
+        return;
+    }
+  }
+
   /**
    * The request's Kids scope (see kids-scope.ts), from every DeviceId it carries; every member when Kids mode is not
    * configured. With `remember`, the household's address is noted as having seen the request's device.
@@ -856,7 +1143,7 @@ export class HouseholdGateway {
    * that least time, so the wait tells nothing either. When too many wait already, it is refused at once, uncounted for
    * the name (429, again a member's or not); a client that leaves while it waits is not signed in at all.
    */
-  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, householdId: string, memberIds: string[], scope: KidsScope): Promise<void> {
+  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, householdId: string, memberIds: string[], scope: KidsScope, session?: LiveSession): Promise<void> {
     const client = clientNetwork(this.#clientAddress(request));
     if (!this.#allowLoginAttempt(client)) {
       writeJson(response, 429, { error: 'too_many_login_attempts' });
@@ -921,6 +1208,18 @@ export class HouseholdGateway {
         if (!await this.#isProtected(member)) {
           await this.#revoke(signedIn.token);
           return unavailable();
+        }
+        // Household sign-in: the token is recorded against the device session that asked for it before the client has
+        // it, so it works from its first use. A session that ended meanwhile gets no token: it is revoked at once.
+        if (session && this.#login) {
+          const recorded = await this.#login.recordToken(householdId, session.id, { token: signedIn.token, userId: signedIn.userId, deviceId: loginDeviceId(request.headers) }).catch((error: unknown) => {
+            console.warn(JSON.stringify({ level: 'warn', message: 'household sign-in token could not be recorded', error: error instanceof Error ? error.message : String(error) }));
+            return false;
+          });
+          if (!recorded) {
+            await this.#revoke(signedIn.token);
+            return fail(401, SIGN_IN_REQUIRED.error);
+          }
         }
         const encoded = Buffer.from(JSON.stringify(withoutManagedTags(body)));
         response.writeHead(200, sanitizedHeaders(answer.headers, encoded.length));
@@ -1382,7 +1681,7 @@ export class HouseholdGateway {
     else writeWhole(request, response, answer.status, answer.headers, answer.body);
   }
 
-  async #proxyBrandingConfiguration(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  async #proxyBrandingConfiguration(request: IncomingMessage, response: ServerResponse, household?: 'signed_in' | 'signed_out'): Promise<void> {
     await this.#proxyJson(request, response, 'invalid_jellyfin_branding_configuration', (value) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new Error('branding configuration must be an object');
@@ -1391,10 +1690,16 @@ export class HouseholdGateway {
       const existingCss = typeof branding.CustomCss === 'string' ? branding.CustomCss.trim() : '';
       const existingDisclaimer = typeof branding.LoginDisclaimer === 'string' ? branding.LoginDisclaimer.trim() : '';
       const styleElement = `<style id="jellypass-household-profile-picker">${HOUSEHOLD_LOGIN_CSS}</style>`;
+      // A household that requires household sign-in links its sign-in page from Jellyfin web's login screen: to sign in
+      // there, or to sign the device out of the household.
+      const notice = household === undefined ? '' : household === 'signed_in'
+        ? `<p id="jellypass-household-sign-in">This device is signed in to the household. <a href="${LOGIN_PAGE_PATH}?next=%2Fweb%2F">Sign this device out</a></p>`
+        : `<p id="jellypass-household-sign-in"><a href="${LOGIN_PAGE_PATH}?next=%2Fweb%2F">Sign in to this household</a> to see its profiles.</p>`;
+      const disclaimer = [existingDisclaimer, notice, styleElement].filter(Boolean).join('\n');
       return {
         ...branding,
         CustomCss: existingCss ? `${existingCss}\n${HOUSEHOLD_LOGIN_CSS}` : HOUSEHOLD_LOGIN_CSS,
-        LoginDisclaimer: existingDisclaimer ? `${existingDisclaimer}\n${styleElement}` : styleElement,
+        LoginDisclaimer: disclaimer,
       };
     });
   }
@@ -1657,6 +1962,13 @@ export class HouseholdGateway {
 
   #requestOptions(request: IncomingMessage, headersInput?: IncomingHttpHeaders): RequestOptions {
     const headers = { ...(headersInput ?? request.headers) };
+    // A device secret never reaches Jellyfin (or its logs): neither its header nor its cookie.
+    delete headers[DEVICE_HEADER];
+    if (headers.cookie !== undefined) {
+      const kept = joinedHeader(headers.cookie).split(';').filter((part) => part.split('=', 1)[0]?.trim() !== DEVICE_COOKIE).join(';').trim();
+      if (kept) headers.cookie = kept;
+      else delete headers.cookie;
+    }
     headers.host = this.#target.host;
     if (request.headers.host) headers['x-forwarded-host'] = request.headers.host;
     // Jellyfin (with JellyPass in KnownProxies) and its logs see the household client rather than this gateway only if
@@ -2069,7 +2381,7 @@ function isServerInternalStreamRoute(route: string): boolean {
 
 /** What a household host does with a request; see HouseholdGateway.#decide. */
 type RouteDecision =
-  | { kind: 'app' | 'publicUsers' | 'branding' | 'quickConnectEnabled' | 'quickConnect' | 'forgotPassword' }
+  | { kind: 'app' | 'householdLogin' | 'publicUsers' | 'branding' | 'quickConnectEnabled' | 'quickConnect' | 'forgotPassword' }
   | { kind: 'signOut' | 'signIn' | 'signInById' | 'unknownRoute' | 'notFound' | 'proxy' | 'tvAsset' | 'webPage' }
   | { kind: 'userImage'; userIds: string[] }
   | { kind: 'userList'; list: UserList; userIds: string[] }
@@ -2375,6 +2687,72 @@ function sanitizedHeaders(headers: IncomingHttpHeaders, contentLength: number): 
   result['cache-control'] = 'no-store';
   result['x-content-type-options'] = 'nosniff';
   return result;
+}
+
+/** Whether a {@link jellyfinRoute} is the household app's API (under /jellypass/app/v1), which needs a token. */
+function isAppApiRoute(route: string): boolean {
+  return route === `${APP_PATH}/v1` || route.startsWith(`${APP_PATH}/v1/`);
+}
+
+/**
+ * The routes a household that requires household sign-in relays without a token (and so without a live session too):
+ * what Jellyfin web and the household app need to start, and nothing that names anyone. Jellyfin's entry redirect (`/`),
+ * Jellyfin web's own files (`/web/...`), public server information, the branding stylesheet, and item images, which
+ * Jellyfin serves to anyone and players load without credentials (item IDs are not guessable; they name no person).
+ */
+function tokenlessAllowed(method: string, route: string): boolean {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  return route === '/' || route === '/web' || route.startsWith('/web/') || route === '/system/info/public'
+    || route === '/branding/css' || route === '/branding/css.css' || /^\/items\/[^/]+\/images(?:\/|$)/.test(route);
+}
+
+/** Whether a request target holds something shaped like a device secret, as sent or percent-decoded. */
+function secretInTarget(target: string): boolean {
+  if (DEVICE_SECRET_PATTERN.test(target)) return true;
+  try {
+    return DEVICE_SECRET_PATTERN.test(decodeURIComponent(target));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Every Jellyfin token a request carries, in every form Jellyfin 10.11 or 12 reads one, and some it might: `Token` in
+ * every `Authorization` and `X-Emby-Authorization` line (as Jellyfin parses it, and in any case and spelling of the
+ * field), a `Bearer` credential, every `X-Emby-Token` and `X-MediaBrowser-Token` line, and every value of an `api_key`,
+ * `ApiKey` or `access_token` query parameter in any case (also as an encoded key). jellyfin-web 12's placeholders
+ * (`Token="null"`) are no token.
+ */
+function presentedTokens(request: IncomingMessage, requestUrl: URL): { tokens: string[] } {
+  const tokens = new Set<string>();
+  for (let index = 0; index + 1 < request.rawHeaders.length; index += 2) {
+    const name = (request.rawHeaders[index] as string).toLowerCase();
+    const value = (request.rawHeaders[index + 1] as string).trim();
+    if (!value) continue;
+    if (name === 'authorization' || name === 'x-emby-authorization') {
+      const bearer = /^bearer\s+(\S+)/i.exec(value);
+      if (bearer) tokens.add(bearer[1] as string);
+      if (!/^\s*(mediabrowser|emby)\s+/i.test(value)) continue;
+      const exact = authorizationToken(value);
+      if (exact) tokens.add(exact);
+      for (const [field, raw] of authorizationFieldList(value)) if (field === 'token' && raw) tokens.add(urlDecode(raw));
+    } else if (name === 'x-emby-token' || name === 'x-mediabrowser-token') {
+      tokens.add(value);
+    }
+  }
+  for (const [name, value] of jellyfinQueryPairs(requestUrl.searchParams)) {
+    if (TOKEN_PARAMETERS.has(name.toLowerCase()) && value) tokens.add(value);
+  }
+  return { tokens: [...tokens].filter((token) => token.trim() !== '' && !TOKEN_PLACEHOLDERS.has(token.trim().toLowerCase())) };
+}
+
+/** The DeviceId a sign-in's client named (its Authorization header, else X-Emby-Authorization), as sent. */
+function loginDeviceId(headers: IncomingHttpHeaders): string {
+  for (const value of [headers.authorization, headers['x-emby-authorization']].flat()) {
+    const deviceId = typeof value === 'string' ? authorizationFields(value)?.get('deviceid') : undefined;
+    if (deviceId) return urlDecode(deviceId);
+  }
+  return '';
 }
 
 function writeJson(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {

@@ -9,6 +9,7 @@ import {
 import { GrantStore } from '../dist/store.js';
 import { TMDB_DISCOVER_LISTS, TMDB_ORIGIN_FILTERED_LISTS, TmdbClient } from '../dist/tmdb.js';
 import { ADMIN_HOST, ALICE, ANN, BOB, HOST_B, T_MOVIE, T_TV, get, startApp, world } from './support/household-app.mjs';
+import { asV9For } from './support/state-rollback.mjs';
 import { makeTempDir } from './support/temp-dir.mjs';
 
 const APP = '/jellypass/app/v1';
@@ -156,11 +157,11 @@ describe('country filter: stored per household', () => {
     return { file, store };
   }
 
-  it('leaves a state file without it untouched, and every household unfiltered', async (t) => {
+  it('adds nothing to a state file without it but the v10 schema version, and every household is unfiltered', async (t) => {
     const { file, store } = await storeWith(t);
     assert.deepEqual(store.getHouseholdOriginCountries('grove'), []);
     assert.deepEqual(store.getHouseholdOriginCountries('nowhere'), []);
-    assert.equal(await readFile(file, 'utf8'), `${JSON.stringify(V9, null, 2)}\n`);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...V9, version: 10 });
   });
 
   it('saves, normalizes and reloads a household\'s list, apart from its group, and an empty list removes it', async (t) => {
@@ -173,7 +174,7 @@ describe('country filter: stored per household', () => {
     // A group save keeps it.
     await store.upsertGroup({ id: 'grove', name: 'Grove renamed', userIds: [ALICE] });
     const raw = JSON.parse(await readFile(file, 'utf8'));
-    assert.equal(raw.version, 9, 'no schema bump');
+    assert.equal(raw.version, 10, 'no schema bump of its own');
     assert.deepEqual(raw.householdOriginFilters, { grove: { countries: ['GB', 'US'] } });
     const reloaded = new GrantStore(file);
     await reloaded.load();
@@ -221,7 +222,8 @@ describe('country filter: stored per household', () => {
     const written = JSON.parse(await readFile(file, 'utf8')).householdOriginFilters;
     assert.deepEqual(written, { grove: { countries: ['US', 'GB', 'AU'] }, mill: { countries: ['NZ'] } });
 
-    // Loaded by 4.7.0 and saved by it through writes of its own that touch everything but the map.
+    // Loaded by 4.7.0 (as v9: it refuses v10) and saved by it through writes of its own that touch everything but the map.
+    await asV9For(GrantStore470, file);
     const older = new GrantStore470(file);
     await older.load();
     await older.upsertGroup({ id: 'grove', name: 'Grove renamed', userIds: [ALICE, ANN] });
@@ -238,13 +240,13 @@ describe('country filter: stored per household', () => {
     assert.deepEqual(raw.householdOriginFilters, written, '4.7.0 kept the map');
     assert.equal(JSON.stringify(raw.householdOriginFilters), JSON.stringify(written), 'same keys, same order');
 
-    // Read back by this build: the same lists, and nothing to prune or rewrite.
-    const before = await readFile(file, 'utf8');
+    // Read back by this build: the same lists, and nothing to prune or rewrite but the schema version.
+    const before = JSON.parse(await readFile(file, 'utf8'));
     const reloaded = new GrantStore(file);
     await reloaded.load();
     assert.deepEqual(reloaded.getHouseholdOriginCountries('grove'), ['US', 'GB', 'AU']);
     assert.deepEqual(reloaded.getHouseholdOriginCountries('mill'), ['NZ']);
-    assert.equal(await readFile(file, 'utf8'), before);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...before, version: 10 });
   });
 
   it('prunes, at load, the list of a household an older build removed, and refuses an invalid map', async (t) => {

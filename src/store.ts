@@ -18,11 +18,13 @@ import type {
   GrantRecord,
   GrantState,
   HouseholdKids,
+  HouseholdLoginState,
   KeptRestricted,
   KidsActor,
   KidsDeviceBinding,
   LibraryCatalogItem,
   LibraryJoin,
+  PendingTokenRevocation,
   RevokeResult,
   SeerrWebhook,
   SyncStatus,
@@ -69,10 +71,12 @@ export interface HiddenTitle {
   tmdbId: number;
   hiddenAt: string;
 }
+/** The most tokens kept queued for revocation at Jellyfin (see GrantState.householdLoginRevocations). */
+export const MAX_LOGIN_REVOCATIONS = 10_000;
 /** The most deferred webhooks remembered (see GrantStore.deferWebhook); beyond it the oldest are left to the backfill. */
 export const MAX_DEFERRED_REQUESTS = 1000;
 
-const EMPTY_STATE: GrantState = { version: 9, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
+const EMPTY_STATE: GrantState = { version: 10, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
 
 export class GrantStore {
   readonly #file: string;
@@ -99,6 +103,8 @@ export class GrantStore {
   #kidsSnapshot: Readonly<Record<string, Readonly<HouseholdKids>>> | undefined;
   /** See getHouseholdOriginCountries; dropped whenever the map changes. */
   #originSnapshot: Readonly<Record<string, readonly string[]>> | undefined;
+  /** See getHouseholdLogins; dropped whenever the map changes. */
+  #loginsSnapshot: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined;
 
   /**
    * `limitHouseholds` (set when the household app is enabled) refuses new groups beyond {@link MAX_HOUSEHOLDS}.
@@ -146,13 +152,14 @@ export class GrantStore {
     const originalVersion = original?.version;
     const migrated = migrateState(original);
     if (migrated.changed) {
-      await writePreV9Backup(this.#file, `${this.#file}.v${originalVersion}.bak`, text);
+      await writePreUpgradeBackup(this.#file, `${this.#file}.v${originalVersion}.bak`, text);
       this.#assertOpen();
     }
     this.#state = migrated.state;
     this.#addressesSnapshot = undefined;
     this.#kidsSnapshot = undefined;
     this.#originSnapshot = undefined;
+    this.#loginsSnapshot = undefined;
     this.#durableIntents = new Set(Object.keys(this.#state.appRequestIntents ?? {}));
     // Written only by unreleased builds of "Get this" that counted quotas; dropped with the next write.
     delete (this.#state as { appQuotaLedger?: unknown }).appQuotaLedger;
@@ -162,6 +169,7 @@ export class GrantStore {
     const prunedKids = this.#pruneHouseholdKids();
     const prunedOrigin = this.#pruneOriginFilters();
     const prunedKept = this.#pruneKeptRestricted();
+    const prunedLogins = this.#pruneHouseholdLogins();
     let tvSynced = false;
     for (const group of Object.values(this.#state.groups)) {
       const selected = this.#tvAddonSelected(group.id);
@@ -176,7 +184,7 @@ export class GrantStore {
     for (const grant of Object.values(this.#state.grants)) Object.keys(grant.requests).forEach((id) => handled.add(id));
     const seeded = this.#state.handledRequestIds === undefined || handled.size !== before;
     if (seeded) this.#state.handledRequestIds = [...handled];
-    if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || prunedOrigin || prunedKept || tvSynced) await this.#save();
+    if (migrated.changed || lifted || seeded || prunedHidden || prunedKids || prunedOrigin || prunedKept || prunedLogins || tvSynced) await this.#save();
     if (migrated.seedCounts) {
       const { on, total, unmatched } = migrated.seedCounts;
       console.info(JSON.stringify({ level: 'info', message: `seeded TV on for ${on} of ${total} households, ${unmatched} entries unmatched` }));
@@ -379,6 +387,84 @@ export class GrantStore {
     this.#setKids(groupId, { ...current, devices, updatedAt: new Date().toISOString(), updatedBy: actor });
     await this.#save();
     return clone(removed as KidsDeviceBinding);
+  }
+
+  /**
+   * Every household's sign-in (see GrantState.householdLogins). Frozen and the same object until the map changes, so the
+   * household gateway reads it on every request without copying it.
+   */
+  public getHouseholdLogins(): Readonly<Record<string, Readonly<HouseholdLoginState>>> {
+    this.#loginsSnapshot ??= deepFreeze(clone(this.#state.householdLogins ?? {}));
+    return this.#loginsSnapshot;
+  }
+
+  /**
+   * Replaces one household's sign-in, or removes it (undefined). Refused for an unknown group, for an entry that is not a
+   * well-formed HouseholdLoginState, and for one that requires household sign-in without a password.
+   */
+  public async setHouseholdLogin(groupIdInput: string, value: HouseholdLoginState | undefined, options: { revoke?: PendingTokenRevocation[] } = {}): Promise<void> {
+    this.#assertOpen();
+    const groupId = normalizeId(groupIdInput);
+    if (!own(this.#state.groups, groupId)) throw new Error('group not found');
+    if (value !== undefined && !validHouseholdLogins({ [groupId]: value })) throw new Error('invalid household sign-in state');
+    const revoke = options.revoke ?? [];
+    if (!validLoginRevocations(revoke)) throw new Error('invalid household sign-in revocations');
+    // In the same write as the change that ended them, so a token is never forgotten without being queued for revocation.
+    if (revoke.length) this.#queueRevocations(revoke);
+    this.#setLogin(groupId, value === undefined ? undefined : clone(value));
+    await this.#save();
+  }
+
+  /** The tokens still to be revoked at Jellyfin (see GrantState.householdLoginRevocations), oldest first. */
+  public getLoginRevocations(): PendingTokenRevocation[] {
+    return clone(this.#state.householdLoginRevocations ?? []);
+  }
+
+  /** Replaces the tokens still to be revoked at Jellyfin; an empty list removes the field. */
+  public async setLoginRevocations(list: PendingTokenRevocation[]): Promise<void> {
+    this.#assertOpen();
+    if (!validLoginRevocations(list)) throw new Error('invalid household sign-in revocations');
+    if (list.length) this.#state.householdLoginRevocations = clone(list);
+    else delete this.#state.householdLoginRevocations;
+    await this.#save();
+  }
+
+  /** Appends tokens to revoke at Jellyfin, keeping at most the newest MAX_LOGIN_REVOCATIONS. */
+  #queueRevocations(revoke: readonly PendingTokenRevocation[]): void {
+    const queued = new Set(revoke.map((entry) => entry.tokenHash));
+    const list = [...(this.#state.householdLoginRevocations ?? []).filter((entry) => !queued.has(entry.tokenHash)), ...clone(revoke)];
+    this.#state.householdLoginRevocations = list.slice(-MAX_LOGIN_REVOCATIONS);
+  }
+
+  /** Replaces one household's sign-in in memory; undefined removes it. */
+  #setLogin(groupId: string, value: HouseholdLoginState | undefined): void {
+    const { [groupId]: _, ...others } = this.#state.householdLogins ?? {};
+    const next = value ? { ...others, [groupId]: value } : others;
+    if (Object.keys(next).length > 0) this.#state.householdLogins = next;
+    else delete this.#state.householdLogins;
+    this.#loginsSnapshot = undefined;
+  }
+
+  /** Removes a household's sign-in, queuing every token of its device sessions for revocation in the same write. */
+  #dropLogin(groupId: string): void {
+    const login = own(this.#state.householdLogins, groupId);
+    if (!login) return;
+    const now = new Date().toISOString();
+    this.#queueRevocations(Object.values(login.sessions).flatMap((session) => Object.entries(session.tokens).map(([tokenHash, token]) => ({
+      tokenHash, householdId: groupId, deviceId: token.deviceId, since: now, attempts: 0, nextAt: now,
+    }))));
+    this.#setLogin(groupId, undefined);
+  }
+
+  /** Drops the sign-in of households that no longer exist (a state file an earlier build changed groups in). */
+  #pruneHouseholdLogins(): boolean {
+    let pruned = false;
+    for (const groupId of Object.keys(this.#state.householdLogins ?? {})) {
+      if (own(this.#state.groups, groupId)) continue;
+      this.#dropLogin(groupId);
+      pruned = true;
+    }
+    return pruned;
   }
 
   /**
@@ -873,6 +959,9 @@ export class GrantStore {
     if (own(this.#state.householdKids, groupId)) this.#setKids(groupId, undefined);
     // So does its country filter: a group created later under the same ID starts unfiltered.
     if (own(this.#state.householdOriginFilters, groupId)) this.#setOriginFilter(groupId, undefined);
+    // And its household sign-in, device sessions included; their tokens are queued for revocation at Jellyfin in the
+    // same write (HouseholdLogin revokes them).
+    this.#dropLogin(groupId);
     // A group created later under the same ID is a different household, with a new epoch.
     const { [groupId]: _, ...epochs } = this.#state.householdEpochs ?? {};
     if (Object.keys(epochs).length > 0) this.#state.householdEpochs = epochs;
@@ -1754,7 +1843,7 @@ export class GrantStore {
 }
 
 /** Publish only complete, synced backups; a rollback followed by another upgrade must preserve its new source too. */
-async function writePreV9Backup(file: string, primary: string, contents: string): Promise<void> {
+async function writePreUpgradeBackup(file: string, primary: string, contents: string): Promise<void> {
   const temporary = `${primary}.${randomUUID()}.tmp`;
   let backup = primary;
   let createdTemporary = false;
@@ -1779,7 +1868,7 @@ async function writePreV9Backup(file: string, primary: string, contents: string)
           backup = `${primary.slice(0, -4)}.${new Date().toISOString().replace(/[-:]|\.\d{3}/g, '')}.${randomUUID()}.bak`;
         }
       }
-      // Make the published directory entry durable before the state file can advance to v9.
+      // Make the published directory entry durable before the state file can advance to the new schema.
       const directory = await open(path.dirname(file), 'r');
       try {
         await directory.sync();
@@ -1788,12 +1877,12 @@ async function writePreV9Backup(file: string, primary: string, contents: string)
       } finally {
         await directory.close();
       }
-      if (backup !== primary) console.info(JSON.stringify({ level: 'info', message: 'pre-v9 state backup saved', path: backup }));
+      if (backup !== primary) console.info(JSON.stringify({ level: 'info', message: 'pre-upgrade state backup saved', path: backup }));
     } finally {
       if (createdTemporary) await rm(temporary, { force: true }).catch(() => undefined);
     }
   } catch (error) {
-    throw new Error(`could not write pre-v9 state backup ${backup}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new Error(`could not write pre-upgrade state backup ${backup}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
 }
 
@@ -1843,6 +1932,62 @@ function validKeptRestricted(value: unknown): boolean {
   return record(value) && Object.values(value).every((kept) => record(kept)
     && typeof kept.groupId === 'string' && typeof kept.groupName === 'string'
     && typeof kept.at === 'string' && Number.isFinite(Date.parse(kept.at)));
+}
+
+const HEX_HASH = /^[0-9a-f]{64}$/;
+const SESSION_ID = /^[0-9a-f]{32}$/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * Whether a state file's householdLogins is a map of well-formed HouseholdLoginState: a password hash with sane scrypt
+ * parameters, `required` never on without one, and sessions whose every field has its shape. Anything else stops the
+ * load, so a damaged file never starts with household sign-in half-read (and so open).
+ */
+export function validHouseholdLogins(value: unknown): boolean {
+  const record = (entry: unknown): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
+  const instant = (entry: unknown) => typeof entry === 'string' && ISO_INSTANT.test(entry) && Number.isFinite(Date.parse(entry));
+  const text = (entry: unknown, max: number) => typeof entry === 'string' && entry.length <= max && !/[\u0000-\u001f\u007f]/.test(entry);
+  if (!record(value)) return false;
+  return Object.entries(value).every(([groupId, login]) => /^[a-z0-9_-]{1,128}$/.test(groupId) && record(login)
+    && Object.keys(login).every((key) => ['required', 'password', 'passwordChangedAt', 'sessions'].includes(key))
+    && typeof login.required === 'boolean'
+    && (login.password === undefined ? !login.required : validPasswordHash(login.password))
+    && (login.passwordChangedAt === undefined || instant(login.passwordChangedAt))
+    && record(login.sessions)
+    && Object.entries(login.sessions).every(([id, session]) => SESSION_ID.test(id) && record(session)
+      && Object.keys(session).every((key) => ['secretHash', 'carrier', 'label', 'origin', 'createdAt', 'lastSeenAt', 'expiresAt', 'tokens'].includes(key))
+      && typeof session.secretHash === 'string' && HEX_HASH.test(session.secretHash)
+      && (session.carrier === 'cookie' || session.carrier === 'device')
+      && text(session.label, 120) && typeof session.origin === 'string' && /^https?:\/\/[^/\s]+$/.test(session.origin)
+      && instant(session.createdAt) && instant(session.lastSeenAt) && instant(session.expiresAt)
+      && record(session.tokens)
+      && Object.entries(session.tokens).every(([hash, token]) => HEX_HASH.test(hash) && record(token)
+        && Object.keys(token).every((key) => ['userId', 'deviceId', 'mintedAt'].includes(key))
+        && text(token.userId, 64) && token.userId !== '' && text(token.deviceId, 256) && instant(token.mintedAt))));
+}
+
+function validPasswordHash(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const hash = value as Record<string, unknown>;
+  const power = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 1024 && (n as number) <= 2 ** 20 && ((n as number) & ((n as number) - 1)) === 0;
+  return Object.keys(hash).every((key) => ['algorithm', 'N', 'r', 'p', 'keyLength', 'salt', 'hash'].includes(key))
+    && hash.algorithm === 'scrypt' && power(hash.N)
+    && Number.isSafeInteger(hash.r) && (hash.r as number) >= 1 && (hash.r as number) <= 32
+    && Number.isSafeInteger(hash.p) && (hash.p as number) >= 1 && (hash.p as number) <= 16
+    && Number.isSafeInteger(hash.keyLength) && (hash.keyLength as number) >= 16 && (hash.keyLength as number) <= 128
+    && typeof hash.salt === 'string' && BASE64.test(hash.salt) && Buffer.from(hash.salt, 'base64').length >= 16
+    && typeof hash.hash === 'string' && BASE64.test(hash.hash) && Buffer.from(hash.hash, 'base64').length === hash.keyLength;
+}
+
+/** Whether a state file's householdLoginRevocations is a list of well-formed PendingTokenRevocation. */
+export function validLoginRevocations(value: unknown): boolean {
+  const instant = (entry: unknown) => typeof entry === 'string' && ISO_INSTANT.test(entry) && Number.isFinite(Date.parse(entry));
+  return Array.isArray(value) && value.length <= 10_000 && value.every((entry) => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry)
+    && HEX_HASH.test((entry as Record<string, unknown>).tokenHash as string)
+    && typeof (entry as Record<string, unknown>).householdId === 'string'
+    && typeof (entry as Record<string, unknown>).deviceId === 'string'
+    && instant((entry as Record<string, unknown>).since) && instant((entry as Record<string, unknown>).nextAt)
+    && Number.isSafeInteger((entry as Record<string, unknown>).attempts) && ((entry as Record<string, unknown>).attempts as number) >= 0);
 }
 
 /** A household's countries when its filter is off. */
@@ -1995,7 +2140,7 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   if (typeof candidate.version === 'number' && candidate.version >= 1 && candidate.version < 7) {
     throw new Error('1.x state (schema v1–v6) is unsupported: upgrade via 3.9.x first');
   }
-  if (candidate.version !== 9 && candidate.version !== 8 && candidate.version !== 7) throw new Error('unsupported state schema version');
+  if (candidate.version !== 10 && candidate.version !== 9 && candidate.version !== 8 && candidate.version !== 7) throw new Error('unsupported state schema version');
   if (!candidate.groups || typeof candidate.groups !== 'object') throw new Error('state file is missing groups');
   if (!candidate.catalog || typeof candidate.catalog !== 'object') throw new Error('state file is missing catalog');
   if (!Array.isArray(candidate.passwordlessUserIds)) throw new Error('state file is missing passwordlessUserIds');
@@ -2025,7 +2170,13 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   if (origin !== undefined && (!safeMap(origin) || !validOriginFilters(origin))) throw new Error('state file has an invalid householdOriginFilters');
   if (extra.keptRestricted !== undefined && !validKeptRestricted(extra.keptRestricted)) throw new Error('state file has an invalid keptRestricted');
   if (extra.forgottenWithoutSeerrAt !== undefined && !Number.isFinite(Date.parse(extra.forgottenWithoutSeerrAt))) throw new Error('state file has an invalid forgottenWithoutSeerrAt');
-  if (candidate.version !== 9) {
+  // Household sign-in is new in 10: an older file has none, so every household starts with it off and no password.
+  if (candidate.version !== 10 && (extra.householdLogins !== undefined || extra.householdLoginRevocations !== undefined)) {
+    throw new Error('state file has household sign-in before schema 10');
+  }
+  if (extra.householdLogins !== undefined && !validHouseholdLogins(extra.householdLogins)) throw new Error('state file has an invalid householdLogins');
+  if (extra.householdLoginRevocations !== undefined && !validLoginRevocations(extra.householdLoginRevocations)) throw new Error('state file has an invalid householdLoginRevocations');
+  if (candidate.version === 7 || candidate.version === 8) {
     const state = value as GrantState;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();
     const selected = new Set(legacy?.split(',').map((id) => id.trim()).filter(Boolean));
@@ -2033,7 +2184,7 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
       group.appEnabled = true;
       group.tvAddonEnabled = legacy === '*' || selected.has(group.id.toLowerCase());
     }
-    state.version = 9;
+    (state as { version: number }).version = 10;
     const groups = Object.values(state.groups);
     const ids = new Set(groups.map((group) => group.id.toLowerCase()));
     return { state, changed: true, ...(legacy !== undefined ? { seedCounts: {
@@ -2044,6 +2195,10 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   }
   for (const group of Object.values((value as GrantState).groups)) {
     if (typeof group.appEnabled !== 'boolean' || typeof group.tvAddonEnabled !== 'boolean') throw new Error('state file has invalid household features');
+  }
+  if (candidate.version === 9) {
+    (value as { version: number }).version = 10;
+    return { state: value as GrantState, changed: true };
   }
   return { state: value as GrantState, changed: false };
 }

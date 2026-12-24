@@ -13,7 +13,7 @@ Read-only verification of a deployed household origin on 2026-09-01 confirmed:
   removing arbitrary username entry, Forgot Password, and Quick Connect while
   preserving the password prompt after an allowed profile is selected.
 
-The recovered integration suite confirms that password authentication is still deliberately proxied through the household origin. The controls are hidden, but the corresponding API endpoints are not blocked. Household SSO is not implemented yet.
+The recovered integration suite confirms that password authentication is still deliberately proxied through the household origin. The controls are hidden, but the corresponding API endpoints are not blocked. [Household sign-in](#household-sign-in), step 1 of the sign-in plan, can be turned on per household: one household password unlocks a device, and members then choose their profile. It is off by default.
 
 ## Goal
 
@@ -24,7 +24,7 @@ https://media.example.com        → household-a
 https://films.example.net:8443   → household-b
 ```
 
-Jellyfin clients use the household address as their server address. JellyPass uses that address to present only the household's users instead of the server-wide public-user list. The final sign-in experience is passwordless and uses an identity provider assigned to that household.
+Jellyfin clients use the household address as their server address. JellyPass uses that address to present only the household's users instead of the server-wide public-user list. Sign-in works like a streaming service's profile screen. A household password unlocks a device once, and the device is remembered. Members then choose their profile with one tap and switch profiles without the password. All of this is built into JellyPass, with no identity provider. It replaces the earlier plan of mapping each person to an identity-provider account.
 
 The administrator retains a separate recovery path that is not exposed through household addresses.
 
@@ -75,15 +75,105 @@ Filtering public discovery is a usability and privacy boundary. It is not author
 - Existing authenticated Jellyfin API traffic must continue to work; changing a password from an authenticated account is a separate policy decision.
 - An administrator-only recovery origin remains available for emergencies and must not share a household hostname.
 
-### Household SSO
+### Household sign-in
 
-- Each household can be assigned an OIDC provider configuration or an isolated tenant/connection within a shared provider.
-- Starting sign-in from a household hostname always selects that household's provider; users cannot choose another household in the browser.
-- The callback is bound to the initiating household with signed, expiring state and an exact redirect URI allowlist.
-- An identity is mapped to an explicitly allowed Jellyfin user. Matching only on an unverified display name or email is not sufficient.
-- First-login user creation, if enabled later, is allowlisted per household, idempotent, and auditable. It never creates an administrator.
-- Jellyfin accounts managed through SSO have unusable random local passwords and no user-facing reset path.
-- Removing a user from a household revokes new household sign-ins. Session/token revocation policy will be specified before automatic provisioning ships.
+Household sign-in works at the level of the household, not the person. A household that turns it on has one household password. A device that enters it on the household's address is signed in to the household (a *device session*). On that device, the household's profile picker works as before, with one tap for profiles that have no password (on Jellyfin 12, for members marked passwordless, as described above). Signing out of a profile returns to the picker. Signing the device out of the household is a separate action, on the sign-in page. Nothing ties a profile to a person; a profile that needs protecting within the household keeps its own Jellyfin password.
+
+**Off by default, per household.** The administrator sets a password (8 to 256 characters) and turns on **Require household sign-in** in the household's dialog in the admin site (Groups, then **Household sign-in…**). The admin API does the same with `PUT /v1/groups/{id}/household-login/password` and `PUT /v1/groups/{id}/household-login` (`{"required": true}`). The switch cannot be turned on without a password (`409 household_password_not_set`). The password cannot be cleared while the switch is on (`409 household_sign_in_required_on`). While the switch is off, the household's address behaves exactly as without household sign-in, even with a password set.
+
+**Turning it on** signs out every device of the household: tokens issued before are refused there from then on. Each device enters the household password once, then signs in to its profile again. The current phone app, TVs (the Samsung app and Jellyfin's own TV apps) and third-party apps cannot sign in to a household that requires it yet. The admin site says so next to the switch and asks before turning it on. Turning it off again drops every token recorded for the household; they then work as any member's token does without household sign-in.
+
+**The password** is hashed with scrypt from `node:crypto` (N = 2^15, r = 8, p = 1, a 32-byte key and a random 16-byte salt). The parameters are stored with the hash, so they can be raised later. It is compared in constant time, and at most two hashes are computed at once, with up to 32 waiting; a busy server answers `503 busy`. Neither the password nor its hash or salt is logged or returned by any API. Setting or changing it signs out every device of the household.
+
+#### The sign-in page and its API
+
+Every household address serves these, whether the household requires household sign-in or not. They are never relayed to Jellyfin, under any spelling:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/jellypass/household/` | The sign-in page (`/jellypass/household` redirects to it). An optional `next` of `/web/` or `/jellypass/app/` says where to go afterwards. Its own `household.js` and `household.css` sit beside it. |
+| `GET` | `/jellypass/household/v1/status` | `{"required", "available", "unlocked", "device"}` for this device: whether the household requires household sign-in, whether it has a password, and this device's session (`label`, `createdAt`, `expiresAt`, `carrier`) or `null`. |
+| `POST` | `/jellypass/household/v1/unlock` | A browser's unlock: `{"password": "..."}`. It must come from the address's own pages (`Sec-Fetch-Site: same-origin`, else a matching `Origin`) or it gets `403 cross_origin_request_refused`. Success answers `200 {"status": "unlocked", "device": {...}}` and sets the device cookie. |
+| `POST` | `/jellypass/household/v1/devices` | A cookieless device's unlock: `{"password": "...", "label": "Living room TV"}`. Success answers `201 {"status": "unlocked", "deviceSecret": "jpd_...", "device": {...}}`. The secret is given only this once, and the device sends it in the `X-JellyPass-Device` header from then on. This is for the Samsung and phone apps; neither uses it yet. |
+| `POST` | `/jellypass/household/v1/sign-out` | Signs this device out of the household and clears its cookie. With the cookie, the request must come from the address's own pages. |
+
+Every POST must declare `Content-Type: application/json` (`415` otherwise), and has a 4 KiB body limit. A wrong password gets `401 invalid_household_password`, no sooner than one second after the request. A household without a password gets `409 household_sign_in_not_set_up`. A limited unlock gets `429 too_many_unlock_attempts` with `Retry-After`. Every answer is `Cache-Control: no-store`. The page has a strict content security policy (`script-src 'self'`, `frame-ancestors 'none'`).
+
+**Two carriers.** A browser's device secret is a `__Host-jellypass_device` cookie (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`, 400 days). A cookieless device's secret goes in the `X-JellyPass-Device` header. A secret is 32 random bytes (`jpd_` and 43 base64url characters), and only its SHA-256 is stored. A request target that holds anything shaped like a secret, as sent or percent-decoded, gets `400 device_secret_in_url`, so a secret is never accepted in a URL. Neither carrier is ever relayed to Jellyfin. A request whose carriers name more than one session, or a session of another household or another address, is refused.
+
+**Cross-site requests.** A request authenticated by the cookie alone can change something only if it comes from the address's own pages: unlock, sign-out, and a profile sign-in. Otherwise it gets `403 cross_origin_request_refused`. A request that carries the header needs no such check, because another site's page cannot send it.
+
+#### While a household requires it
+
+Without a live device session for this household and address, and without a token recorded for one:
+
+- `GET /Users/Public`, in every spelling, answers `200 []`, so the profile list is empty.
+- Every sign-in route is refused with `401 {"error":"household_sign_in_required"}`, whatever the password, empty or not. That covers `POST /Users/AuthenticateByName` and `POST /Users/{id}/Authenticate` in every spelling Jellyfin routes (case, a trailing slash, percent-encoding and the `/emby` and `/mediabrowser` prefixes), and the household app API (`/jellypass/app/v1/...`).
+- No route names a profile: routes that list or name users need a token, and a token needs a session.
+- A browser that asks for `/`, `/web` or `/web/` is redirected (`302`) to `/jellypass/household/?next=%2Fweb%2F`. Jellyfin web's login screen (its branding disclaimer) links to the sign-in page, as does the web app's sign-in screen.
+
+These stay public, because clients need them to start, and none of them names anyone:
+
+- the sign-in page and its API (above);
+- Jellyfin web's files: `GET /web/...` (`/web/index.html` is served rather than redirected) and `GET /`;
+- `GET /System/Info/Public`, `GET /Branding/Configuration` and `GET /Branding/Css[.css]`;
+- the household app's files (`/jellypass/app/...` except its API) and the TV add-on's files;
+- `GET /QuickConnect/Enabled` (`false`) and the household host's fixed refusals of Quick Connect and password recovery;
+- `GET` and `HEAD` of item images (`/Items/{id}/Images/...`). Jellyfin serves these to anyone, and an item ID names no person;
+- `OPTIONS` preflights;
+- routes the household host refuses anyway (unknown routes get their usual `404`).
+
+User images (`/Users/{id}/Images/...`) need a device session.
+
+With a device session (the cookie or the header) but no token, the profile list and sign-in work as before. Kids mode and every household check still apply.
+
+#### Tokens
+
+A profile's sign-in through the household's address, made with a live device session, gets a Jellyfin token as before. Before the client receives it, JellyPass records the token's SHA-256 against that device session, with the profile and the DeviceId it signed in with. If the session ended while Jellyfin was answering, the token is revoked at once and the sign-in gets `401 household_sign_in_required`. A device session keeps at most 16 tokens; the oldest is revoked to make room.
+
+On a household that requires household sign-in, a token works only if it was recorded for a live device session of this household, on the address that session unlocked on, and its profile is still a member. That holds in every form Jellyfin reads a token, or might read one. It covers `Token` in every `Authorization` and `X-Emby-Authorization` line (in any case and spelling of the field), a `Bearer` credential, `X-Emby-Token`, `X-MediaBrowser-Token`, and `api_key`, `ApiKey` and `access_token` query parameters (in any case, every copy), over HTTP and the WebSocket alike. Every token a request carries must pass, and all must belong to one session (and to the session its cookie or header names, if it has one). Anything else gets `401 {"error":"household_sign_in_required"}`. After that, the token is enough on its own: media players, Chromecast and external players that are given a URL with it keep working. A DeviceId is never proof of anything. jellyfin-web 12.4's `Token="null"` placeholder counts as no token, and opens nothing a request without a token could not reach.
+
+#### Ending sessions
+
+A device session ends when:
+
+- the device signs itself out (sign-in page, or `POST /jellypass/household/v1/sign-out`);
+- the administrator signs it out, or every device of the household, from the admin site or with `DELETE /v1/groups/{id}/household-login/devices/{deviceId}` or `DELETE /v1/groups/{id}/household-login/devices`;
+- the household password is set, changed or cleared;
+- the household is deleted;
+- the address it unlocked on is no longer the household's;
+- it has not been used for 90 days, or 400 days have passed since it unlocked;
+- the household reaches 50 sessions and it is the one used least recently.
+
+When a session ends, its tokens are refused at once. Their open WebSockets and streams are closed. Each token is queued for revocation at Jellyfin in the same state-file write that ends the session, so a crash cannot lose it. Revocation uses `POST /Sessions/Logout` with the token itself, which JellyPass keeps in memory after it first sees it. JellyPass then checks that Jellyfin refuses the token (`GET /Users/Me` with it). One test run against Jellyfin 10.11 saw Jellyfin log a token out and keep accepting it, so a token that still works is signed out again on the retry schedule below. After a restart, before the token is seen again, only its hash is known. JellyPass then deletes the device at Jellyfin (`DELETE /Devices?id=`), unless another token still recorded for the household uses that DeviceId; that token stays refused on the household's address but valid at Jellyfin. A revocation Jellyfin cannot take is retried, starting after 5 seconds and backing off to every 30 minutes, for up to 7 days. Removing a member revokes only that member's tokens. A profile's own sign-out through the household's address (`POST /Sessions/Logout`) is refused from then on and its other connections close. Jellyfin signs it out as before, and JellyPass revokes it again shortly after, in case that sign-out was lost.
+
+A device's last use is kept in memory and written to the state file at most once an hour per session.
+
+#### Limits
+
+- Unlocks count per client network (an IPv4 address, or an IPv6 /64): 10 in 5 minutes, after which even the right password gets `429` with `Retry-After`.
+- Failed unlocks also count per household, over 15 minutes. After 5 failures from networks that have not unlocked or used the household before, each unlock from such a network waits, from 250 ms doubling to 5 seconds. At most 16 wait per household, and 256 in all; beyond that they get `429`. A network that unlocked the household, or used one of its recorded tokens, in the last 30 days (and since JellyPass last started; this is kept in memory) never waits. So an outsider can slow down unlocks from other new networks, but cannot lock the household's own devices out.
+- The limits are the existing per-network and per-household counters (`AttemptCounter`, `WaitingPlaces`, `KnownNetworks`). `TRUSTED_PROXIES` decides whose `X-Forwarded-For` is believed, as for every other limit.
+
+Kids mode is unchanged and applies after household sign-in. Its restrictions are as strict as before: DeviceIds are relayed unchanged, so a device bound to Kids mode still lists and signs in only its kids profiles.
+
+#### Not covered yet, and what comes next
+
+- **Jellyfin's own address still accepts blank passwords.** Household sign-in protects the household's JellyPass address only. Anyone who can reach Jellyfin directly can still sign in to a profile with no password there. Managed profile passwords, the next step, will close that.
+- The phone app, TVs (the Samsung app and Jellyfin's own TV apps) and third-party apps cannot sign in to a household that requires household sign-in. The cookieless carrier is there for them, but they do not use it yet.
+
+Remaining steps, in order:
+
+1. Managed profile passwords: JellyPass sets random Jellyfin passwords for household profiles, so Jellyfin's own address no longer accepts blank ones.
+2. Pairing codes for TVs and the phone app (a short code shown on the device, confirmed from a signed-in one), using the cookieless carrier.
+3. Gateway Quick Connect for third-party apps, bound to a device session.
+4. Passkeys for the household unlock, then optional OIDC and PINs, and household managers who can sign devices out without the server administrator.
+
+#### State and rollback
+
+Household sign-in is stored in state schema 10. `householdLogins` holds, by household ID: `required`, the password hash with its parameters, `passwordChangedAt`, and the device sessions. Each session has its secret's SHA-256, its carrier, label, address, times, and its tokens' SHA-256 hashes with profile, DeviceId and time. `householdLoginRevocations` holds the queue of tokens still to be revoked at Jellyfin. Nothing in either is a secret, a password or a token. A state file that has them before schema 10, or has any of them invalid (an unknown field, a switch on without a password, impossible scrypt parameters, a malformed hash, ID, address or time), stops JellyPass at startup and is left unchanged.
+
+The upgrade from schema 9 (or 7 or 8) writes the earlier file as `<state-file>.v9.bak`, in the same way as the v9 migration below. Every household starts with household sign-in off. 4.10.0 and older refuse a schema 10 file without changing it. To roll back, stop JellyPass and restore the latest `.v9.bak`. Changes made since the upgrade are lost, and tokens issued through household sign-in stay valid at Jellyfin, so turn household sign-in off (or sign the devices out) before rolling back.
 
 ### No scripts added on the way
 
@@ -108,19 +198,19 @@ Current persisted shape:
 }
 ```
 
-Its addresses are persisted separately, in the state file's `householdAddresses` map keyed by group ID, and removed with the group; the legacy derived address is not persisted. A future household-to-identity-provider mapping may reference the group ID, but identity-provider secrets do not belong in the state JSON file; they must be resolved from secret-backed configuration.
+Its addresses are persisted separately, in the state file's `householdAddresses` map keyed by group ID, and removed with the group; the legacy derived address is not persisted. So is its household sign-in (`householdLogins`, schema 10), removed with the group as well. Should an identity provider be added later, its secrets do not belong in the state JSON file; they must be resolved from secret-backed configuration.
 
 ## Delivery sequence
 
 1. Review, test, and commit the deployed source so GitHub becomes the source of truth again.
 2. Add a non-secret deployment runbook for the reverse proxy's per-household hosts, preserved `Host` header, TLS, and JellyPass household environment settings.
 3. Add an external smoke test for the existing origin: expected household membership, Quick Connect disabled, login controls hidden, media byte ranges, and WebSocket upgrade behavior.
-4. Define the native-client SSO handoff and the separate administrator recovery origin.
-5. Add household-bound OIDC and explicit identity-to-Jellyfin-user mappings.
-6. Only when SSO works for the supported clients, reject password-login and password-recovery routes on household origins and rotate managed accounts to unusable random local passwords.
-7. Add optional controlled identity provisioning and session/token revocation.
+4. Household sign-in (done, off by default): a household password unlocks a device; device sessions with recorded, revocable tokens. See [Household sign-in](#household-sign-in).
+5. Managed profile passwords, so Jellyfin's own address no longer accepts blank ones.
+6. Pairing codes for TVs and the phone app, using the cookieless carrier, and gateway Quick Connect for third-party apps.
+7. Passkeys, then optional OIDC, PINs and household managers.
 
-The SSO step needs an explicit native-client design. The maintained Community SSO plugin supports non-web clients through Quick Connect, which conflicts with the requirement to disable Quick Connect globally. JellyPass must therefore provide and test its own client handoff, adopt a different supported mechanism, or formally limit the first passwordless release to compatible clients.
+The household-level model replaces the earlier plan of per-person identity-provider accounts mapped to Jellyfin users. The maintained Community SSO plugin supports non-web clients through Quick Connect, which conflicts with the requirement to disable Quick Connect globally. JellyPass therefore provides its own device handoff: the cookieless device secret now, and pairing codes next.
 
 ## Acceptance criteria for the repeatable address milestone
 

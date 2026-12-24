@@ -164,11 +164,11 @@ export interface GrantState {
   kidsLibraryNotices?: Record<string, import('./kids-policy.js').LibraryNotices>;
   kidsRestrictions?: Record<string, import('./kids-restrictions.js').KidsRestrictions>;
   /**
-   * 9 adds per-household app and TV switches; 8 added householdAddresses and appHiddenTitles. Older builds refuse
-   * schema 9; restore a pre-upgrade state backup to roll back (see the 4.0.0 rollback
-   * notes).
+   * 10 adds household sign-in (householdLogins, householdLoginRevocations); 9 added per-household app and TV switches;
+   * 8 added householdAddresses and appHiddenTitles. Older builds refuse a schema they do not know; restore the
+   * pre-upgrade state backup to roll back (see docs/household-access.md, "Household sign-in").
    */
-  version: 9;
+  version: 10;
   grants: Record<string, GrantRecord>;
   groups: Record<string, AccessGroup>;
   catalog: LibraryCatalog;
@@ -260,6 +260,85 @@ export interface GrantState {
    * so it is held for nobody. Names nobody. Additive in 9: an earlier build keeps the field without reading it.
    */
   forgottenWithoutSeerrAt?: string;
+  /**
+   * Household sign-in (see HouseholdLoginState), by household (group) ID. A household without an entry has no household
+   * password and does not require household sign-in (the default). Its own top-level map, removed with the household.
+   * New in 10.
+   */
+  householdLogins?: Record<string, HouseholdLoginState>;
+  /**
+   * Jellyfin tokens JellyPass still has to revoke at Jellyfin after their device session ended (see
+   * PendingTokenRevocation), oldest first. New in 10.
+   */
+  householdLoginRevocations?: PendingTokenRevocation[];
+}
+
+/**
+ * A household's sign-in (docs/household-access.md, "Household sign-in"): one household password unlocks a device, which
+ * is then remembered as a device session; while `required` is on, the household's addresses list, sign in and accept
+ * the tokens of no one without a live device session. Neither the password nor any secret or token is ever stored: only
+ * their hashes.
+ */
+export interface HouseholdLoginState {
+  /** "Require household sign-in". Never on without `password`. */
+  required: boolean;
+  password?: HouseholdPasswordHash;
+  /** When the password was last set, reset or cleared (ISO 8601). */
+  passwordChangedAt?: string;
+  /** The household's device sessions, by a random public ID (32 hex digits) that is never a secret. */
+  sessions: Record<string, HouseholdDeviceSession>;
+}
+
+/** A household password as node:crypto's scrypt derived it, with every parameter it was derived with. */
+export interface HouseholdPasswordHash {
+  algorithm: 'scrypt';
+  /** scrypt's cost (a power of two), block size and parallelism. */
+  N: number;
+  r: number;
+  p: number;
+  keyLength: number;
+  /** base64. */
+  salt: string;
+  /** base64. */
+  hash: string;
+}
+
+/**
+ * A device a household password unlocked. Its secret (a cookie for a browser, or returned once for a client that asked
+ * for a device secret and sends it in a header) is known only by its SHA-256 hash.
+ */
+export interface HouseholdDeviceSession {
+  /** SHA-256 of the secret, hex. */
+  secretHash: string;
+  /** How the device carries its secret: a browser cookie, or a device secret in a header. */
+  carrier: 'cookie' | 'device';
+  label: string;
+  /** The household address the device unlocked on; the session works there only. */
+  origin: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  /** The Jellyfin tokens issued through the household's address to this device, by SHA-256 hash of the token, hex. */
+  tokens: Record<string, HouseholdMintedToken>;
+}
+
+/** A Jellyfin token a household host issued to a device session. */
+export interface HouseholdMintedToken {
+  /** The Jellyfin user it signed in. */
+  userId: string;
+  /** The DeviceId the client signed in with, to revoke the token at Jellyfin when its value is not at hand. Never logged raw. */
+  deviceId: string;
+  mintedAt: string;
+}
+
+/** A token whose device session ended but which Jellyfin has not yet confirmed revoked; retried with a growing wait. */
+export interface PendingTokenRevocation {
+  tokenHash: string;
+  householdId: string;
+  deviceId: string;
+  since: string;
+  attempts: number;
+  nextAt: string;
 }
 
 /**

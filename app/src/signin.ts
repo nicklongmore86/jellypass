@@ -1,5 +1,5 @@
 import { SignInError, type Profile, type SignInApi, type SignInErrorKind } from './api.js';
-import { nameForm, passwordForm, profilePicker, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT, signInUnavailable, type SignInReason } from './render.js';
+import { householdSignIn, nameForm, passwordForm, profilePicker, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT, signInUnavailable, type SignInReason } from './render.js';
 import { signedInUser, storeSignIn } from './session.js';
 
 export interface SignInScreenOptions {
@@ -42,7 +42,15 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
     return;
   }
   if (!options.current()) return;
+  // A household that requires household sign-in lists no one to a device not signed in to it: its page comes first.
+  const household = await api.householdStatus?.(options.signal).catch(() => undefined);
+  if (!options.current() || options.signal.aborted) return;
   announce('');
+  if (household?.required && !household.unlocked) {
+    show(householdSignIn(doc));
+    options.focusHeading();
+    return;
+  }
   const held = expired ? userKey(signedInUser(options.storage, options.origin) ?? '') : '';
   const reason: SignInReason = !expired ? 'none' : profiles.length && !profiles.some((profile) => userKey(profile.id) === held) ? 'unlisted' : 'expired';
   let submitting = false;
@@ -60,7 +68,13 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
       options.signedIn();
       return undefined;
     } catch (error) {
-      return error instanceof SignInError ? error.kind : 'unavailable';
+      const kind = error instanceof SignInError ? error.kind : 'unavailable';
+      if (kind === 'household' && options.current()) {
+        show(householdSignIn(doc));
+        options.focusHeading();
+        return undefined;
+      }
+      return kind;
     } finally {
       submitting = false;
     }
@@ -69,6 +83,7 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
   function showPicker(): void {
     const picker = profilePicker(doc, profiles, {
       reason,
+      householdSignedIn: household?.required === true && household.unlocked,
       onName: () => showName(),
       onChoose: (profile, button) => {
         if (profile.hasPassword) return showPassword(profile);

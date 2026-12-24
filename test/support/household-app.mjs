@@ -998,9 +998,19 @@ export async function createFakeJellyfinForApp(state) {
   }
 
   await listen(server);
+  // `state.acceptWebSockets` (set before it starts): an upgrade is answered 101 and kept open (in `webSockets`) until the
+  // test or JellyPass ends it. Without it an upgrade is answered as any other request, as before.
+  const webSockets = [];
+  if (state.acceptWebSockets) server.on('upgrade', (request, socket) => {
+    webSockets.push({ url: request.url, headers: request.headers, socket });
+    socket.on('error', () => undefined);
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test\r\n\r\n');
+  });
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     requests,
+    /** The WebSockets it accepted (with `state.acceptWebSockets`). */
+    webSockets,
     /** Every sign-in this Jellyfin granted: token, user and the Authorization header it came with. */
     signIns: minted_,
     /** Every sign-in Jellyfin was asked for, granted or not: the name and password it was sent, and the Authorization header. */
@@ -1009,7 +1019,10 @@ export async function createFakeJellyfinForApp(state) {
     logouts,
     state,
     set down(value) { down = value; },
-    close: () => close(server),
+    close: () => {
+      for (const { socket } of webSockets) socket.destroy();
+      return close(server);
+    },
   };
 }
 
@@ -1149,6 +1162,16 @@ export async function startApp(t, state = world(), options = {}) {
   const kids = options.kids ? new KidsAdmin({ store, jellyfin: jellyfinClient, ...(typeof options.kids === 'object' ? options.kids : {}) }) : undefined;
   const servers = makeServers(service, { webhook: 'webhook-secret', admin: 'admin-secret' }, undefined, {
     background,
+    // Household sign-in is there for every test, off for every household unless a test turns it on (cheap scrypt here).
+    ...(options.householdLogin === false ? {} : {
+      householdLogin: {
+        store,
+        jellyfin: { logout: (token) => jellyfinClient.logoutToken(token), deleteDevice: (deviceId) => jellyfinClient.deleteDevice(deviceId) },
+        scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 },
+        unlockFailureDelayMs: options.unlockFailureDelayMs ?? 0,
+        ...(options.householdLoginOptions ?? {}),
+      },
+    }),
     ...(kids ? { kids } : {}),
     ...(options.trustedProxies ? { trustedProxies: options.trustedProxies } : {}),
     ...(options.memberWebhook ? { memberWebhook: true } : {}),
@@ -1177,6 +1200,7 @@ export async function startApp(t, state = world(), options = {}) {
   });
   server = servers.member;
   adminServer = servers.admin;
+  if (servers.householdLogin) t.after(() => servers.householdLogin.close());
   await Promise.all([listen(server), listen(adminServer)]);
   const port = server.address().port;
   const adminPort = adminServer.address().port;
@@ -1205,6 +1229,8 @@ export async function startApp(t, state = world(), options = {}) {
     background,
     /** Kids mode, with `kids: true`. */
     kids,
+    /** Household sign-in (unless `householdLogin: false`). */
+    householdLogin: servers.householdLogin,
     /** GET `pathname` on `host` as `user` (a Jellyfin ID, or null for no credentials, or a header object). */
     get: (pathname, { host = HOST_A, user = ALICE, headers } = {}) => get(portFor(host), pathname, {
       Host: host,

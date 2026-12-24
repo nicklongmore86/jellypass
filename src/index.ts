@@ -201,6 +201,15 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
         logLevel: config.logLevel,
         tvAddon: config.tvAddonEnabled,
       },
+      // Household sign-in: off for every household until root sets a password and turns it on.
+      householdLogin: {
+        store,
+        jellyfin: {
+          logout: (token: string) => jellyfin.logoutToken(token),
+          deleteDevice: (deviceId: string) => jellyfin.deleteDevice(deviceId),
+          tokenWorks: (token: string) => jellyfin.tokenWorks(token),
+        },
+      },
     } : {}),
     ...(config.householdAppEnabled && seerr && members && catalogue ? {
       householdApp: { catalogue, blocklist: seerr, members, getThisLimits: config.getThisLimits, ...(requests ? { requests } : {}) },
@@ -291,6 +300,8 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
     servers: servers.member ? [servers.member, servers.admin] : [servers.admin],
     closeStore: async () => {
       kids.close();
+      // Writes the devices' last use still only in memory, before the store refuses changes.
+      await servers.householdLogin?.close();
       await seerr?.close();
       await store.close();
     },

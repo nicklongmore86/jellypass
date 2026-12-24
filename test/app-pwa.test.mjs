@@ -4502,7 +4502,8 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     // Only what the gateway lists on this host: this household's members, not Bob, Carol or the outsider.
     assert.deepEqual([...page.main().querySelectorAll('.profile-name')].map((name) => name.textContent), ['Alice', 'Ann']);
     assert.deepEqual([...page.main().querySelectorAll('button.profile')].map((button) => button.getAttribute('type')), ['button', 'button']);
-    assert.deepEqual(page.requests.map((request) => [request.init.method ?? 'GET', request.url]), [['GET', '/Users/Public']]);
+    // The profile list, then whether this household requires household sign-in (it does not here).
+    assert.deepEqual(page.requests.map((request) => [request.init.method ?? 'GET', request.url]), [['GET', '/Users/Public'], ['GET', '/jellypass/household/v1/status']]);
     assert.equal(page.document.getElementById('signout'), null, 'nothing to sign out of');
     // Jellyfin web is only a fallback, below the picker.
     const links = [...page.main().querySelectorAll('a')];
@@ -4537,7 +4538,8 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     assert.equal(login.url, '/Users/AuthenticateByName');
     assert.equal(login.init.method, 'POST');
     assert.deepEqual(JSON.parse(login.init.body), { Username: 'Alice', Pw: 'alice-pass' });
-    assert.equal(login.init.credentials, 'omit');
+    // With this address's own cookie, the household sign-in device cookie, which a household that requires it needs.
+    assert.equal(login.init.credentials, 'same-origin');
     assert.equal(login.init.cache, 'no-store');
     const deviceId = page.store.get('jellypass_device_id');
     assert.match(deviceId, /^jellypass-[0-9a-f-]{36}$/);

@@ -5,6 +5,7 @@ import { describe, it } from 'node:test';
 import { AccessService } from '../dist/access-service.js';
 import { makeServers } from '../dist/server.js';
 import { GrantStore } from '../dist/store.js';
+import { asV9For } from './support/state-rollback.mjs';
 import { makeTempDir } from './support/temp-dir.mjs';
 
 const BEARER = { Authorization: 'Bearer admin-secret' };
@@ -98,7 +99,7 @@ describe('deleting a group that is all that restricts a title', () => {
     assert.deepEqual(jellyfin.viewers('shared'), ['cal-id', 'admin-id']);
     assert.deepEqual(jellyfin.viewers('manual'), ['cal-id', 'admin-id']);
     assert.deepEqual(jellyfin.viewers('requested'), ['ann-id', 'admin-id']);
-    assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 9);
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 10);
 
     await service.reconcileAll();
     const restarted = new GrantStore(file);
@@ -236,6 +237,7 @@ describe('a title kept restricted', () => {
   it('survives the 4.7.0 store, which does not know it', async (t) => {
     const { file, jellyfin } = await keepOnly(t);
     const { GrantStore: GrantStore470 } = await import(new URL('./fixtures/store-v4.7.0/store.js', import.meta.url).href);
+    await asV9For(GrantStore470, file);
     const older = new GrantStore470(file);
     await older.load();
     await older.upsertGroup({ id: 'mill', name: 'Mill renamed', userIds: ['cal-id'] });

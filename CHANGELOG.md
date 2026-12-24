@@ -21,6 +21,60 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+**Upgrade and rollback.** This release moves the state file to schema 10. Back
+up the state file first. The upgrade keeps the schema 9 file as
+`grants.json.v9.bak` (or a timestamped `grants.json.v9.<time>.<id>.bak`, named
+in the log, when a different backup is already there). Every household starts
+with household sign-in off, so nothing changes until an administrator turns it
+on. 4.10.0 and older refuse a schema 10 state file and leave it unchanged. To
+roll back, stop JellyPass and restore the latest `.v9.bak` to the state path.
+Changes made since the upgrade are lost, including grants, groups and household
+sign-in. Tokens issued through household sign-in are not revoked by a rollback.
+Before rolling back, turn household sign-in off for every household, or sign
+their devices out. The household app API is unchanged (`v1`, `apiVersion` 7),
+so the phone and Samsung apps need no update.
+
+### Added
+
+- **Household sign-in** (off by default for each household). One household
+  password unlocks a device on the household's address, and the device stays
+  signed in. Members then choose their profile with one tap and can switch
+  profiles without the password. Signing out of a profile returns to the
+  profile picker. A separate action signs the device out of the household.
+  Set the password and turn on **Require household sign-in** in the admin
+  site's household dialog, or with
+  `PUT /v1/groups/{id}/household-login/password` and
+  `PUT /v1/groups/{id}/household-login`. The switch cannot be turned on
+  without a password. Turning it on signs out every device of that household.
+  The current phone app, TVs and other apps cannot sign in to that household
+  while it is on. While it is on and a device is not signed in, the household's
+  address lists no profiles. Every sign-in route is refused with
+  `401 {"error":"household_sign_in_required"}`, whatever the spelling.
+  A Jellyfin token works there only if it was issued through household sign-in
+  for a device of this household that is still signed in. Tokens issued before
+  the switch was turned on are refused. See
+  [Household sign-in](docs/household-access.md#household-sign-in).
+- The household sign-in page at `/jellypass/household/` on every household
+  address, which the web app and Jellyfin web's login screen link to. A
+  cookieless device can unlock with `POST /jellypass/household/v1/devices` and
+  send its secret in the `X-JellyPass-Device` header. This is for the Samsung
+  and phone apps later; neither uses it yet.
+- Signing devices out: one device or every device of a household, from the
+  admin site or with `DELETE /v1/groups/{id}/household-login/devices[/{deviceId}]`.
+  A device can also sign itself out on the household address. JellyPass then
+  refuses that device's tokens at once, closes their WebSockets and streams,
+  and revokes them at Jellyfin, retrying if Jellyfin cannot be reached.
+  Changing or resetting the password signs out every device of the household,
+  and so does removing the household. Removing a member ends that member's
+  tokens. Removing an address ends the device sessions that were unlocked on it.
+
+### Known limits
+
+- Jellyfin's own address still accepts a blank password for a profile that has
+  none, so household sign-in protects only the household's JellyPass address.
+  Managed profile passwords are a later step.
+
+
 ## [4.10.0] - 2026-12-22
 
 Before upgrading, make sure `JELLYFIN_URL` and `SEERR_URL` point to

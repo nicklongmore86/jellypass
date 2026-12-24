@@ -761,13 +761,13 @@ describe('setup wizard on a running JellyPass', () => {
     assert.match(JSON.stringify(conflict.body), /films\.example\.net/);
     assert.equal((await send('PUT', 'grove', { origin: 'https://media.example.com/path', aliases: [] })).status, 400, 'a path is refused');
     let state = JSON.parse(await readFile(stateFile, 'utf8'));
-    assert.equal(state.version, 9);
+    assert.equal(state.version, 10);
     assert.deepEqual([state.groups.grove.appEnabled, state.groups.grove.tvAddonEnabled], [false, true], 'the switches survive address edits');
     assert.deepEqual(state.householdAddresses.grove, { origin: 'https://media.example.com', aliases: ['https://watch.example.org:8443'] }, 'a refused change stored nothing');
     const removed = await send('DELETE', 'grove');
     assert.deepEqual([removed.status, removed.body.status, removed.body.origin], [200, 'deleted', undefined]);
     state = JSON.parse(await readFile(stateFile, 'utf8'));
-    assert.deepEqual([state.version, state.groups.grove.appEnabled, state.groups.grove.tvAddonEnabled], [9, false, true]);
+    assert.deepEqual([state.version, state.groups.grove.appEnabled, state.groups.grove.tvAddonEnabled], [10, false, true]);
     assert.equal((await send('GET', 'heath')).body.origin, 'https://films.example.net');
   });
 });

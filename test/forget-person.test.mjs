@@ -125,7 +125,7 @@ describe('forgetting a person whose Jellyfin account is gone', () => {
     assert.deepEqual(result.keptRestricted, ['asked', 'given']);
     assert.deepEqual(result.released, []);
     assert.equal(await namesAnn(file), false);
-    assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 9);
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 10);
     assert.deepEqual(store.getGroup('grove').userIds, [BEN]);
 
     const restarted = new GrantStore(file);

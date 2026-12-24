@@ -13,6 +13,7 @@ import { ClientIpResolver, clientNetwork } from './client-ip.js';
 import type { LogLevel } from './config.js';
 import { HouseholdAddresses, HouseholdAddressError, normalizeEntry } from './household-addresses.js';
 import { HouseholdGateway } from './household-gateway.js';
+import { HouseholdLogin, HouseholdLoginError, type HouseholdLoginOptions } from './household-login.js';
 import type { HouseholdRequests } from './household-requests.js';
 import { writeWhole } from './html-response.js';
 import type { KidsAdmin } from './kids-admin.js';
@@ -123,6 +124,13 @@ export interface ServerOptions {
    * it at /v1/groups/{id}/kids on the admin listener. Without it, no request is scoped and those paths are 404.
    */
   kids?: Pick<KidsAdmin, 'scope' | 'seen' | 'refused' | 'renderMetrics' | 'summary' | 'get' | 'update' | 'recentDevices' | 'bindRecentDevice' | 'unbind'>;
+  /**
+   * Household sign-in (household-login.ts), with the household gateway only: its page and API on household hosts, the
+   * gate for households that require it, and root's controls at /v1/groups/{id}/household-login on the admin listener.
+   * The state store and how to revoke a token at Jellyfin; members and addresses come from the service and the address
+   * map. Without it those paths are 404 and nothing is gated.
+   */
+  householdLogin?: Omit<HouseholdLoginOptions, 'memberIds' | 'addresses'>;
 }
 
 export interface JellyPassServer extends Server {
@@ -142,6 +150,8 @@ export interface JellyPassServers {
    * household's gets a fixed 421 (WebSocket upgrades are dropped), never the admin site.
    */
   member?: JellyPassServer;
+  /** Household sign-in, when configured (see ServerOptions.householdLogin); shutdown closes it before the store. */
+  householdLogin?: HouseholdLogin;
 }
 
 export function makeServers(
@@ -152,6 +162,20 @@ export function makeServers(
 ): JellyPassServers {
   const background = options?.background ?? new BackgroundTasks();
   const { tvAddon: tvOption, domain, hostPrefix, ...gatewayOptions } = options?.householdGateway ?? {};
+  // Every address of a household now (the address map and the legacy rule): a device session works only on the one it
+  // unlocked on, and ends when that is no longer the household's.
+  const addressesOf = (householdId: string): string[] => {
+    const { origin, aliases, legacy } = addresses().addresses(householdId);
+    return [origin, ...aliases, legacy].filter((address): address is string => address !== undefined);
+  };
+  const householdLogin = options?.householdGateway && options.householdLogin
+    ? new HouseholdLogin({ ...options.householdLogin, memberIds: (householdId) => service.getHouseholdMemberIds(householdId), addresses: addressesOf })
+    : undefined;
+  const reconcileLogins = async () => {
+    await householdLogin?.reconcile().catch((error: unknown) => {
+      console.error(JSON.stringify({ level: 'error', message: 'household sign-in could not be reconciled', error: error instanceof Error ? loggedMessage(error.message) : 'unknown error' }));
+    });
+  };
   const householdGateway = options?.householdGateway
     ? new HouseholdGateway({
         ...gatewayOptions,
@@ -169,6 +193,7 @@ export function makeServers(
         sessions: () => service.listJellyfinSessions(),
         protectMember: (user) => service.protectMember(user),
         ...(options.kids ? { kids: options.kids } : {}),
+        ...(householdLogin ? { householdLogin } : {}),
         ...(options.householdApp ? {
           appAssets: AppAssets.load(),
           app: new HouseholdApp({
@@ -480,6 +505,7 @@ export function makeServers(
             ...(options?.kids ? { kids: options.kids.summary(group.id) } : {}),
             // The household's country filter for Discover rows: its allowed countries, empty while it is off.
             originCountries: [...service.getHouseholdOriginCountries(group.id)],
+            ...(householdLogin ? { householdLogin: loginSummary(householdLogin, group.id) } : {}),
           };
         }) });
       }
@@ -496,6 +522,7 @@ export function makeServers(
         return json(response, 200, { status: 'saved', group: { ...group, ...tvAddonLock() } });
       }
       if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'kids' && await kidsRoute(request, response, url, segments, options?.kids)) return;
+      if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'household-login' && await householdLoginRoute(request, response, segments, householdLogin)) return;
       if (segments.length === 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'addresses') {
         if (request.method === 'GET') {
           const groupId = validId(segments[2], 'groupId').toLowerCase();
@@ -511,12 +538,15 @@ export function makeServers(
             addresses().with(groupId, entry);
             await service.setHouseholdAddresses(groupId, entry);
           });
+          // A device session works only on the address it unlocked on: one no longer the household's ends.
+          await reconcileLogins();
           return json(response, 200, { status: 'saved', ...householdAddresses(groupId) });
         }
         if (request.method === 'DELETE') {
           requireJsonIfBody(request);
           const groupId = validId(segments[2], 'groupId').toLowerCase();
           await writeAddresses(() => service.setHouseholdAddresses(groupId, undefined));
+          await reconcileLogins();
           return json(response, 200, { status: 'deleted', ...householdAddresses(groupId) });
         }
       }
@@ -548,7 +578,10 @@ export function makeServers(
         requireJsonIfBody(request);
         const userId = validId(segments[2], 'userId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewForgetPerson(userId) });
-        return json(response, 200, { status: 'forgotten', result: await service.forgetPerson(userId, titlesChoice(url)) });
+        const forgotten = await service.forgetPerson(userId, titlesChoice(url));
+        // Their tokens issued through household sign-in end with their memberships.
+        await reconcileLogins();
+        return json(response, 200, { status: 'forgotten', result: forgotten });
       }
       if (request.method === 'GET' && url.pathname === '/v1/requests/recent') {
         return json(response, 200, { requests: await service.listRecentRequests(RECENT_REQUESTS_LIMIT) });
@@ -631,6 +664,8 @@ export function makeServers(
           name: nonEmptyString(body.name, 'name'),
           userIds: stringArray(body.userIds, 'userIds').map((id) => validId(id, 'userId')),
         });
+        // A member removed loses every token household sign-in issued them.
+        await reconcileLogins();
         return json(response, 200, { status: 'saved', group });
       }
       if (request.method === 'DELETE' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'groups') {
@@ -638,6 +673,8 @@ export function makeServers(
         const groupId = validId(segments[2], 'groupId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewDeleteGroup(groupId) });
         const result = await service.deleteGroup(groupId, titlesChoice(url));
+        // Its device sessions went with it; their tokens were queued for revocation in the same write.
+        householdLogin?.householdDeleted(groupId.toLowerCase());
         return json(response, 200, { status: 'deleted', result });
       }
       return json(response, 404, { error: 'not_found' });
@@ -656,6 +693,10 @@ export function makeServers(
   if (!householdGateway) {
     return { admin: Object.assign(admin, { closeWebSockets: async () => 0 }) };
   }
+  // Ends what changed while JellyPass was stopped (expired sessions, removed members or addresses) and resumes revoking.
+  householdLogin?.start().catch((error: unknown) => {
+    console.error(JSON.stringify({ level: 'error', message: 'household sign-in could not start', error: error instanceof Error ? loggedMessage(error.message) : 'unknown error' }));
+  });
   const member = createServer({ requireHostHeader: false }, async (request, response) => {
     try {
       if (!singleHost(request)) return invalidHost(response);
@@ -702,7 +743,7 @@ export function makeServers(
     }
     const decided = (settled: HouseholdDecision): void | Promise<void> => {
       if (socket.destroyed) return;
-      if (settled === 'serve') return householdGateway.handleUpgrade(request, socket, head, household.householdId);
+      if (settled === 'serve') return householdGateway.handleUpgrade(request, socket, head, household.householdId, household.origin);
       const { headers, body } = versionRefusal(settled);
       const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
       refuseSocket(socket, `HTTP/1.1 503 Service Unavailable\r\n${lines}Connection: close\r\n\r\n${body}`);
@@ -713,7 +754,61 @@ export function makeServers(
   return {
     admin: Object.assign(admin, { closeWebSockets: async () => 0 }),
     member: Object.assign(member, { closeWebSockets: () => householdGateway.closeWebSockets() }),
+    ...(householdLogin ? { householdLogin } : {}),
   };
+}
+
+/** What GET /v1/groups says of a household's sign-in: never a secret, a hash or a device's details. */
+function loginSummary(login: HouseholdLogin, groupId: string): { required: boolean; passwordSet: boolean; passwordChangedAt: string | null; devices: number } {
+  const view = login.view(groupId);
+  return { required: view.required, passwordSet: view.passwordSet, passwordChangedAt: view.passwordChangedAt, devices: view.devices.length };
+}
+
+/**
+ * Root's household sign-in controls (see HouseholdLogin), on the admin listener:
+ * `GET /v1/groups/{id}/household-login` (the switch, whether a password is set, and the signed-in devices),
+ * `PUT /v1/groups/{id}/household-login` `{required}`, `PUT .../password` `{password}` (set or reset: every device is
+ * signed out), `DELETE .../password` (clear; refused while required), `DELETE .../devices` (sign every device out) and
+ * `DELETE .../devices/{deviceId}`. True when it answered; any other path under it is left to the routes after it.
+ */
+async function householdLoginRoute(request: IncomingMessage, response: ServerResponse, segments: string[], login: HouseholdLogin | undefined): Promise<boolean> {
+  const rest = segments.slice(4);
+  const method = request.method ?? 'GET';
+  const known = (rest.length === 0 && (method === 'GET' || method === 'PUT'))
+    || (rest.length === 1 && rest[0] === 'password' && (method === 'PUT' || method === 'DELETE'))
+    || (rest.length === 1 && rest[0] === 'devices' && method === 'DELETE')
+    || (rest.length === 2 && rest[0] === 'devices' && method === 'DELETE');
+  if (!known) return false;
+  if (!login) {
+    json(response, 404, { error: 'household_login_not_configured' });
+    return true;
+  }
+  const groupId = validId(segments[2], 'groupId').toLowerCase();
+  try {
+    if (rest.length === 0 && method === 'GET') {
+      json(response, 200, login.view(groupId));
+    } else if (rest.length === 0) {
+      const body = recordBody(await readJson(request));
+      if (Object.keys(body).length !== 1 || typeof body.required !== 'boolean') throw new Error('body must contain only required, a boolean');
+      json(response, 200, { status: 'saved', ...await login.setRequired(groupId, body.required) });
+    } else if (rest[0] === 'password' && method === 'PUT') {
+      const body = recordBody(await readJson(request));
+      if (Object.keys(body).length !== 1 || !Object.hasOwn(body, 'password')) throw new Error('body must contain only password');
+      json(response, 200, { status: 'saved', ...await login.setPassword(groupId, body.password) });
+    } else if (rest[0] === 'password') {
+      requireJsonIfBody(request);
+      json(response, 200, { status: 'cleared', ...await login.clearPassword(groupId) });
+    } else {
+      requireJsonIfBody(request);
+      const deviceId = rest[1] === undefined ? undefined : rest[1];
+      if (deviceId !== undefined && !/^[0-9a-f]{32}$/.test(deviceId)) throw new HouseholdLoginError('device not found', 'device_not_found', 404);
+      json(response, 200, { status: 'signed_out', ...await login.signOutDevices(groupId, deviceId) });
+    }
+  } catch (error) {
+    if (!(error instanceof HouseholdLoginError)) throw error;
+    json(response, error.status, { error: error.message, code: error.code });
+  }
+  return true;
 }
 
 /**

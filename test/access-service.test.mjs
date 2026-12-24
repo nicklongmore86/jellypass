@@ -151,7 +151,7 @@ describe('state migration', () => {
     });
   }
 
-  it('migrates 3.x schema v7 to v9 keeping every field, a 3.10.0 version confirmation among them', async (t) => {
+  it('migrates 3.x schema v7 to v10 keeping every field, a 3.10.0 version confirmation among them', async (t) => {
     const file = await stateFile(t);
     const v7 = {
       version: 7, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [], appWithdrawals: {},
@@ -161,12 +161,27 @@ describe('state migration', () => {
     const store = new GrantStore(file);
     await store.load();
     assert.equal(store.getJellyfinVersionConfirmed(), '13.0.0');
-    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...v7, version: 9 });
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...v7, version: 10 });
   });
 
-  it('keeps schema v9 without rewriting', async (t) => {
+  it('migrates schema v9 to v10 with household sign-in off and nothing else changed, keeping a v9 backup', async (t) => {
     const file = await stateFile(t);
-    const contents = JSON.stringify({ version: 9, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [], jellyfinVersionConfirmed: '13.0.0' });
+    const v9 = { version: 9, grants: {}, groups: { grove: { id: 'grove', name: 'Grove', userIds: [], appEnabled: true, tvAddonEnabled: false } }, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [], jellyfinVersionConfirmed: '13.0.0' };
+    const original = JSON.stringify(v9);
+    await writeFile(file, original);
+    const store = new GrantStore(file);
+    await store.load();
+    const migrated = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(migrated, { ...v9, version: 10 }, 'no householdLogins entry: every household has household sign-in off');
+    assert.deepEqual(store.getHouseholdLogins(), {});
+    assert.deepEqual(store.getLoginRevocations(), []);
+    assert.equal(await readFile(`${file}.v9.bak`, 'utf8'), original, 'the v9 file is kept byte for byte, for a rollback');
+    assert.equal((await stat(`${file}.v9.bak`)).mode & 0o777, 0o600);
+  });
+
+  it('keeps schema v10 without rewriting', async (t) => {
+    const file = await stateFile(t);
+    const contents = JSON.stringify({ version: 10, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [], jellyfinVersionConfirmed: '13.0.0' });
     await writeFile(file, contents);
     await new GrantStore(file).load();
     assert.equal(await readFile(file, 'utf8'), contents);
@@ -260,7 +275,7 @@ describe('state migration', () => {
       assert.equal((await stat(backup)).mode & 0o777, 0o600);
       assert.deepEqual((await readdir(path.dirname(file))).sort(), ['grants.json', `grants.json.v${version}.bak`]);
       await new GrantStore(file).load();
-      assert.equal(logs.length, 2, 'v9 reload does not seed or log again');
+      assert.equal(logs.length, 2, 'v10 reload does not seed or log again');
     });
   }
 
@@ -278,7 +293,7 @@ describe('state migration', () => {
         const logs = [];
         t.mock.method(console, 'info', (value) => logs.push(JSON.parse(value)));
         await new GrantStore(file).load();
-        const saved = logs.filter((entry) => entry.message === 'pre-v9 state backup saved');
+        const saved = logs.filter((entry) => entry.message === 'pre-upgrade state backup saved');
         assert.equal(saved.length, 1);
         const backup = saved[0].path;
         assert.ok(backup.startsWith(`${file}.v${version}.`) && backup.endsWith('.bak'));
@@ -288,14 +303,14 @@ describe('state migration', () => {
         assert.equal(await readFile(primary, 'utf8'), existing, 'never overwrite the earlier backup');
         assert.equal(await readFile(backup, 'utf8'), original, 'the latest backup matches the source of this upgrade');
         assert.equal((await stat(backup)).mode & 0o777, 0o600);
-        assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 9);
+        assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 10);
         assert.ok(!(await readdir(path.dirname(file))).some((name) => name.endsWith('.tmp')));
       });
     }
   }
 
   for (const failure of ['cleanup', 'EINVAL', 'EPERM', 'ENOTSUP', 'EIO', 'file-sync']) {
-    it(`handles pre-v9 backup ${failure} failures without weakening file durability`, async (t) => {
+    it(`handles pre-upgrade backup ${failure} failures without weakening file durability`, async (t) => {
       const file = await stateFile(t);
       const original = JSON.stringify({ version: 8, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] });
       await writeFile(file, original);
@@ -328,11 +343,11 @@ describe('state migration', () => {
       }
       syncBuiltinESMExports();
       if (failure === 'EIO' || failure === 'file-sync') {
-        await assert.rejects(new GrantStore(file).load(), /could not write pre-v9 state backup.*sync failed/);
+        await assert.rejects(new GrantStore(file).load(), /could not write pre-upgrade state backup.*sync failed/);
         assert.equal(await readFile(file, 'utf8'), original);
       } else {
         await new GrantStore(file).load();
-        assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 9);
+        assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 10);
         assert.equal(await readFile(`${file}.v8.bak`, 'utf8'), original);
       }
       assert.ok(injected, 'the intended filesystem failure was exercised');
@@ -345,14 +360,14 @@ describe('state migration', () => {
     await writeFile(file, original);
     const backup = `${file}.v8.bak`;
     await mkdir(backup);
-    await assert.rejects(new GrantStore(file).load(), (error) => error.message.startsWith(`could not write pre-v9 state backup ${backup}: `));
-    assert.equal(await readFile(file, 'utf8'), original, 'no v9 save is allowed without a usable backup');
+    await assert.rejects(new GrantStore(file).load(), (error) => error.message.startsWith(`could not write pre-upgrade state backup ${backup}: `));
+    assert.equal(await readFile(file, 'utf8'), original, 'no v10 save is allowed without a usable backup');
     assert.ok(!(await readdir(path.dirname(file))).some((name) => name.endsWith('.tmp')));
   });
 
   it('rejects a newer state schema and leaves the file untouched', async (t) => {
     const file = await stateFile(t);
-    const contents = JSON.stringify({ version: 10, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], future: true });
+    const contents = JSON.stringify({ version: 11, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], future: true });
     await writeFile(file, contents);
     await assert.rejects(new GrantStore(file).load(), /unsupported state schema version/);
     assert.equal(await readFile(file, 'utf8'), contents);
