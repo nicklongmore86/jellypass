@@ -168,14 +168,19 @@ export function makeServers(
     const { origin, aliases, legacy } = addresses().addresses(householdId);
     return [origin, ...aliases, legacy].filter((address): address is string => address !== undefined);
   };
-  const householdLogin = options?.householdGateway && options.householdLogin
+  // Household sign-in runs whenever it is configured, with or without the household gateway: what it recorded is still
+  // revoked when it is due and expires when it should (its revocation worker and expiry timer), and the administrator
+  // sees it. Without the gateway nothing new is recorded.
+  const householdLogin = options?.householdLogin
     ? new HouseholdLogin({ ...options.householdLogin, memberIds: (householdId) => service.getHouseholdMemberIds(householdId), addresses: addressesOf })
     : undefined;
-  // Every admin change that may end household sign-in access (a member removed, a household deleted, an address
-  // changed) is made through household sign-in's one path for it (HouseholdLogin.accessChanged): attempts begun before it
-  // grant nothing, what no longer belongs ends at once, its connections close, its tokens are revoked; a write that failed
-  // is answered 503 not_saved with what was done all the same.
-  const endsAccess = <T>(scope: { household?: string; addresses?: boolean }, mutate: () => Promise<T>): Promise<T> => (householdLogin ? householdLogin.accessChanged(scope, mutate) : mutate());
+  // The per-household controls (password, switch, devices) only where households can sign in (the gateway).
+  const memberLogin = options?.householdGateway ? householdLogin : undefined;
+  // Every admin change that may end household sign-in access (a member removed, a person forgotten, a household deleted,
+  // an address changed) is made through HouseholdLogin.accessChanged: the change itself runs outside household sign-in's
+  // queue; access ends the moment the store applies it (GrantStore.onAccessChange); what no longer belongs is queued for
+  // revocation just after; a write that failed is answered 503 not_saved with what was done all the same.
+  const endsAccess = <T>(mutate: () => Promise<T>): Promise<T> => (householdLogin ? householdLogin.accessChanged(mutate) : mutate());
   const householdGateway = options?.householdGateway
     ? new HouseholdGateway({
         ...gatewayOptions,
@@ -193,7 +198,7 @@ export function makeServers(
         sessions: () => service.listJellyfinSessions(),
         protectMember: (user) => service.protectMember(user),
         ...(options.kids ? { kids: options.kids } : {}),
-        ...(householdLogin ? { householdLogin } : {}),
+        ...(memberLogin ? { householdLogin: memberLogin } : {}),
         ...(options.householdApp ? {
           appAssets: AppAssets.load(),
           app: new HouseholdApp({
@@ -505,7 +510,7 @@ export function makeServers(
             ...(options?.kids ? { kids: options.kids.summary(group.id) } : {}),
             // The household's country filter for Discover rows: its allowed countries, empty while it is off.
             originCountries: [...service.getHouseholdOriginCountries(group.id)],
-            ...(householdLogin ? { householdLogin: loginSummary(householdLogin, group.id) } : {}),
+            ...(memberLogin ? { householdLogin: loginSummary(memberLogin, group.id) } : {}),
           };
         }) });
       }
@@ -522,7 +527,7 @@ export function makeServers(
         return json(response, 200, { status: 'saved', group: { ...group, ...tvAddonLock() } });
       }
       if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'kids' && await kidsRoute(request, response, url, segments, options?.kids)) return;
-      if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'household-login' && await householdLoginRoute(request, response, segments, householdLogin)) return;
+      if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'household-login' && await householdLoginRoute(request, response, segments, memberLogin)) return;
       if (segments.length >= 2 && segments[0] === 'v1' && segments[1] === 'household-login' && await householdLoginServerRoute(request, response, segments, householdLogin)) return;
       if (segments.length === 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'addresses') {
         if (request.method === 'GET') {
@@ -536,7 +541,7 @@ export function makeServers(
           const groupId = validId(segments[2], 'groupId').toLowerCase();
           const entry = normalizeEntry(body as { origin: unknown; aliases?: unknown });
           // A device session works only on the address it unlocked on: one no longer the household's ends.
-          await endsAccess({ addresses: true }, () => writeAddresses(async () => {
+          await endsAccess(() => writeAddresses(async () => {
             addresses().with(groupId, entry);
             await service.setHouseholdAddresses(groupId, entry);
           }));
@@ -545,7 +550,7 @@ export function makeServers(
         if (request.method === 'DELETE') {
           requireJsonIfBody(request);
           const groupId = validId(segments[2], 'groupId').toLowerCase();
-          await endsAccess({ addresses: true }, () => writeAddresses(() => service.setHouseholdAddresses(groupId, undefined)));
+          await endsAccess(() => writeAddresses(() => service.setHouseholdAddresses(groupId, undefined)));
           return json(response, 200, { status: 'deleted', ...householdAddresses(groupId) });
         }
       }
@@ -578,7 +583,7 @@ export function makeServers(
         const userId = validId(segments[2], 'userId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewForgetPerson(userId) });
         // Their tokens issued through household sign-in end with their memberships.
-        const forgotten = await endsAccess({}, () => service.forgetPerson(userId, titlesChoice(url)));
+        const forgotten = await endsAccess(() => service.forgetPerson(userId, titlesChoice(url)));
         return json(response, 200, { status: 'forgotten', result: forgotten });
       }
       if (request.method === 'GET' && url.pathname === '/v1/requests/recent') {
@@ -663,7 +668,7 @@ export function makeServers(
           userIds: stringArray(body.userIds, 'userIds').map((id) => validId(id, 'userId')),
         };
         // A member removed loses every token household sign-in issued them.
-        const group = await endsAccess({}, () => service.upsertGroup(input));
+        const group = await endsAccess(() => service.upsertGroup(input));
         return json(response, 200, { status: 'saved', group });
       }
       if (request.method === 'DELETE' && segments.length === 3 && segments[0] === 'v1' && segments[1] === 'groups') {
@@ -671,7 +676,7 @@ export function makeServers(
         const groupId = validId(segments[2], 'groupId');
         if (url.searchParams.get('dryRun') === 'true') return json(response, 200, { status: 'planned', result: await service.previewDeleteGroup(groupId) });
         // Its device sessions go with it; their tokens are queued for revocation in the same write.
-        const result = await endsAccess({ household: groupId.toLowerCase() }, () => service.deleteGroup(groupId, titlesChoice(url)));
+        const result = await endsAccess(() => service.deleteGroup(groupId, titlesChoice(url)));
         return json(response, 200, { status: 'deleted', result });
       }
       return json(response, 404, { error: 'not_found' });
@@ -687,13 +692,14 @@ export function makeServers(
   refuseInvalidMethods(admin);
   admin.on('connect', (_request, socket) => socket.destroy());
 
-  if (!householdGateway) {
-    return { admin: Object.assign(admin, { closeWebSockets: async () => 0 }) };
-  }
-  // Ends what changed while JellyPass was stopped (expired sessions, removed members or addresses) and resumes revoking.
+  // Ends what changed while JellyPass was stopped (expired sessions, removed members or addresses) and resumes revoking,
+  // with or without the household gateway.
   householdLogin?.start().catch((error: unknown) => {
     console.error(JSON.stringify({ level: 'error', message: 'household sign-in could not start', error: error instanceof Error ? loggedMessage(error.message) : 'unknown error' }));
   });
+  if (!householdGateway) {
+    return { admin: Object.assign(admin, { closeWebSockets: async () => 0 }), ...(householdLogin ? { householdLogin } : {}) };
+  }
   const member = createServer({ requireHostHeader: false }, async (request, response) => {
     try {
       if (!singleHost(request)) return invalidHost(response);
@@ -828,12 +834,13 @@ async function householdLoginServerRoute(request: IncomingMessage, response: Ser
   try {
     if (rest === '') {
       const tokenKey = await login.tokenKey();
-      json(response, 200, { tokenKeyAvailable: tokenKey.available, tokenKey, revocations: login.revocations() });
+      json(response, 200, { tokenKeyAvailable: tokenKey.available, tokenKey, revocations: login.revocations(), notRevoked: login.notRevoked() });
     } else if (rest === 'token-key/reset') {
       // Only on purpose: the body must say so, as the documentation gives it.
       const body = recordBody(await readJson(request));
       if (Object.keys(body).length !== 1 || body.endAllDeviceSessions !== true) throw new Error('body must contain only endAllDeviceSessions: true');
       const reset = await login.resetTokenKey();
+      // The same list stays readable (GET, notRevoked) until it is dismissed, should this answer be lost.
       json(response, 200, { status: 'reset', ...reset, tokenKey: await login.tokenKey(), revocations: login.revocations() });
     } else if (rest === 'revocations/retry') {
       requireJsonIfBody(request);

@@ -90,11 +90,21 @@ update.
   revocation queued in the same write, and a failed write retried. A token
   queued for revocation stays refused on the household address, switch on or
   off, until Jellyfin confirms it. Every unlock and profile sign-in passes one
-  final check, made in the same write that grants it.
+  final check, made in the same write that grants it. A member removed, a
+  person forgotten, a household deleted or an address changed refuses and
+  closes at once, before grant reconciliation or any Seerr or Jellyfin call.
+- Households with **Require household sign-in** off sign in exactly as before:
+  nothing of household sign-in (its queue, writes, revocations or token key)
+  is waited on, and a change to one household never refuses an attempt in
+  another. Only a token queued for revocation stays refused.
+- With `HOUSEHOLD_GATEWAY_ENABLED=false`, household sign-in still revokes the
+  tokens it queued, expires its sessions, and answers
+  `GET /v1/household-login`.
 - `POST /v1/household-login/token-key/reset` (body
   `{"endAllDeviceSessions": true}`) for a token key that is truly lost: ends
   every device session, lists the logins it could not revoke, and creates a new
-  key.
+  key. The list stays in `GET /v1/household-login` (`notRevoked`) until
+  cleared.
 
 ### Known limits
 
@@ -107,7 +117,8 @@ update.
   Jellyfin's own.
 - If the state file cannot be written when access ends (devices signed out, a
   member removed, a household deleted, an address changed), it ends in memory
-  at once, the tokens are signed out at Jellyfin before the answer, the admin
+  at once, the tokens are signed out at Jellyfin before the answer (several at
+  once, for at most 10 seconds), the admin
   API answers `503` (`not_saved`, with how many tokens Jellyfin confirmed) and
   JellyPass keeps retrying the write. Only if the disk stays unwritable, Jellyfin
   cannot be reached, and JellyPass then stops, does the last saved state (those

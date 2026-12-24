@@ -17,7 +17,7 @@ import { ADMIN_HOST, ALICE, ANN, BOB, HOST_A, HOST_B, ITEMS, TOKENS, get, startA
 import { makeTempDir } from './support/temp-dir.mjs';
 
 const PASSWORD = 'correct horse battery';
-const PASSWORDS = { [ALICE]: 'alice-pass', [ANN]: '' };
+const PASSWORDS = { [ALICE]: 'alice-pass', [ANN]: '', [BOB]: 'bob-pass' };
 const ADMIN = { Host: ADMIN_HOST, Authorization: 'Bearer admin-secret' };
 const SAME_ORIGIN = { 'Sec-Fetch-Site': 'same-origin' };
 const REQUIRED = { error: 'household_sign_in_required' };
@@ -253,7 +253,9 @@ describe('round 3, 1: the token key is never replaced unasked', { timeout: 60_00
     const refusedSignIn = await signIn(app, 'Alice', 'alice-pass', { headers: { Cookie: cookie } });
     assert.deepEqual([refusedSignIn.answer.status, refusedSignIn.answer.json()], [503, { error: 'household_sign_in_unavailable' }]);
     assert.equal(app.jellyfin.requests.slice(asked).some((request) => request.pathname.toLowerCase() === '/users/authenticatebyname'), false, 'Jellyfin never asked');
-    assert.equal((await signIn(app, 'Bob', 'bob-pass', { host: HOST_B })).answer.status !== 503, true, 'another household, switch off: unaffected');
+    const bob = await signIn(app, 'Bob', 'bob-pass', { host: HOST_B });
+    assert.equal(bob.answer.status, 200, `another household, switch off: signed in as on main (${bob.answer.text})`);
+    assert.equal((await member(app, 'GET', '/Users/Me', { host: HOST_B, headers: tokenHeader(bob.token) })).status, 200);
     const turnOnMill = await adminCall(app, 'PUT', '/v1/groups/mill/household-login/password', { password: PASSWORD });
     assert.equal(turnOnMill.status, 200);
     assert.deepEqual((await adminCall(app, 'PUT', '/v1/groups/mill/household-login', { required: true })).json().code, 'token_key_unavailable', 'no household turns it on without a key');
@@ -335,8 +337,9 @@ describe('round 3, 3: attempts across off and on, and across an address removed 
     const context = await service(t, { addresses: () => addresses });
     await turnOnService(context);
     const pending = context.login.unlock('grove', ORIGIN, { password: PASSWORD, carrier: 'device', label: 'TV', network: '10.1.0.1' });
-    await context.login.accessChanged({ addresses: true }, async () => { addresses = []; });
-    await context.login.accessChanged({ addresses: true }, async () => { addresses = [ORIGIN]; });
+    // The address change is told by the store, as the admin API makes it (GrantStore.setHouseholdAddresses).
+    await context.login.accessChanged(async () => { addresses = []; await context.store.setHouseholdAddresses('grove', { origin: 'https://elsewhere.example.test', aliases: [] }); });
+    await context.login.accessChanged(async () => { addresses = [ORIGIN]; await context.store.setHouseholdAddresses('grove', undefined); });
     assert.deepEqual(await pending, { status: 'changed' }, 'the address is back, the attempt is not');
     const second = context.login.unlock('grove', ORIGIN, { password: PASSWORD, carrier: 'device', label: 'TV', network: '10.1.0.2' });
     await context.login.setRequired('grove', false);
@@ -435,7 +438,7 @@ describe('round 3, 5: expiry on an idle gateway', { timeout: 60_000 }, () => {
     const device = await unlockService(context);
     await context.login.recordToken('grove', device.session.id, { token: 'expiring-token', userId: ALICE, deviceId: 'tv' });
     let closed = false;
-    context.login.track({ householdId: 'grove', sessionId: device.session.id, tokens: [tokenHash('expiring-token')], required: true }, () => { closed = true; });
+    context.login.track({ householdId: 'grove', origin: ORIGIN, sessionId: device.session.id, tokens: [tokenHash('expiring-token')], required: true }, () => { closed = true; });
     await delay(150);
     assert.equal(closed, false, 'a session months from its expiry is not ended early (no timer overflow)');
     offset += 91 * DAY;

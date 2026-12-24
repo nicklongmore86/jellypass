@@ -68,6 +68,16 @@ export const MAX_APP_REQUESTS_PER_HOUSEHOLD = 2000;
 export const MAX_HIDDEN_TITLES_PER_MEMBER = 2000;
 /** What hideTitle did: hid the title (or it already was), refused a new one past the limit, or the caller is not a member. */
 export type HideTitleResult = 'hidden' | 'limit' | 'not_member';
+
+/**
+ * A change that may end household sign-in access (see GrantStore.onAccessChange), told the moment it is applied in
+ * memory, before it is written: `households` whose members or existence may have changed, and `ended` those of them whose
+ * attempts in flight must grant nothing (the household deleted, or its addresses changed).
+ */
+export interface AccessChange {
+  households: readonly string[];
+  ended: readonly string[];
+}
 /** One hidden title, as the member's own list gives it. */
 export interface HiddenTitle {
   mediaType: 'movie' | 'tv';
@@ -115,6 +125,8 @@ export class GrantStore {
   #loginsSnapshot: Readonly<Record<string, Readonly<HouseholdLoginState>>> | undefined;
   /** See queuedTokenHashes; dropped whenever the revocation queue changes. */
   #queuedSnapshot: ReadonlySet<string> | undefined;
+  /** Told of every change that may end household sign-in access, when it is applied (see onAccessChange). */
+  readonly #accessListeners: Array<(change: AccessChange) => void> = [];
 
   /**
    * `limitHouseholds` (set when the household app is enabled) refuses new groups beyond {@link MAX_HOUSEHOLDS}.
@@ -328,11 +340,13 @@ export class GrantStore {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
     if (!own(this.#state.groups, groupId)) throw new Error('group not found');
-    const { [groupId]: _, ...others } = this.#state.householdAddresses ?? {};
+    const { [groupId]: previous, ...others } = this.#state.householdAddresses ?? {};
     const next = entry ? { ...others, [groupId]: clone(entry) } : others;
     if (Object.keys(next).length > 0) this.#state.householdAddresses = next;
     else delete this.#state.householdAddresses;
     this.#addressesSnapshot = undefined;
+    // Only this household's addresses changed, and only if its entry did: no other household's attempts are touched.
+    if (JSON.stringify(previous ?? null) !== JSON.stringify(entry ?? null)) this.#accessChanged({ households: [groupId], ended: [groupId] });
     await this.#save();
   }
 
@@ -409,27 +423,57 @@ export class GrantStore {
     return this.#loginsSnapshot;
   }
 
+  /** Replaces one household's sign-in, or removes it (undefined); see setHouseholdLogins. */
+  public setHouseholdLogin(groupIdInput: string, value: HouseholdLoginState | undefined, options: { revoke?: PendingTokenRevocation[] } = {}): Promise<void> {
+    return this.setHouseholdLogins({ [groupIdInput]: value }, options);
+  }
+
   /**
-   * Replaces one household's sign-in, or removes it (undefined). Refused for an unknown group, for an entry that is not a
-   * well-formed HouseholdLoginState, and for one that requires household sign-in without a password.
+   * Replaces the sign-in of several households (undefined removes one), with the tokens they end queued for revocation
+   * (`revoke`, appended) or the whole queue replaced (`queue`), and the token key's identifier (`keyId`), as one change in
+   * one write. Refused, changing nothing, for an unknown group or anything that is not a valid household sign-in state.
+   * Applied in memory first: when the write fails, the change is still in effect, and the next write that succeeds (see
+   * flush) saves it. With `write: false` it is only applied in memory, for such a write (or flush) to save.
    */
-  public async setHouseholdLogin(groupIdInput: string, value: HouseholdLoginState | undefined, options: { revoke?: PendingTokenRevocation[] } = {}): Promise<void> {
+  public async setHouseholdLogins(changes: Readonly<Record<string, HouseholdLoginState | undefined>>, options: { revoke?: PendingTokenRevocation[]; queue?: PendingTokenRevocation[]; keyId?: string; write?: boolean } = {}): Promise<void> {
     this.#assertOpen();
-    const groupId = normalizeId(groupIdInput);
-    if (!own(this.#state.groups, groupId)) throw new Error('group not found');
-    const { [groupId]: _, ...others } = this.#state.householdLogins ?? {};
-    const merged = value === undefined ? others : { ...others, [groupId]: value };
-    if (value !== undefined && !validHouseholdLogins(merged)) throw new Error('invalid household sign-in state');
+    const entries = Object.entries(changes).map(([id, value]) => [normalizeId(id), value] as const);
+    if (entries.some(([groupId]) => !own(this.#state.groups, groupId))) throw new Error('group not found');
+    let merged: Record<string, HouseholdLoginState> = { ...(this.#state.householdLogins ?? {}) };
+    for (const [groupId, value] of entries) {
+      const { [groupId]: _, ...others } = merged;
+      merged = value === undefined ? others : { ...others, [groupId]: value };
+    }
+    if (entries.some(([, value]) => value !== undefined) && !validHouseholdLogins(merged)) throw new Error('invalid household sign-in state');
     const revoke = options.revoke ?? [];
-    if (!validLoginRevocations(revoke)) throw new Error('invalid household sign-in revocations');
-    const queued = this.#mergedRevocations(revoke);
+    if (!validLoginRevocations(revoke) || (options.queue !== undefined && !validLoginRevocations(options.queue))) throw new Error('invalid household sign-in revocations');
+    const queued = options.queue !== undefined ? clone(options.queue) : this.#mergedRevocations(revoke);
     if (!validLoginRevocations(queued) || loginStateProblem(merged, queued)) throw new Error('invalid household sign-in revocations');
+    if (options.keyId !== undefined && !KEY_ID.test(options.keyId)) throw new Error('invalid household sign-in key identifier');
     // In the same write as the change that ended them, so a token is never forgotten without being queued for revocation.
-    // Applied in memory first: when the write fails, the change is still in effect, and the next write that succeeds
-    // (see flush) saves it.
-    if (revoke.length) this.#setQueue(queued);
-    this.#setLogin(groupId, value === undefined ? undefined : clone(value));
-    await this.#save();
+    if (revoke.length || options.queue !== undefined) this.#setQueue(queued);
+    for (const [groupId, value] of entries) this.#setLogin(groupId, value === undefined ? undefined : clone(value));
+    if (options.keyId !== undefined) this.#state.householdLoginKeyId = options.keyId;
+    if (options.write !== false) await this.#save();
+  }
+
+  /**
+   * Tells `listener`, synchronously, of every change that may end household sign-in access (a member removed, a person
+   * forgotten, a household deleted, an address changed) the moment it is applied in memory, before it is written and
+   * before any follow-up work (grant reconciliation): household sign-in refuses and closes at once (R4).
+   */
+  public onAccessChange(listener: (change: AccessChange) => void): void {
+    this.#accessListeners.push(listener);
+  }
+
+  #accessChanged(change: AccessChange): void {
+    for (const listener of this.#accessListeners) {
+      try {
+        listener(change);
+      } catch (error) {
+        console.error(JSON.stringify({ level: 'error', message: 'household sign-in could not apply an access change', error: error instanceof Error ? error.message : String(error) }));
+      }
+    }
   }
 
   /**
@@ -959,6 +1003,8 @@ export class GrantStore {
         grant.sync = pendingSync(grant.sync);
       }
     }
+    // Its members may have changed: household sign-in ends a removed member's access now, before the write.
+    this.#accessChanged({ households: [id], ended: [] });
     await this.#save();
     return clone(group);
   }
@@ -1039,6 +1085,8 @@ export class GrantStore {
       if (!previous.groupIds.includes(groupId)) continue;
       results.push(this.#replaceGrant(previous, previous.requests, previous.manualUserIds, previous.groupIds.filter((id) => id !== groupId)));
     }
+    // Household sign-in refuses and closes everything of it now, before the write and before grant reconciliation.
+    this.#accessChanged({ households: [groupId], ended: [groupId] });
     await this.#save();
     return results;
   }
@@ -1074,6 +1122,8 @@ export class GrantStore {
       return inactive.map(clone);
     });
     this.#appIndexCache = undefined;
+    // They left every household: household sign-in ends their access now, before the write.
+    this.#accessChanged({ households: Object.keys(this.#state.groups), ended: [] });
     await this.#save();
     return released;
   }
@@ -1885,12 +1935,13 @@ export class GrantStore {
   }
 
   async #write(): Promise<void> {
-    await mkdir(path.dirname(this.#file), { recursive: true });
     // A unique name per write, so a stray concurrent writer can never rename another's file.
     const temporary = `${this.#file}.${randomUUID()}.tmp`;
     // The intents this write holds, taken with the state it serializes.
     const intents = Object.keys(this.#state.appRequestIntents ?? {});
     try {
+      // Inside: a directory that cannot be made is a write that failed like any other (StateNotSavedError).
+      await mkdir(path.dirname(this.#file), { recursive: true });
       await writeFile(temporary, `${JSON.stringify(this.#state, null, 2)}\n`, { mode: 0o600 });
       await rename(temporary, this.#file);
       this.#durableIntents = new Set(intents);

@@ -251,7 +251,7 @@ describe('review 2: a save that fails while ending sessions', { timeout: 60_000 
     const a = await unlockService(context);
     await context.login.recordToken('grove', a.session.id, { token: 'unsaved-token-1', userId: ALICE, deviceId: 'tv-1' });
     let closed = 0;
-    context.login.track({ householdId: 'grove', sessionId: a.session.id, tokens: [tokenHash('unsaved-token-1')], required: true }, () => { closed += 1; });
+    context.login.track({ householdId: 'grove', origin: ORIGIN, sessionId: a.session.id, tokens: [tokenHash('unsaved-token-1')], required: true }, () => { closed += 1; });
     const disk = await breakDisk(context.file);
     await assert.rejects(context.login.endSession('grove', a.session.id, 'admin_sign_out'), (error) => error.code === 'not_saved'
       && error.details?.saved === false && error.details?.tokens === 1 && error.details?.revokedAtJellyfin === 1);

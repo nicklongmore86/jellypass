@@ -203,17 +203,18 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
         logLevel: config.logLevel,
         tvAddon: config.tvAddonEnabled,
       },
-      // Household sign-in: off for every household until root sets a password and turns it on.
-      householdLogin: {
-        store,
-        jellyfin: {
-          logout: (token: string) => jellyfin.logoutToken(token),
-          tokenWorks: (token: string) => jellyfin.tokenWorks(token),
-        },
-        // The token key, in its own 0600 file next to the state file (see token-vault.ts): back it up with the state file.
-        vault: TokenVault.atFile(path.join(path.dirname(config.stateFile), TOKEN_KEY_FILE)),
-      },
     } : {}),
+    // Household sign-in: off for every household until root sets a password and turns it on. Given with or without the
+    // household gateway, so what it recorded is still revoked and expired (and shown to root) when the gateway is off.
+    householdLogin: {
+      store,
+      jellyfin: {
+        logout: (token: string) => jellyfin.logoutToken(token),
+        tokenWorks: (token: string) => jellyfin.tokenWorks(token),
+      },
+      // The token key, in its own 0600 file next to the state file (see token-vault.ts): back it up with the state file.
+      vault: TokenVault.atFile(path.join(path.dirname(config.stateFile), TOKEN_KEY_FILE)),
+    },
     ...(config.householdAppEnabled && seerr && members && catalogue ? {
       householdApp: { catalogue, blocklist: seerr, members, getThisLimits: config.getThisLimits, ...(requests ? { requests } : {}) },
     } : {}),

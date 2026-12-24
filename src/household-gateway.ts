@@ -16,7 +16,7 @@ import { strongIfNoneMatch, writeStreamedHead, writeWhole } from './html-respons
 import type { KidsRefusalPath, SeenDevice } from './kids-admin.js';
 import { authorizationFieldList, authorizationFields, deviceKey, kidsScope, requestDeviceIds, urlDecode, type KidsScope } from './kids-scope.js';
 import { isSameOriginRequest } from './auth.js';
-import { browserLabel, deviceCookie, deviceSecrets, DEVICE_COOKIE, DEVICE_HEADER, DEVICE_SECRET_PATTERN, expiredDeviceCookie, HouseholdLoginError, tokenHash, type HouseholdLogin, type LiveSession, type SignInOutcome } from './household-login.js';
+import { browserLabel, deviceCookie, deviceSecrets, DEVICE_COOKIE, DEVICE_HEADER, DEVICE_SECRET_PATTERN, expiredDeviceCookie, HouseholdLoginError, tokenHash, type HouseholdLogin, type LiveSession, type SignInOutcome, type TrackedConnection } from './household-login.js';
 import { LOGIN_PAGE_PATH, serveLoginPage } from './household-login-page.js';
 import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
@@ -218,6 +218,13 @@ interface GateDecision {
   session?: LiveSession;
   /** The recorded tokens the request carries (hashes), all of one live session. */
   tokens: string[];
+  /**
+   * With the switch off: every token the request presents (hashes), watched only, so its connections close when one of
+   * them is queued for revocation (by any household). Its authorization is main's, unchanged.
+   */
+  watched?: string[];
+  /** The recorded token (hash) that alone named the session (no device secret did): checked again at a sign-in's commit. */
+  viaToken?: string;
 }
 
 /** Jellyfin's whole answer, as read by {@link HouseholdGateway.#sendWhole}. */
@@ -354,7 +361,7 @@ export class HouseholdGateway {
       // A sign-in is decided as a whole by household sign-in's commit (see #proxyHouseholdLogin), never cut off midway.
       // Every other connection is registered as it was let in: it closes the moment that no longer holds (its token or session
       // ends, the household is deleted, or the switch is turned on after it was let in without it; see HouseholdLogin.track).
-      const untrack = this.#login.track({ householdId, ...(gate.session ? { sessionId: gate.session.id } : {}), tokens: gate.tokens, required: gate.required }, () => response.destroy());
+      const untrack = this.#login.track(this.#tracked(gate, householdId, origin), () => response.destroy());
       response.once('close', untrack);
     }
     // Every membership check below but sign-out's uses the request's scope: on a device bound to the household's Kids
@@ -428,7 +435,7 @@ export class HouseholdGateway {
         await this.#proxySignOut(request, response, requestUrl, householdId, [...householdMemberIds], this.#app as HouseholdAppHandler);
         return;
       case 'signIn':
-        await this.#proxyHouseholdLogin(request, response, householdId, origin, memberIds, scope, gate.required ? gate.session : undefined);
+        await this.#proxyHouseholdLogin(request, response, householdId, origin, memberIds, scope, gate.required ? { session: gate.session, viaToken: gate.viaToken } : undefined);
         return;
       case 'signInById':
         await this.#refuseSignInById(request, response);
@@ -605,7 +612,7 @@ export class HouseholdGateway {
       }
       gate = refusal;
       // The socket closes the moment what let it in no longer holds (see HouseholdLogin.track).
-      const untrack = this.#login.track({ householdId, ...(gate.session ? { sessionId: gate.session.id } : {}), tokens: gate.tokens, required: gate.required }, () => socket.destroy());
+      const untrack = this.#login.track(this.#tracked(gate, householdId, origin), () => socket.destroy());
       socket.once('close', untrack);
     }
     const credentials = this.#credentials(request, requestUrl);
@@ -772,6 +779,19 @@ export class HouseholdGateway {
   }
 
 
+  /** A connection let in by `gate`, as household sign-in tracks it (see HouseholdLogin.track). */
+  #tracked(gate: GateDecision, householdId: string, origin: string): TrackedConnection {
+    return {
+      householdId,
+      origin,
+      ...(gate.session ? { sessionId: gate.session.id } : {}),
+      // With the switch off, every token it presents is watched (not authorized): its connections close when any household
+      // queues one of them for revocation.
+      tokens: gate.required ? gate.tokens : gate.watched ?? [],
+      required: gate.required,
+    };
+  }
+
   /**
    * Household sign-in's decision on a request (see #gateRefusal), with a refusal answered here: undefined once answered.
    */
@@ -816,7 +836,7 @@ export class HouseholdGateway {
     const presented = presentedTokens(request, requestUrl);
     const required = login.settings(householdId).required;
     if (presented.tokens.some((token) => login.revoking(tokenHash(token)))) return { status: 401, body: required ? SIGN_IN_REQUIRED : NOT_A_MEMBER };
-    if (!required) return { required: false, tokens: [] };
+    if (!required) return { required: false, tokens: [], watched: presented.tokens.map((token) => tokenHash(token)) };
     const secrets = deviceSecrets(request);
     const found = login.session(householdId, origin, [...secrets.cookies, ...secrets.headers]);
     if (found.conflict) return { status: 401, body: SIGN_IN_REQUIRED };
@@ -835,9 +855,10 @@ export class HouseholdGateway {
         hashes.push(hash);
       }
       if (session && session.id !== owner) return { status: 401, body: SIGN_IN_REQUIRED };
-      // A sign-in that carries a recorded token (and no cookie) signs in on that token's session.
+      // A sign-in that carries a recorded token (and no cookie) signs in on that token's session, as long as that token
+      // stays recorded (checked again at its commit).
       const own = session ?? login.liveSession(householdId, owner as string);
-      return { required: true, ...(own ? { session: own } : {}), tokens: hashes };
+      return { required: true, ...(own ? { session: own } : {}), tokens: hashes, ...(session ? {} : { viaToken: hashes[0] as string }) };
     }
     const method = request.method ?? 'GET';
     if (upgrade) return { status: 401, body: SIGN_IN_REQUIRED };
@@ -1174,16 +1195,20 @@ export class HouseholdGateway {
    * that least time, so the wait tells nothing either. When too many wait already, it is refused at once, uncounted for
    * the name (429, again a member's or not); a client that leaves while it waits is not signed in at all.
    */
-  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, householdId: string, origin: string, memberIds: string[], scope: KidsScope, session?: LiveSession): Promise<void> {
+  async #proxyHouseholdLogin(request: IncomingMessage, response: ServerResponse, householdId: string, origin: string, memberIds: string[], scope: KidsScope, guard?: { session: LiveSession | undefined; viaToken: string | undefined }): Promise<void> {
     const client = clientNetwork(this.#clientAddress(request));
     if (!this.#allowLoginAttempt(client)) {
       writeJson(response, 429, { error: 'too_many_login_attempts' });
       return;
     }
-    // Household sign-in: what this sign-in begins under, checked again, unchanged, before its token is handed out (see
-    // HouseholdLogin.commitSignIn). Where the household requires it and no token could be recorded (the token key is
-    // unusable, or too many are kept), it is refused before Jellyfin is asked, so no token is issued for nothing.
-    const attempt = this.#login?.begin(householdId, origin);
+    // Household sign-in, only where the household requires it: what this sign-in begins under, checked again, unchanged,
+    // before its token is handed out (see HouseholdLogin.commitSignIn). Where no token could be recorded (the token key is
+    // unusable, or too many are kept), it is refused before Jellyfin is asked, so no token is issued for nothing. A
+    // household with the switch off signs in as on main: nothing of household sign-in is waited on (R1). Should its switch
+    // be turned on meanwhile, the token it gets was never recorded, and the household's address refuses it.
+    const begun = guard ? this.#login?.begin(householdId, origin) : undefined;
+    const attempt = begun?.required ? begun : undefined;
+    const revokeIssued = (token: string) => (attempt ? this.#revokeIssued(householdId, token) : this.#revoke(token));
     if (attempt && !await this.#login?.signInAvailable(attempt)) {
       writeJson(response, 503, { error: 'household_sign_in_unavailable' });
       return;
@@ -1245,7 +1270,7 @@ export class HouseholdGateway {
         this.#knownNetworks.add(householdId, client);
         // After the password was right, so nobody else can cause it or learn from how long it takes.
         if (!await this.#isProtected(member)) {
-          await this.#revokeIssued(householdId, signedIn.token);
+          await revokeIssued(signedIn.token);
           return unavailable();
         }
         // The household, its members and the device's Kids scope may have changed while Jellyfin answered: checked again
@@ -1260,7 +1285,8 @@ export class HouseholdGateway {
         let outcome: SignInOutcome = allowed() ? 'pass' : 'not_member';
         if (this.#login && attempt && outcome === 'pass') {
           outcome = await this.#login.commitSignIn(attempt, {
-            sessionId: session?.id,
+            sessionId: guard?.session?.id,
+            viaToken: guard?.viaToken,
             token: signedIn.token,
             userId: signedIn.userId,
             deviceId: loginDeviceId(request.headers),
@@ -1270,8 +1296,14 @@ export class HouseholdGateway {
             return 'unavailable';
           });
         }
-        if (outcome !== 'pass' && outcome !== 'recorded') {
+        // A sign-in begun with the switch off, on a household whose switch was turned on meanwhile: its token was never
+        // recorded, so it is not handed out but revoked (durably). Read from memory, nothing waited on (R1).
+        if (!attempt && outcome === 'pass' && this.#login?.settings(householdId).required) {
           await this.#revokeIssued(householdId, signedIn.token);
+          return fail(401, SIGN_IN_REQUIRED.error);
+        }
+        if (outcome !== 'pass' && outcome !== 'recorded') {
+          await revokeIssued(signedIn.token);
           if (outcome === 'not_member') return fail(401, 'invalid_credentials');
           return outcome === 'unavailable' ? fail(503, 'household_sign_in_unavailable') : fail(401, SIGN_IN_REQUIRED.error);
         }
@@ -1280,7 +1312,7 @@ export class HouseholdGateway {
         response.end(encoded);
         return;
       }
-      if (signedIn) await this.#revokeIssued(householdId, signedIn.token);
+      if (signedIn) await revokeIssued(signedIn.token);
       return refuse();
     }
     if (answer && answer.status < 500) return refuse();

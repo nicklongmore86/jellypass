@@ -481,8 +481,12 @@ export async function createFakeSeerr(state) {
     }
     // The request backfill's list: every request, newest first.
     if (url.pathname === '/api/v1/request') {
-      const results = allRequests().sort((left, right) => right.id - left.id);
-      return send(response, 200, { pageInfo: { results: results.length }, results });
+      // `state.holdRequestList`, when set, holds the answer (read when it settles) until the promise it returns settles.
+      const answer = () => {
+        const results = allRequests().sort((left, right) => right.id - left.id);
+        return send(response, 200, { pageInfo: { results: results.length }, results });
+      };
+      return state.holdRequestList ? state.holdRequestList().then(answer) : answer();
     }
     const byRequest = /^\/api\/v1\/request\/([0-9]+)$/.exec(url.pathname);
     if (byRequest) {
@@ -1002,6 +1006,15 @@ export async function createFakeJellyfinForApp(state) {
   }
 
   await listen(server);
+  // `state.holdOwn(request)`, when set, may return a promise that holds one of JellyPass's own calls (not a relayed one)
+  // until it settles: a test holds slow follow-up work (grant reconciliation) this way.
+  const answerRequest = server.listeners('request')[0];
+  server.removeAllListeners('request');
+  server.on('request', (request, response) => {
+    const held = request.headers['x-forwarded-host'] ? undefined : state.holdOwn?.(request);
+    if (held) void held.then(() => answerRequest(request, response));
+    else answerRequest(request, response);
+  });
   // `state.acceptWebSockets` (set before it starts): an upgrade is answered 101 and kept open (in `webSockets`) until the
   // test or JellyPass ends it. Without it an upgrade is answered as any other request, as before.
   const webSockets = [];
@@ -1182,7 +1195,8 @@ export async function startApp(t, state = world(), options = {}) {
     ...(kids ? { kids } : {}),
     ...(options.trustedProxies ? { trustedProxies: options.trustedProxies } : {}),
     ...(options.memberWebhook ? { memberWebhook: true } : {}),
-    householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...options.gateway, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) },
+    // `householdGateway: false`: HOUSEHOLD_GATEWAY_ENABLED=false, the admin listener alone.
+    ...(options.householdGateway === false ? {} : { householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...options.gateway, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) } }),
     ...(options.seerrPermissions === false ? {} : { seerrPermissions: new SeerrPermissions({ seerr: admin, users: () => service.listUsers() }) }),
     ...(options.requests === false ? {} : {
       titleHolds: requests,
@@ -1208,8 +1222,8 @@ export async function startApp(t, state = world(), options = {}) {
   server = servers.member;
   adminServer = servers.admin;
   if (servers.householdLogin) t.after(() => servers.householdLogin.close());
-  await Promise.all([listen(server), listen(adminServer)]);
-  const port = server.address().port;
+  await Promise.all([server && listen(server), listen(adminServer)]);
+  const port = server?.address().port;
   const adminPort = adminServer.address().port;
   // The admin host's requests reach the admin listener, every other host's the member listener, as behind a proxy that
   // routes the admin site's own name to the admin port.
