@@ -330,9 +330,30 @@ describe('household sign-in calls', () => {
     expect((await kindOf(api.signIn('ben', PASSWORD))).kind).toBe('locked');
   });
 
-  it('never throws from a device sign-out', async () => {
-    const { api } = household({ 'POST /jellypass/household/v1/sign-out': offline });
-    await expect(api.signOutDevice(SECRET)).resolves.toBeUndefined();
+  it('never throws from a device sign-out, and says whether the household confirmed it', async () => {
+    const offlineApi = household({ 'POST /jellypass/household/v1/sign-out': offline }).api;
+    await expect(offlineApi.signOutDevice(SECRET)).resolves.toBe(false);
+    const cases: [number, unknown, boolean][] = [
+      [200, { status: 'signed_out' }, true],
+      // It no longer knows this device, or it is out and only the save is pending.
+      [401, { error: 'household_sign_in_required' }, true],
+      [503, { error: 'not_saved', code: 'not_saved' }, true],
+      [503, { error: 'busy' }, false],
+      [500, 'oops', false],
+      [401, { error: 'other' }, false],
+      [404, { error: 'not_found' }, false],
+    ];
+    for (const [status, body, confirmed] of cases) {
+      const { api } = household({ 'POST /jellypass/household/v1/sign-out': () => answer(status, body) });
+      expect([status, await api.signOutDevice(SECRET)]).toEqual([status, confirmed]);
+    }
+  });
+
+  it('sends the profile sign-in the secret its own option gives, not the list and status secret', async () => {
+    const gateway = fakeGateway({ 'POST /Users/AuthenticateByName': () => signedInAnswer('Ben') });
+    const api = createSignInApi({ address: ADDRESS, identity: async () => IDENTITY, fetch: gateway.fetch, deviceSecret: () => SECRET, signInSecret: () => undefined });
+    await api.signIn('ben', PASSWORD);
+    expect(gateway.calls[0]!.init.headers[HEADER]).toBeUndefined();
   });
 
   it.each(

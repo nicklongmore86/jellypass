@@ -47,10 +47,41 @@ describe('the device secret', () => {
     expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(false);
   });
 
-  it('never throws from a delete, and deletes nothing it cannot read', async () => {
+  it('never throws from a delete, and deletes nothing it cannot read (it is not gone)', async () => {
     await writeDeviceSecret({ address: ADDRESS, secret: FIRST });
     store.getItemAsync.mockRejectedValueOnce(new Error('locked'));
-    await expect(clearDeviceSecretIf({ address: ADDRESS, secret: FIRST })).resolves.toBeUndefined();
+    await expect(clearDeviceSecretIf({ address: ADDRESS, secret: FIRST })).resolves.toBe(false);
     expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(true);
+  });
+
+  it('says whether it is gone: yes when deleted or when it was never there, no when the delete failed', async () => {
+    await writeDeviceSecret({ address: ADDRESS, secret: FIRST });
+    store.deleteItemAsync.mockRejectedValueOnce(new Error('keychain locked'));
+    await expect(clearDeviceSecretIf({ address: ADDRESS, secret: FIRST })).resolves.toBe(false);
+    expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(true);
+    await expect(clearDeviceSecretIf({ address: ADDRESS, secret: FIRST })).resolves.toBe(true);
+    await expect(clearDeviceSecretIf({ address: ADDRESS, secret: FIRST })).resolves.toBe(true);
+  });
+
+  it('never lets a delete interleave with a newer write, whichever starts first and however slow the reads are', async () => {
+    const slowRead = () => {
+      const read = store.getItemAsync.getMockImplementation()!;
+      store.getItemAsync.mockImplementation(async (key: string, options?: unknown) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return read(key, options);
+      });
+      return read;
+    };
+    for (const deleteFirst of [true, false]) {
+      store.__items.clear();
+      await writeDeviceSecret({ address: ADDRESS, secret: FIRST });
+      const read = slowRead();
+      const remove = () => clearDeviceSecretIf({ address: ADDRESS, secret: FIRST });
+      const write = () => writeDeviceSecret({ address: ADDRESS, secret: SECOND });
+      // Started together, not one after the other: the queue alone orders them.
+      await Promise.all(deleteFirst ? [remove(), write()] : [write(), remove()]);
+      store.getItemAsync.mockImplementation(read);
+      expect([deleteFirst, (await readDeviceSecret())?.secret]).toEqual([deleteFirst, SECOND]);
+    }
   });
 });

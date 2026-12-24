@@ -88,8 +88,11 @@ export interface SignInApi {
   status(signal?: AbortSignal): Promise<HouseholdStatus>;
   /** Unlocks this phone with the household password; resolves to the device secret, which only the caller keeps. */
   unlock(password: string, signal?: AbortSignal): Promise<string>;
-  /** Signs this device out of the household with `secret`, best effort and bounded: never throws. */
-  signOutDevice(secret: string): Promise<void>;
+  /**
+   * Signs this device out of the household with `secret`, bounded, and never throws. Resolves whether the household
+   * confirmed that the device is out (it said so, or no longer knows the device); false for any other outcome.
+   */
+  signOutDevice(secret: string): Promise<boolean>;
   signIn(username: string, password: string, signal?: AbortSignal): Promise<SignInResult>;
   /** Revokes `token` at Jellyfin through the gateway, which forgets the session at once. Best effort: never throws. */
   signOut(token: string): Promise<void>;
@@ -103,6 +106,11 @@ export interface SignInApiOptions {
    * unlock). Never for the app API, a profile's sign-out or any other address.
    */
   deviceSecret?: () => string | undefined;
+  /**
+   * The secret for a profile sign-in, when it differs: the app gives one only while the household's current profile list
+   * carried the household sign-in marker. Without this option a profile sign-in uses `deviceSecret`.
+   */
+  signInSecret?: () => string | undefined;
   fetch?: FetchLike;
   timeoutMs?: number;
   /** The clock for Retry-After dates. */
@@ -194,12 +202,12 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
   }
 
   /** The device header for a call that needs it, from whatever is kept for this address now. */
-  function deviceHeader(secret = options.deviceSecret?.()): Record<string, string> {
+  function deviceHeader(secret: string | undefined): Record<string, string> {
     return secret ? { [DEVICE_HEADER]: secret } : {};
   }
 
   async function directory(signal?: AbortSignal): Promise<Directory> {
-      const { response, text } = await call('GET', '/Users/Public', { Accept: 'application/json', ...deviceHeader() }, undefined, timeoutMs, signal);
+      const { response, text } = await call('GET', '/Users/Public', { Accept: 'application/json', ...deviceHeader(options.deviceSecret?.()) }, undefined, timeoutMs, signal);
       const ok = response.status >= 200 && response.status < 300;
       if (!ok) {
         // 404 household_not_found: no household has this address (removed, or mistyped).
@@ -224,7 +232,7 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
     },
 
     async status(signal) {
-      const { response, text } = await call('GET', `${HOUSEHOLD_PATH}/status`, { Accept: 'application/json', ...deviceHeader() }, undefined, timeoutMs, signal);
+      const { response, text } = await call('GET', `${HOUSEHOLD_PATH}/status`, { Accept: 'application/json', ...deviceHeader(options.deviceSecret?.()) }, undefined, timeoutMs, signal);
       if (response.status < 200 || response.status >= 300) {
         const notFound = response.status === 404 && record(parse(text))['error'] === 'household_not_found';
         throw refused(response, notFound ? 'not_found' : response.status === 429 ? 'rate_limited' : 'unavailable');
@@ -245,7 +253,7 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
       const { response, text } = await call(
         'POST',
         `${HOUSEHOLD_PATH}/devices`,
-        { Accept: 'application/json', 'Content-Type': 'application/json', ...deviceHeader() },
+        { Accept: 'application/json', 'Content-Type': 'application/json', ...deviceHeader(options.deviceSecret?.()) },
         JSON.stringify({ password, label }),
         timeoutMs,
         signal,
@@ -266,9 +274,13 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
 
     async signOutDevice(secret) {
       try {
-        await call('POST', `${HOUSEHOLD_PATH}/sign-out`, { Accept: 'application/json', 'Content-Type': 'application/json', ...deviceHeader(secret) }, '{}', SIGN_OUT_TIMEOUT_MS);
+        const { response, text } = await call('POST', `${HOUSEHOLD_PATH}/sign-out`, { Accept: 'application/json', 'Content-Type': 'application/json', ...deviceHeader(secret) }, '{}', SIGN_OUT_TIMEOUT_MS);
+        const code = record(parse(text))['error'];
+        // Out: it said so, it no longer knows this device, or it is out and only the save is pending (the server keeps trying).
+        return (response.status >= 200 && response.status < 300) || (response.status === 401 && code === 'household_sign_in_required') || (response.status === 503 && code === 'not_saved');
       } catch {
-        // Offline or the household is down: the secret is deleted from this device anyway.
+        // Offline or the household is down: the caller decides what that means.
+        return false;
       }
     },
 
@@ -282,7 +294,7 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
       const { response, text } = await call(
         'POST',
         '/Users/AuthenticateByName',
-        { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: authorization, ...deviceHeader() },
+        { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: authorization, ...deviceHeader(options.signInSecret ? options.signInSecret() : options.deviceSecret?.()) },
         JSON.stringify({ Username: username, Pw: password }),
         timeoutMs,
         signal,

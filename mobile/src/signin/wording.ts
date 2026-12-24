@@ -29,6 +29,7 @@ export const HOUSEHOLD_TEXT = {
   submit: 'Unlock',
   submitting: 'Unlocking…',
   signOutDevice: 'Sign this phone out of the household',
+  signOutFailed: "Couldn't sign this phone out. Try again.",
 } as const;
 
 /** The name form's own fixed text: its refusal cannot say whether the name or the password was wrong. */

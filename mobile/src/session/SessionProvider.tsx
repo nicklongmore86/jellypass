@@ -10,11 +10,10 @@
 // - A setup link is only ever offered: nothing happens until the member confirms it, and it never signs anyone in.
 // - Sign-out asks the gateway to forget the session (best effort, five seconds), then deletes the sign-in from the
 //   device whatever came of that.
-// - On a household that asks for its password, the device secret that password unlocked is kept in its own credential
-//   item (store.ts) for that household's exact origin and handed only to the sign-in API for it (never the app API).
-//   A profile's sign-out keeps it. Signing the device out, changing household, or the household saying the device is no
-//   longer unlocked ends it. An unlock that finishes after the app moved on, or that cannot be kept, is signed out at
-//   the address it came from.
+// - On a household that asks for its password, everything about this phone's place in it (the device secret and its
+//   credential item, the unlock and device sign-out under way, a 429's hold) belongs to one object, `householdDevice`
+//   (household-device.ts), which lives as long as this provider. A profile's sign-out keeps the secret; changing
+//   household ends the device at the household the kept secret belongs to, whatever the app is showing.
 // - What the member just asked for (src/title/asked.ts) belongs to one signed-in session: a sign-out, a 401 or any
 //   other sign-in (household, member or token) starts it empty. Coming back to the foreground reads its clocks again
 //   (a timer may have slept with the app), and leaving the provider stops its timer. The titles My requests has named
@@ -42,7 +41,8 @@ import { createRequestFilterStore, type RequestFilterStore } from '../requests/f
 import { createTitleCache, type TitleCache } from '../requests/titleCache';
 import { createAsked, type Asked } from '../title/asked';
 import { clientIdentity } from './identity';
-import { clearDeviceSecretIf, clearSessionIf, readDeviceSecret, readSession, storedDeviceId, writeDeviceSecret, writeSession, type StoredDeviceSecret, type StoredSession } from './store';
+import { createHouseholdDevice, type HouseholdDevice } from './household-device';
+import { clearSessionIf, readSession, storedDeviceId, writeSession, type StoredSession } from './store';
 
 export type Phase =
   | { kind: 'starting' }
@@ -87,16 +87,8 @@ export interface Session {
    * Throws SignInError `storage` (having revoked the token) if it cannot be kept.
    */
   completeSignIn: (address: HouseholdAddress, result: SignInResult, epoch: number) => Promise<void>;
-  /**
-   * Keeps the device secret an unlock handed back, if the app is still at `epoch` (resolves true); otherwise signs that
-   * device out at `address` (resolves false). Throws SignInError `storage` (having signed the device out) if it cannot
-   * be kept.
-   */
-  completeUnlock: (address: HouseholdAddress, secret: string, epoch: number) => Promise<boolean>;
-  /** The household said this device is not unlocked: deletes the kept secret. Resolves whether there was one for `address`. */
-  forgetDevice: (address: HouseholdAddress) => Promise<boolean>;
-  /** Signs this phone out of the household (its secret goes, then the profile picker asks for the household password). */
-  signOutDevice: () => Promise<void>;
+  /** This phone's place in a household that asks for its password: the device secret, the unlock under way, a 429's hold. */
+  householdDevice: HouseholdDevice;
   /** Checks the kept sign-in again, after it stalled (not before a 429's Retry-After has passed). */
   retry: () => void;
   signOut: () => Promise<void>;
@@ -177,25 +169,19 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
 
   const { fetch, identity = clientIdentity, now } = deps;
   const clock = now ?? Date.now;
-  // The device secret in use now, for the one household origin it belongs to. Read through a function on each call, so a
-  // call for any other address finds none.
-  const deviceRef = useRef<StoredDeviceSecret | undefined>(undefined);
-  const signInApi = useCallback(
-    (address: HouseholdAddress) =>
-      createSignInApi({
-        address,
-        identity,
-        deviceSecret: () => (deviceRef.current?.address.origin === address.origin ? deviceRef.current.secret : undefined),
-        ...(fetch ? { fetch } : {}),
-        ...(now ? { now } : {}),
-      }),
-    [fetch, identity, now],
-  );
-  /** Deletes `kept` from the device (only if it is still the kept one) and from memory. Never throws. */
-  const dropSecret = useCallback(async (kept: StoredDeviceSecret) => {
-    await clearDeviceSecretIf(kept);
-    if (deviceRef.current === kept) deviceRef.current = undefined;
-  }, []);
+  // This phone's household state, made once for the provider; it asks for its sign-in API through the latest props.
+  const [householdDevice] = useState<HouseholdDevice>(() => createHouseholdDevice());
+  // Configured in an effect: the provider's effects run before any screen's, and nothing asks for an API before then.
+  useEffect(() => {
+    householdDevice.configure({
+      createApi: (address, secrets) =>
+        createSignInApi({ address, identity, deviceSecret: secrets.device, signInSecret: secrets.signIn, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) }),
+      now: clock,
+    });
+  }, [householdDevice, identity, fetch, now, clock]);
+  const signInApi = useCallback((address: HouseholdAddress) => householdDevice.api(address), [householdDevice]);
+  // Whatever unlock or device sign-out is under way stops being current when the provider goes.
+  useEffect(() => () => householdDevice.supersede(), [householdDevice]);
 
   // The device ID this install signs in with, kept here once it has been read. Read only: a call never makes one.
   const deviceId = useMemo(() => {
@@ -259,21 +245,16 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
         // The credential store could not be read (a locked device): sign in afresh.
         session = undefined;
       }
-      let secret: StoredDeviceSecret | undefined;
-      try {
-        secret = await readDeviceSecret();
-      } catch {
-        secret = undefined;
-      }
+      // Only reads: nothing is written for a household that never asked for a password.
+      await householdDevice.restore();
       if (!live) return;
-      deviceRef.current = secret;
       if (session) void check(session);
       else move({ kind: 'address' });
     })();
     return () => {
       live = false;
     };
-  }, [check, move]);
+  }, [check, move, householdDevice]);
 
   /** Signs out of the current sign-in, if any, then shows `next` (unless the app has moved on meanwhile). */
   const leave = useCallback(
@@ -287,10 +268,10 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       rowPagesRef.current?.forget();
       hiddenRef.current?.forget();
       const session = sessionOf(phase);
-      // Changing household ends this phone's place in the one it leaves, after the profile's own sign-out.
-      const address = session?.address ?? (phase.kind === 'signin' ? phase.address : undefined);
-      const kept = endHousehold && address && deviceRef.current?.address.origin === address.origin ? deviceRef.current : undefined;
-      if (session || kept) {
+      // Changing household ends this phone's place in the household the kept secret belongs to, wherever the app is.
+      if (endHousehold) householdDevice.supersede();
+      const ending = endHousehold && householdDevice.stored() !== undefined;
+      if (session || ending) {
         const mine = move({ kind: 'signingOut' });
         try {
           if (session) {
@@ -301,13 +282,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
             }
           }
         } finally {
-          if (kept) {
-            try {
-              await signInApi(kept.address).signOutDevice(kept.secret);
-            } finally {
-              await dropSecret(kept);
-            }
-          }
+          if (ending) await householdDevice.leave();
         }
         // A sign-in or household chosen while this was out has moved the app already: it is not undone.
         if (generation.current === mine) move(next(session));
@@ -315,7 +290,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       }
       move(next(session));
     },
-    [phase, move, signInApi, forget, dropSecret],
+    [phase, move, signInApi, forget, householdDevice],
   );
 
   const offerLink = useCallback((param: string | string[] | undefined) => setLink({ address: parseLinkAddress(param) }), []);
@@ -470,9 +445,17 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       dismissLink: () => setLink(undefined),
       chooseAddress: (address) => {
         setLink(undefined);
-        // A secret left from another household (its sign-out could not finish) is not carried to this one.
-        const stale = deviceRef.current;
-        if (stale && stale.address.origin !== address.origin) void dropSecret(stale);
+        // A phone still unlocked for another household (its secret outlived a restart) leaves that one first.
+        const stale = householdDevice.stored();
+        if (stale && stale.address.origin !== address.origin) {
+          const mine = move({ kind: 'signingOut' });
+          householdDevice.supersede();
+          void householdDevice.leave().then(() => {
+            if (generation.current === mine) move({ kind: 'signin', address, expired: false });
+          });
+          return;
+        }
+        householdDevice.supersede();
         move({ kind: 'signin', address, expired: false });
       },
       changeHousehold: () => leave(() => ({ kind: 'address' }), true),
@@ -502,47 +485,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
         }
         void check(session);
       },
-      completeUnlock: async (address, secret, epoch) => {
-        const kept: StoredDeviceSecret = { address, secret };
-        // The app moved on while this unlock was out: it is not kept, and the household it came from signs it out.
-        if (generation.current !== epoch) {
-          await signInApi(address).signOutDevice(secret);
-          return false;
-        }
-        try {
-          await writeDeviceSecret(kept);
-        } catch {
-          // Not kept, so not used: the household signs that device out too.
-          await signInApi(address).signOutDevice(secret);
-          await clearDeviceSecretIf(kept);
-          throw new SignInError('storage');
-        }
-        if (generation.current !== epoch) {
-          await clearDeviceSecretIf(kept);
-          await signInApi(address).signOutDevice(secret);
-          return false;
-        }
-        deviceRef.current = kept;
-        return true;
-      },
-      forgetDevice: async (address) => {
-        const kept = deviceRef.current;
-        if (!kept || kept.address.origin !== address.origin) return false;
-        await dropSecret(kept);
-        return true;
-      },
-      signOutDevice: async () => {
-        if (phase.kind !== 'signin') return;
-        const address = phase.address;
-        const kept = deviceRef.current?.address.origin === address.origin ? deviceRef.current : undefined;
-        const mine = move({ kind: 'signingOut' });
-        try {
-          if (kept) await signInApi(address).signOutDevice(kept.secret);
-        } finally {
-          if (kept) await dropSecret(kept);
-        }
-        if (generation.current === mine) move({ kind: 'signin', address, expired: false });
-      },
+      householdDevice,
       retry: () => {
         const session = sessionOf(phase);
         if (!session) return;
@@ -565,7 +508,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       cancelRequest,
       setHidden,
     }),
-    [phase, offer, household, offerLink, leave, move, check, signInApi, dropSecret, clock, api, expire, asked, titles, requestFilters, hideHeld, rowPages, canHide, hasCollections, hiddenTitles, getThis, cancelRequest, setHidden],
+    [phase, offer, household, offerLink, leave, move, check, signInApi, householdDevice, clock, api, expire, asked, titles, requestFilters, hideHeld, rowPages, canHide, hasCollections, hiddenTitles, getThis, cancelRequest, setHidden],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

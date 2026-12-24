@@ -24,7 +24,9 @@ build.
   household** on the profile picker, and **Change household**, end this phone's
   place in the household and make it ask again. The household password is never
   stored; the app keeps only the key the household hands back, in the phone's
-  secure storage, for that one household address. A household that does not ask
+  secure storage, for that one household address. If signing the phone out of the
+  household cannot be completed, the app says so and keeps the key instead of
+  showing it as signed out. A household that does not ask
   for a password works exactly as before. Needs a JellyPass server release that
   includes household sign-in; app versions before this one cannot sign in to a
   household that asks for it.

@@ -171,16 +171,18 @@ async function deleteSecretNow(): Promise<void> {
 
 /**
  * Deletes the stored device secret only if it is `kept`'s own (same household and secret), read and deleted as one step
- * in the queue, so a newer unlock's write is never erased. Never throws; if the store cannot be read nothing is deleted.
+ * in the queue, so a newer unlock's write is never erased. Never throws. Resolves whether `kept` is gone from the store
+ * afterwards (also when something else is kept in its place); false if the store could not be read or the delete failed.
  */
-export function clearDeviceSecretIf(kept: StoredDeviceSecret): Promise<void> {
+export function clearDeviceSecretIf(kept: StoredDeviceSecret): Promise<boolean> {
   return serialized(async () => {
-    let current: StoredDeviceSecret | undefined;
     try {
-      current = await readSecretNow();
+      const current = await readSecretNow();
+      if (!current || current.secret !== kept.secret || current.address.origin !== kept.address.origin) return true;
+      await deleteSecretNow();
+      return (await SecureStore.getItemAsync(DEVICE_SECRET_KEY, STORE_OPTIONS)) === null;
     } catch {
-      return;
+      return false;
     }
-    if (current && current.secret === kept.secret && current.address.origin === kept.address.origin) await deleteSecretNow();
   });
 }

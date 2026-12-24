@@ -5,7 +5,7 @@
 //
 // A 429 that says how long to wait (Retry-After) holds the buttons that would try again until then; the app never
 // retries by itself.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { HouseholdAddress } from '../api/address';
@@ -30,18 +30,22 @@ function failureOf(error: unknown): SignInError {
 
 export function SignInScreen({ address, expired }: { address: HouseholdAddress; expired: boolean }) {
   const session = useSession();
-  const { signInApi, completeSignIn, completeUnlock, forgetDevice, signOutDevice, changeHousehold, epoch } = session;
+  const { signInApi, completeSignIn, householdDevice: device, changeHousehold, epoch, now } = session;
   const [api] = useState(() => signInApi(address));
+  const { origin } = address;
   const [step, setStep] = useState<Step>({ kind: 'loading' });
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [held, setHeld] = useState(false);
+  const [held, setHeld] = useState(() => (device.heldUntil(origin) ?? 0) > now());
   // Whether the household asks for its password (the picker then offers to sign this phone out of it).
   const [householdSignIn, setHouseholdSignIn] = useState(false);
-  const unlocking = useRef(false);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
+  // The household password has its own state: never Jellyfin's password field, and emptied as it is sent.
+  const [householdPassword, setHouseholdPassword] = useState('');
+  const view = useSyncExternalStore(device.subscribe, device.snapshot, device.snapshot);
+  const working = view.unlocking || view.signingOut;
   const mounted = useRef(true);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -53,48 +57,61 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
     };
   }, []);
 
-  /** Holds the retrying buttons for as long as a 429's Retry-After asked. */
-  const hold = useCallback((failure: SignInError) => {
-    const seconds = failure.kind === 'rate_limited' ? failure.retryAfterSeconds : undefined;
-    if (!seconds) return;
-    setHeld(true);
+  /** Releases the retrying buttons when the household's hold on this address ends (it outlives this screen). */
+  const arm = useCallback(() => {
     clearTimeout(holdTimer.current);
-    holdTimer.current = setTimeout(() => {
-      if (mounted.current) setHeld(false);
-    }, seconds * 1000);
+    const left = (device.heldUntil(origin) ?? 0) - now();
+    if (left > 0) {
+      holdTimer.current = setTimeout(() => {
+        if (mounted.current) setHeld(false);
+      }, left);
+    }
+  }, [device, origin, now]);
+  useEffect(() => arm(), [arm]);
+
+  /** A 429 that says how long to wait holds the buttons that would try again until then. */
+  const hold = useCallback(
+    (failure: SignInError) => {
+      const seconds = failure.kind === 'rate_limited' ? failure.retryAfterSeconds : undefined;
+      if (!seconds) return;
+      device.hold(origin, seconds);
+      setHeld(true);
+      arm();
+    },
+    [device, origin, arm],
+  );
+
+  // What is typed in a step is not carried to the next: every move empties the household password.
+  const go = useCallback((next: Step) => {
+    setHouseholdPassword('');
+    setStep(next);
   }, []);
 
-  /** Loads the profiles: the picker, the name step when it lists nobody, or the failure. */
+  /** Looks at the household: the picker, the name step when it lists nobody, the household password step, or the failure. */
   const load = useCallback(
-    (signal?: AbortSignal) =>
-      (async () => {
-        const { profiles: list, householdSignIn: asked } = await api.directory(signal);
-        // Only a household that says so is asked more: no other call, no other screen.
-        const status = asked ? await api.status(signal) : undefined;
-        if (signal?.aborted || !mounted.current) return;
-        const required = status?.required === true;
-        setHouseholdSignIn(required);
-        if (required && !status?.unlocked) {
-          // The household says this phone is not unlocked: whatever secret it kept is no good.
-          const had = await forgetDevice(address);
+    (signal?: AbortSignal, notice = '') =>
+      device.check(address, signal).then(
+        (found) => {
           if (signal?.aborted || !mounted.current) return;
-          setPassword('');
+          setHouseholdSignIn(found.kind !== 'ordinary');
+          if (found.kind === 'password') {
+            setHouseholdPassword('');
+            setMessage(notice);
+            go({ kind: 'household', again: found.again || expired });
+            return;
+          }
           setMessage('');
-          setStep({ kind: 'household', again: had || expired });
-          return;
-        }
-        setProfiles(list);
-        setStep(list.length ? { kind: 'picker' } : { kind: 'name' });
-      })().then(
-        undefined,
+          setProfiles(found.profiles);
+          go(found.profiles.length ? { kind: 'picker' } : { kind: 'name' });
+        },
         (error: unknown) => {
           if (signal?.aborted || !mounted.current) return;
           const failure = failureOf(error);
           hold(failure);
-          setStep({ kind: 'failed', problem: failure.kind });
+          go({ kind: 'failed', problem: failure.kind });
         },
       ),
-    [api, hold, forgetDevice, address, expired],
+    [device, address, expired, hold, go],
   );
 
   useEffect(() => {
@@ -102,6 +119,16 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  // An unlock that finished while this screen was elsewhere (a setup link opened and cancelled) shows the picker.
+  useEffect(() => {
+    if (step.kind !== 'household' || working || device.stored()?.address.origin !== origin) return;
+    void Promise.resolve().then(() => {
+      if (!mounted.current) return;
+      go({ kind: 'loading' });
+      void load();
+    });
+  }, [view.version, step.kind, working, device, origin, load, go]);
 
   /** Signs in; resolves to the failure, or undefined once the app has the sign-in (and has moved on). */
   async function attempt(username: string, secret: string): Promise<SignInError | undefined> {
@@ -118,7 +145,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
       if (mounted.current) hold(failure);
       // The household no longer has this phone unlocked: ask it again which screen this is.
       if (failure.kind === 'locked' && mounted.current) {
-        setStep({ kind: 'loading' });
+        go({ kind: 'loading' });
         void load();
       }
       return failure;
@@ -127,30 +154,38 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
     }
   }
 
-  /** Unlocks with the household password and keeps the secret it hands back; resolves to the failure, if any. */
-  async function unlock(secret: string): Promise<SignInError | undefined> {
-    if (unlocking.current) return undefined;
-    unlocking.current = true;
-    setBusy(true);
+  /** Unlocks with the household password. The device object keeps the secret it hands back; the screen then looks again. */
+  async function unlock(secret: string) {
     setMessage('');
-    const sentAt = epoch();
     try {
-      const deviceSecret = await api.unlock(secret);
-      if (!(await completeUnlock(address, deviceSecret, sentAt)) || !mounted.current) return undefined;
-      setStep({ kind: 'loading' });
-      void load();
-      return undefined;
+      await device.unlock(address, secret);
+      // The effect above shows the picker once the secret is kept (a superseded unlock keeps nothing).
     } catch (error) {
+      if (!mounted.current) return;
       const failure = failureOf(error);
-      if (mounted.current) hold(failure);
-      return failure;
-    } finally {
-      unlocking.current = false;
-      if (mounted.current) setBusy(false);
+      hold(failure);
+      setMessage(SIGNIN_ERROR_TEXT[failure.kind]);
+      // The household says it asks for no password after all: look at its list once more. Ordinary sign-in shows if the
+      // marker is gone; otherwise this step stays, with the message.
+      if (failure.kind === 'not_set_up') void load(undefined, SIGNIN_ERROR_TEXT.not_set_up);
     }
   }
 
-  const blocked = busy || held;
+  /** Signs this phone out of the household; done, the household password step shows, otherwise it says it did not work. */
+  async function leaveHousehold() {
+    setMessage('');
+    const done = await device.signOut(address);
+    if (!mounted.current) return;
+    if (done) {
+      go({ kind: 'loading' });
+      void load();
+    } else setMessage(HOUSEHOLD_TEXT.signOutFailed);
+  }
+
+  const blocked = busy || held || working;
+  const deviceAction = householdSignIn ? (
+    <Button label={HOUSEHOLD_TEXT.signOutDevice} secondary disabled={busy || working} onPress={() => void leaveHousehold()} />
+  ) : null;
   const intro = (signedOut: string, again: string) => (expired ? again : signedOut);
   const changeLink = <Button label="Change household" secondary disabled={busy} onPress={() => void changeHousehold()} />;
   const where = <Body>{address.host}</Body>;
@@ -174,7 +209,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
           label="Try again"
           disabled={held}
           onPress={() => {
-            setStep({ kind: 'loading' });
+            go({ kind: 'loading' });
             void load();
           }}
         />
@@ -185,17 +220,16 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
 
   if (step.kind === 'household') {
     const submit = () => {
-      if (blocked || unlocking.current) return;
+      // Refused while one is under way: two taps before the button is drawn disabled send one unlock.
+      if (held || device.snapshot().unlocking || device.snapshot().signingOut) return;
       // Emptied as it is read: the password is held by nothing but the one call that sends it.
-      const secret = password;
-      setPassword('');
+      const secret = householdPassword;
+      setHouseholdPassword('');
       if (!secret) {
         setMessage(SIGNIN_ERROR_TEXT.household_password);
         return;
       }
-      void unlock(secret).then((failure) => {
-        if (failure && mounted.current) setMessage(SIGNIN_ERROR_TEXT[failure.kind]);
-      });
+      void unlock(secret);
     };
     return (
       <Page>
@@ -203,20 +237,20 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
         {where}
         <Field
           label={HOUSEHOLD_TEXT.field}
-          value={password}
-          onChangeText={setPassword}
+          value={householdPassword}
+          onChangeText={setHouseholdPassword}
           onSubmitEditing={submit}
+          editable={!working}
           secureTextEntry
           autoComplete="current-password"
           textContentType="password"
           autoCapitalize="none"
           autoCorrect={false}
           returnKeyType="go"
-          maxLength={256}
           autoFocus
         />
         <Message text={message} />
-        <Button label={busy ? HOUSEHOLD_TEXT.submitting : HOUSEHOLD_TEXT.submit} disabled={blocked} onPress={submit} />
+        <Button label={view.unlocking ? HOUSEHOLD_TEXT.submitting : HOUSEHOLD_TEXT.submit} disabled={held || working} onPress={submit} />
         {changeLink}
       </Page>
     );
@@ -227,7 +261,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
       if (profile.hasPassword) {
         setPassword('');
         setMessage('');
-        setStep({ kind: 'password', profile });
+        go({ kind: 'password', profile });
         return;
       }
       void attempt(profile.name, '').then((failure) => {
@@ -235,7 +269,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
         // A member who was passwordless and no longer is gets the password step rather than a dead end.
         if (failure.kind === 'invalid') {
           setPassword('');
-          setStep({ kind: 'password', profile });
+          go({ kind: 'password', profile });
         }
         setMessage(SIGNIN_ERROR_TEXT[failure.kind]);
       });
@@ -277,10 +311,10 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
             setName('');
             setPassword('');
             setMessage('');
-            setStep({ kind: 'name' });
+            go({ kind: 'name' });
           }}
         />
-        {householdSignIn ? <Button label={HOUSEHOLD_TEXT.signOutDevice} secondary disabled={busy} onPress={() => void signOutDevice()} /> : null}
+        {deviceAction}
         {changeLink}
       </Page>
     );
@@ -328,7 +362,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
           onPress={() => {
             setPassword('');
             setMessage('');
-            setStep({ kind: 'picker' });
+            go({ kind: 'picker' });
           }}
         />
       </Page>
@@ -382,6 +416,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
       />
       <Message text={message} />
       <Button label={busy ? 'Signing in…' : 'Sign in'} disabled={blocked} onPress={submitName} />
+      {deviceAction}
       {profiles.length ? (
         <Button
           label="Choose a profile"
@@ -390,7 +425,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
           onPress={() => {
             setPassword('');
             setMessage('');
-            setStep({ kind: 'picker' });
+            go({ kind: 'picker' });
           }}
         />
       ) : null}

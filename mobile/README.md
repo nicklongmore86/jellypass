@@ -83,17 +83,32 @@ The PWA's sign-in (`app/src/signin.ts`) with an address step in front, as `docs/
 **Household password.** On a household whose administrator turned on household sign-in, `GET /Users/Public` answers
 with `X-JellyPass-Household-Sign-In: required` (and lists no one until the phone is unlocked). Only then does the app ask
 `GET /jellypass/household/v1/status`; without that marker (an older server, or the switch off) it makes no further call,
-keeps no further item and shows nothing new. A phone that is not unlocked shows a **Household password** step, and
-`POST /jellypass/household/v1/devices` `{password, label}` (the label is the device model the sign-in already uses)
-answers once with a device secret. The password is never stored or logged; the field is emptied as it is read. The
-secret is kept in its own `expo-secure-store` item (same options as the session), bound to the household's exact origin,
-and sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a profile sign-in, a
-repeat unlock and the device sign-out, never in a URL and never on the app API or a profile's sign-out. Profile
-sign-out, a profile's 401, being offline, a 429, a 5xx or a malformed answer keep it. It is deleted by **Sign this phone
-out of the household** (on the picker), by changing household (profile sign-out first, then a bounded device sign-out),
-or when the household says this phone is not unlocked while it requires sign-in. An unlock that finishes after the app
-moved on, or whose secret cannot be kept, is signed out at the address it came from. It needs a JellyPass server release
-that includes household sign-in. The app shows no profile pictures, so none is fetched with the secret.
+writes no further item and shows nothing new (start-up only reads the secret's credential item). A phone that is not
+unlocked shows a **Household password** step, and `POST /jellypass/household/v1/devices` `{password, label}` (the label
+is the device model the sign-in already uses) answers once with a device secret. The password is never stored or
+logged; it has its own field state, emptied as it is sent and on every step change, and the field cannot be edited
+while an unlock is out. The app does not limit its length: the server decides.
+
+Everything about this phone's place in the household lives in one object, `src/session/household-device.ts`, owned by
+the session provider, not by a screen: the secret, the unlock or device sign-out under way, the household's marker and a
+429's hold (by address, in memory), so a setup link opened and cancelled over the sign-in screen loses and repeats
+nothing. One household operation is current at a time: a second one, changing household, choosing another address or
+the provider going away supersedes it, and an unlock that still succeeds is never kept (its own secret signs that
+device out). A status answer acts only on the secret that was sent with its request; if the secret changed meanwhile the
+look is repeated.
+
+The secret is kept in its own `expo-secure-store` item (same options as the session), bound to the household's exact
+origin. It is sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a repeat
+unlock, the device sign-out and (only if the current profile list carried the marker) a profile sign-in; never in a URL
+and never on the app API or a profile's sign-out. Profile sign-out, a profile's 401, being offline, a 429, a 5xx or a
+malformed answer keep it. It is deleted by **Sign this phone out of the household** (on the picker), by leaving a
+household for another address (profile sign-out first, then a bounded device sign-out, at whichever household the kept
+secret belongs to, from any screen, including the start-up address step), or when the household says this phone is not
+unlocked while it requires sign-in. Signing the device out counts as done when the household confirmed it or the local
+delete worked; if neither did, the secret stays and the app says it did not work. A 409 "not set up" answer, or a status
+of `required: false`, looks at the profile list once more: with the marker gone, ordinary sign-in shows. It needs a
+JellyPass server release that includes household sign-in. The app shows no profile pictures, so none is fetched with the
+secret.
 
 Signed in, the Account tab shows "name · household" from `/me`, **Sign out** and **Change household** (below).
 
