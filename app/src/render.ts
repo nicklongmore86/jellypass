@@ -178,7 +178,11 @@ export const SIGNIN_ERROR_TEXT: Record<SignInErrorKind, string> = {
   unavailable: "Can't sign in right now. Try again in a moment.",
   offline: 'Check your connection, then try again.',
   storage: "Can't keep your sign-in on this device. Allow site data for this page in your browser settings, then try again.",
+  household: 'Sign this device in to your household first.',
 };
+
+/** Household sign-in's page, and back here afterwards. */
+export const HOUSEHOLD_SIGN_IN_HREF = '/jellypass/household/?next=%2Fjellypass%2Fapp%2F';
 
 /** The name form's own fixed text: its refusal cannot say whether the name or the password was wrong. */
 export const SIGNIN_NAME_TEXT = {
@@ -1765,7 +1769,7 @@ export function signInMessage(doc: Document, id: string): HTMLElement {
 export function profilePicker(
   doc: Document,
   profiles: Profile[],
-  options: { reason: SignInReason; onChoose: (profile: Profile, button: HTMLButtonElement) => void; onName: () => void },
+  options: { reason: SignInReason; onChoose: (profile: Profile, button: HTMLButtonElement) => void; onName: () => void; householdSignedIn?: boolean },
 ): { root: HTMLElement; message: HTMLElement } {
   const message = signInMessage(doc, 'signin-message');
   const list = el(doc, 'ul', { class: 'profiles' });
@@ -1790,8 +1794,20 @@ export function profilePicker(
     message,
     el(doc, 'div', { class: 'form-actions' }, [byName]),
     jellyfinFallback(doc),
+    // A household that requires household sign-in: signing the device out of it is a separate action, on its own page.
+    ...(options.householdSignedIn ? [el(doc, 'p', { class: 'muted signin-fallback' }, [
+      el(doc, 'a', { text: 'Sign this device out of the household', attrs: { href: HOUSEHOLD_SIGN_IN_HREF } }),
+    ])] : []),
   ]);
   return { root, message };
+}
+
+/** The household requires household sign-in and this device is not signed in to it: its sign-in page comes first. */
+export function householdSignIn(doc: Document): HTMLElement {
+  return el(doc, 'section', { class: 'signin', attrs: { 'data-screen': 'signin' } }, [
+    ...signInHeading(doc, 'Sign in to your household', 'Enter your household password once on this device, then choose your profile.'),
+    el(doc, 'a', { class: 'button', text: 'Sign in to your household', attrs: { href: HOUSEHOLD_SIGN_IN_HREF } }),
+  ]);
 }
 
 /**

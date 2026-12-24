@@ -1303,6 +1303,110 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     assert.ok(member.open(), 'the household host closed the connection');
   });
 
+  it('household sign-in: refuses everything without a device session, then unlocks, signs a profile in and ends it with the household\'s access', async (t) => {
+    const originalBob = user(await client.getUsers(), fixture.bobId);
+    t.after(() => client.updatePolicy(fixture.bobId, originalBob.Policy));
+    await client.updatePolicy(fixture.bobId, { ...originalBob.Policy, IsHidden: false });
+    const householdDir = await makeTempDir(t, 'jfa-real-login-');
+    const householdStore = new GrantStore(path.join(householdDir, 'grants.json'));
+    await householdStore.load();
+    await householdStore.upsertGroup({ id: 'loginhouse', name: 'Login House', userIds: [fixture.bobId] });
+    const jellyfin = await recordedJellyfin(t);
+    const servers = makeServers(new AccessService(client, householdStore), { webhook: webhookToken, admin: 'real-admin-secret' }, undefined, {
+      householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'media-', loginFailureDelayMs: 0 },
+      householdLogin: { store: householdStore, scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 } },
+    });
+    await servers.householdLogin.ready;
+    await Promise.all([servers.member, servers.admin].map((server) => new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))));
+    t.after(async () => {
+      servers.householdLogin.close();
+      await Promise.all([servers.member, servers.admin].map((server) => {
+        server.closeAllConnections();
+        return new Promise((resolve) => server.close(resolve));
+      }));
+    });
+    const port = servers.member.address().port;
+    const adminPort = servers.admin.address().port;
+    const HOST = 'media-loginhouse.example.test';
+    // Jellyfin 12 no longer reads the legacy api_key parameter (HTTP or WebSocket); ApiKey works on both.
+    const keyParameter = fixture.major >= 12 ? 'ApiKey' : 'api_key';
+    const WEB = (token) => `MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="jellypass-real-login", Version="${fixture.major >= 12 ? '12.4.0' : '10.11.11'}"${token ? `, Token="${token}"` : ''}`;
+    const admin = (method, pathname, body) => getWithHeaders(adminPort, pathname, {
+      Authorization: 'Bearer real-admin-secret',
+      ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(JSON.stringify(body)) } : {}),
+    }, { method, body: body ? JSON.stringify(body) : undefined });
+    const REQUIRED = [401, '{"error":"household_sign_in_required"}'];
+    // A token Bob got from Jellyfin directly, before the switch: it keeps working there (the known limit), not here.
+    const direct = await request(baseUrl, '/Users/AuthenticateByName', { method: 'POST', authorization: WEB(), body: { Username: 'Bob', Pw: '' } });
+    assert.equal((await admin('PUT', '/v1/groups/loginhouse/household-login/password', { password: 'real household password' })).status, 200);
+    assert.equal((await admin('PUT', '/v1/groups/loginhouse/household-login', { required: true })).status, 200);
+
+    jellyfin.seen.length = 0;
+    const plain = { Host: HOST, Authorization: WEB() };
+    assert.deepEqual((await getWithHeaders(port, '/Users/Public', plain)).json(), [], 'nobody listed');
+    for (const pathname of ['/Users/AuthenticateByName', '/emby/Users/AuthenticateByName', `/Users/${fixture.bobId}/Authenticate?pw=`]) {
+      const answer = await postWithHeaders(port, pathname, { ...plain, 'Sec-Fetch-Site': 'same-origin' }, { Username: 'Bob', Pw: '' });
+      assert.deepEqual([answer.status, answer.text], REQUIRED, pathname);
+    }
+    assert.deepEqual(jellyfin.seen.filter((line) => /authenticate/i.test(line)), [], 'no sign-in reached Jellyfin');
+    const before = await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: WEB(direct.AccessToken) });
+    assert.deepEqual([before.status, before.text], REQUIRED);
+    assert.equal((await request(baseUrl, '/Users/Me', { token: direct.AccessToken })).Id, fixture.bobId, 'Jellyfin itself still takes it: the known limit');
+    assert.match(await rawUpgrade(port, `/socket?${keyParameter}=${direct.AccessToken}`, HOST), /^HTTP\/1\.1 401 /);
+    // What a client needs to start stays public, jellyfin-web 12's Token="null" placeholder included.
+    assert.equal((await getWithHeaders(port, '/System/Info/Public', plain)).status, 200);
+    assert.equal((await getWithHeaders(port, '/Branding/Configuration', { Host: HOST, Authorization: WEB('null') })).status, 200);
+
+    // Unlock: the device cookie lists Bob and signs him in; the token alone then works, by header, query and WebSocket.
+    const unlocked = await postWithHeaders(port, '/jellypass/household/v1/unlock', { Host: HOST, 'Sec-Fetch-Site': 'same-origin' }, { password: 'real household password' });
+    assert.equal(unlocked.status, 200, unlocked.text);
+    const cookie = String(unlocked.headers['set-cookie']).split(';', 1)[0];
+    assert.deepEqual((await getWithHeaders(port, '/Users/Public', { ...plain, Cookie: cookie })).json().map((entry) => entry.Id), [fixture.bobId]);
+    const signIn = async () => {
+      const answer = await postWithHeaders(port, '/Users/AuthenticateByName', { ...plain, Cookie: cookie, 'Sec-Fetch-Site': 'same-origin' }, { Username: 'Bob', Pw: '' });
+      assert.equal(answer.status, 200, answer.text);
+      return answer.json().AccessToken;
+    };
+    const token = await signIn();
+    assert.equal((await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: WEB(token) })).json().Id, fixture.bobId);
+    assert.equal((await getWithHeaders(port, `/Users/Me?${keyParameter}=${token}`, { Host: HOST })).json().Id, fixture.bobId);
+    assert.match(await rawUpgrade(port, `/socket?${keyParameter}=${token}&deviceId=jellypass-real-login`, HOST), /^HTTP\/1\.1 101 /);
+    assert.ok(jellyfin.seen.every((line) => !line.includes('jpd_')), 'no device secret reached Jellyfin');
+    // One token per request: the same token in two forms works; two distinct tokens never do.
+    assert.equal((await getWithHeaders(port, `/Users/Me?${keyParameter}=${token}`, { Host: HOST, Authorization: WEB(token) })).json().Id, fixture.bobId);
+    const two = await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: WEB(token), 'X-Emby-Token': direct.AccessToken });
+    assert.deepEqual([two.status, two.text], REQUIRED);
+
+    // A profile's sign-out: refused here at once, and signed out at Jellyfin by the relayed sign-out.
+    assert.equal((await postWithHeaders(port, '/Sessions/Logout', { Host: HOST, Authorization: WEB(token) }, {})).status, 204);
+    assert.equal((await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: WEB(token) })).status, 401);
+    await waitFor(async () => (await fetch(`${baseUrl}/Users/Me`, { headers: { Authorization: WEB(token) } })).status === 401);
+
+    // A member removed: the device is signed out, the profile's open WebSocket closes and its token is refused here.
+    const again = await signIn();
+    const open = await new Promise((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1');
+      let answer = '';
+      const closed = new Promise((done) => socket.once('close', done));
+      socket.once('connect', () => socket.write(`GET /socket?${keyParameter}=${again}&deviceId=jellypass-real-login HTTP/1.1\r\nHost: ${HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`));
+      socket.on('data', (chunk) => { answer += chunk.toString('latin1'); if (answer.includes('\r\n\r\n')) resolve({ answer, closed, socket }); });
+      socket.once('error', reject);
+    });
+    t.after(() => open.socket.destroy());
+    assert.match(open.answer, /^HTTP\/1\.1 101 /);
+    assert.equal((await admin('PUT', '/v1/groups/loginhouse', { name: 'Login House', userIds: [] })).status, 200);
+    await Promise.race([open.closed, new Promise((_, reject) => setTimeout(() => reject(new Error('WebSocket still open')), 5000))]);
+    const after = await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: WEB(again) });
+    assert.deepEqual([after.status, after.text], REQUIRED);
+    assert.equal((await getWithHeaders(port, '/jellypass/household/v1/status', { Host: HOST, Cookie: cookie })).json().unlocked, false);
+    // Restoring the member brings nothing back.
+    assert.equal((await admin('PUT', '/v1/groups/loginhouse', { name: 'Login House', userIds: [fixture.bobId] })).status, 200);
+    assert.deepEqual([(await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: WEB(again) })).status], [401]);
+    assert.deepEqual((await getWithHeaders(port, '/Users/Public', { ...plain, Cookie: cookie })).json(), [], 'the device is locked again');
+    await fetch(`${baseUrl}/Sessions/Logout`, { method: 'POST', headers: { Authorization: WEB(again) } });
+    await fetch(`${baseUrl}/Sessions/Logout`, { method: 'POST', headers: { Authorization: WEB(direct.AccessToken) } });
+  });
+
   it('finds a title\'s items by TMDB ID with JellyPass\'s key, the "Request" decision input for "Jellyfin already has it"', async () => {
     const original = await client.getItem(fixture.itemId);
     await client.updateItem({ ...original, ProviderIds: { ...original.ProviderIds, Tmdb: '424242' } });

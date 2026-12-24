@@ -211,6 +211,9 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
     } : {}),
     ...(seerr ? { seerrPermissions: new SeerrPermissions({ seerr, users: () => service.listUsers() }) } : {}),
     kids,
+    // Household sign-in: off for every household until root sets a password and turns it on. Given with or without the
+    // household gateway, so a change while JellyPass was stopped (the gateway turned off among them) still ends access.
+    householdLogin: { store },
   });
   const backfillSince = config.requestBackfillEnabled ? config.requestBackfillSince : undefined;
   const backfillRequests = async (signal: AbortSignal) => {
@@ -291,6 +294,7 @@ async function run(config: Config, setupWizard: (apply: () => void) => SetupWiza
     servers: servers.member ? [servers.member, servers.admin] : [servers.admin],
     closeStore: async () => {
       kids.close();
+      servers.householdLogin?.close();
       await seerr?.close();
       await store.close();
     },

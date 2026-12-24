@@ -3,7 +3,11 @@ import { ids, validateRestrictions, type KidsRestrictions } from './kids-restric
 import { randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { HouseholdAddressEntry } from './household-addresses.js';
+import type { HouseholdAddressEntry, LegacyAddressRule } from './household-addresses.js';
+import {
+  emptyEnding, HouseholdLoginError, LAST_SEEN_WRITE_MS, loginFingerprint, loginStateProblem, MAX_SESSIONS_PER_HOUSEHOLD, MAX_TOKENS_PER_SESSION,
+  sessionExpiresAt, StateNotSavedError, type LoginEnding,
+} from './household-login.js';
 import { normalizeOriginCountries, validOriginFilters } from './origin-filter.js';
 import { forgetPersonIn, itemsOnlyFor, peopleIn, type ForgetPerson, type PersonRecords } from './person-records.js';
 import type {
@@ -17,7 +21,10 @@ import type {
   AppWithdrawal,
   GrantRecord,
   GrantState,
+  HouseholdDeviceSession,
   HouseholdKids,
+  HouseholdLoginState,
+  HouseholdPasswordHash,
   KeptRestricted,
   KidsActor,
   KidsDeviceBinding,
@@ -72,7 +79,7 @@ export interface HiddenTitle {
 /** The most deferred webhooks remembered (see GrantStore.deferWebhook); beyond it the oldest are left to the backfill. */
 export const MAX_DEFERRED_REQUESTS = 1000;
 
-const EMPTY_STATE: GrantState = { version: 9, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
+const EMPTY_STATE: GrantState = { version: 10, grants: {}, groups: {}, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
 
 export class GrantStore {
   readonly #file: string;
@@ -99,6 +106,22 @@ export class GrantStore {
   #kidsSnapshot: Readonly<Record<string, Readonly<HouseholdKids>>> | undefined;
   /** See getHouseholdOriginCountries; dropped whenever the map changes. */
   #originSnapshot: Readonly<Record<string, readonly string[]>> | undefined;
+  /** Household sign-in (see configureLogin and "Household sign-in" below). */
+  #loginConfig: { legacy?: LegacyAddressRule | undefined; routes: boolean; backend: string } = { routes: false, backend: '' };
+  #onLoginEnded: (ending: LoginEnding) => void = () => undefined;
+  /** Each household's generation: process-local, new at startup and at every household-wide ending. */
+  readonly #generations = new Map<string, string>();
+  /** Recorded sessions (by ID) and tokens (by hash) not yet activated: they authorize nothing. */
+  readonly #pendingLogins = new Set<string>();
+  /** The ending being collected by the transaction in progress (see #loginTransaction). */
+  #ending: (LoginEnding & { bumped: Set<string> }) | undefined;
+  /** Endings made, and the latest of them a completed write contained: anything after it is retried until saved. */
+  #endingSerial = 0;
+  #savedSerial = 0;
+  #retry: NodeJS.Timeout | undefined;
+  #retryMs = 0;
+  /** Households whose startup ending is not saved yet, with the ending's serial: they do not serve until it is. */
+  readonly #unavailable = new Map<string, number>();
 
   /**
    * `limitHouseholds` (set when the household app is enabled) refuses new groups beyond {@link MAX_HOUSEHOLDS}.
@@ -146,7 +169,7 @@ export class GrantStore {
     const originalVersion = original?.version;
     const migrated = migrateState(original);
     if (migrated.changed) {
-      await writePreV9Backup(this.#file, `${this.#file}.v${originalVersion}.bak`, text);
+      await writeUpgradeBackup(this.#file, `${this.#file}.v${originalVersion}.bak`, text);
       this.#assertOpen();
     }
     this.#state = migrated.state;
@@ -309,12 +332,14 @@ export class GrantStore {
     this.#assertOpen();
     const groupId = normalizeId(groupIdInput);
     if (!own(this.#state.groups, groupId)) throw new Error('group not found');
-    const { [groupId]: _, ...others } = this.#state.householdAddresses ?? {};
-    const next = entry ? { ...others, [groupId]: clone(entry) } : others;
-    if (Object.keys(next).length > 0) this.#state.householdAddresses = next;
-    else delete this.#state.householdAddresses;
-    this.#addressesSnapshot = undefined;
-    await this.#save();
+    const { ended } = this.#loginTransaction(() => {
+      const { [groupId]: _, ...others } = this.#state.householdAddresses ?? {};
+      const next = entry ? { ...others, [groupId]: clone(entry) } : others;
+      if (Object.keys(next).length > 0) this.#state.householdAddresses = next;
+      else delete this.#state.householdAddresses;
+      this.#addressesSnapshot = undefined;
+    }, true);
+    await this.#saveEnded(ended);
   }
 
   /**
@@ -791,6 +816,12 @@ export class GrantStore {
     const now = new Date().toISOString();
     const previous = own(this.#state.groups, id);
     if (this.#limitHouseholds && !previous && this.countGroups() >= MAX_HOUSEHOLDS) throw new Error(`groups must be at most ${MAX_HOUSEHOLDS}`);
+    const { result: group, ended } = this.#loginTransaction(() => this.#upsertGroup(input, id, now, previous), true);
+    await this.#saveEnded(ended);
+    return clone(group);
+  }
+
+  #upsertGroup(input: { name: string; userIds: string[] }, id: string, now: string, previous: AccessGroup | undefined): AccessGroup {
     const group: AccessGroup = {
       id,
       appEnabled: previous?.appEnabled ?? true,
@@ -814,8 +845,7 @@ export class GrantStore {
         grant.sync = pendingSync(grant.sync);
       }
     }
-    await this.#save();
-    return clone(group);
+    return group;
   }
 
   /**
@@ -846,6 +876,15 @@ export class GrantStore {
     const groupId = normalizeId(groupIdInput);
     const group = own(this.#state.groups, groupId);
     if (!group) return [];
+    const { result, ended } = this.#loginTransaction(() => this.#deleteGroup(groupId, group, unrestricted), true);
+    await this.#saveEnded(ended);
+    return result;
+  }
+
+  #deleteGroup(groupId: string, group: AccessGroup, unrestricted: 'keep' | 'release'): RevokeResult[] {
+    // Its sign-in goes with it: every device session ends, and a group created later under the same ID starts without one.
+    this.#endHousehold(groupId);
+    if (own(this.#state.householdLogins, groupId)) this.#setLogin(groupId, undefined);
     if (unrestricted === 'keep') {
       const kept: KeptRestricted = { groupId, groupName: group.name, at: new Date().toISOString() };
       for (const itemId of this.listItemsOnlyInGroup(groupId)) this.#setKeptRestricted(itemId, kept);
@@ -891,7 +930,6 @@ export class GrantStore {
       if (!previous.groupIds.includes(groupId)) continue;
       results.push(this.#replaceGrant(previous, previous.requests, previous.manualUserIds, previous.groupIds.filter((id) => id !== groupId)));
     }
-    await this.#save();
     return results;
   }
 
@@ -916,7 +954,7 @@ export class GrantStore {
    */
   public async forgetPerson(userId: string, change: ForgetPerson): Promise<GrantRecord[]> {
     this.#assertOpen();
-    const released = this.#atomically(() => {
+    const { result: released, ended } = this.#loginTransaction(() => this.#atomically(() => {
       const inactive = forgetPersonIn(this.#state, userId, change);
       for (const grant of inactive) grant.sync = pendingSync(grant.sync);
       for (const grant of Object.values(this.#state.grants)) grant.owners = this.resolveOwners(grant);
@@ -924,9 +962,9 @@ export class GrantStore {
       this.#pruneHouseholdKids();
       this.#pruneWithdrawals();
       return inactive.map(clone);
-    });
+    }), true);
     this.#appIndexCache = undefined;
-    await this.#save();
+    await this.#saveEnded(ended);
     return released;
   }
 
@@ -1705,6 +1743,424 @@ export class GrantStore {
     return pruned;
   }
 
+  // Household sign-in (household-login.ts). Every change below is made in one synchronous transaction
+  // (#loginTransaction): records are inserted or deleted, the household's generation renewed, and the connections of
+  // what ended closed, all before the state file write is awaited. Ending is deleting; nothing is worked out later.
+
+  /**
+   * What household sign-in's fingerprint reads of this install (the legacy address rule, whether the household listener
+   * routes anything, the Jellyfin it relays to) and what closes connections when access ends. Then ends what changed while
+   * JellyPass was stopped (a fingerprint mismatch, expiry) and saves it; until that is saved, a household it ended is
+   * unavailable (loginUnavailable) and the store retries. Unchanged households need no write.
+   */
+  public async configureLogin(config: { legacy?: LegacyAddressRule | undefined; routes: boolean; backend: string; onEnded: (ending: LoginEnding) => void }): Promise<void> {
+    this.#loginConfig = { legacy: config.legacy, routes: config.routes, backend: config.backend };
+    this.#onLoginEnded = config.onEnded;
+    const mismatched: string[] = [];
+    const { ended } = this.#loginTransaction(() => {
+      for (const [householdId, login] of Object.entries(this.#state.householdLogins ?? {})) {
+        if (Object.keys(login.sessions).length === 0 || login.fingerprint === this.#fingerprint(householdId)) continue;
+        this.#endHousehold(householdId);
+        mismatched.push(householdId);
+      }
+      this.#expireSessions();
+    });
+    if (!ended) return;
+    for (const householdId of mismatched) this.#unavailable.set(householdId, this.#endingSerial);
+    await this.#save().catch(() => undefined);
+  }
+
+  /** A household's sign-in as stored (read only; replaced, never changed in place, where callers keep parts of it). */
+  public householdLogin(householdIdInput: string): Readonly<HouseholdLoginState> | undefined {
+    return own(this.#state.householdLogins, normalizeId(householdIdInput));
+  }
+
+  /** Whether the household requires household sign-in: one in-memory read. */
+  public loginRequired(householdId: string): boolean {
+    return own(this.#state.householdLogins, householdId)?.required === true;
+  }
+
+  /** Whether an ending found at startup is still unsaved for this household (it does not serve until it is). */
+  public loginUnavailable(householdId: string): boolean {
+    return (this.#unavailable.get(householdId) ?? 0) > this.#savedSerial;
+  }
+
+  public loginGeneration(householdIdInput: string): string {
+    const householdId = normalizeId(householdIdInput);
+    let generation = this.#generations.get(householdId);
+    if (generation === undefined) {
+      generation = randomUUID();
+      this.#generations.set(householdId, generation);
+    }
+    return generation;
+  }
+
+  /** Whether a session (by ID) or token (by hash) is recorded but not activated yet. */
+  public loginPending(key: string): boolean {
+    return this.#pendingLogins.has(key);
+  }
+
+  /** The live, activated session a device secret's hash names on this household address. */
+  public loginSession(householdId: string, origin: string, hash: string): { id: string; session: Readonly<HouseholdDeviceSession> } | undefined {
+    const login = own(this.#state.householdLogins, householdId);
+    if (!login?.required) return undefined;
+    for (const [id, session] of Object.entries(login.sessions)) {
+      if (session.secretHash === hash && session.origin === origin && this.#live(id, session)) return { id, session };
+    }
+    return undefined;
+  }
+
+  /** The live, activated session a token's hash is recorded under on this household address, and whose token it is. */
+  public loginToken(householdId: string, origin: string, hash: string): { sessionId: string; userId: string } | undefined {
+    const login = own(this.#state.householdLogins, householdId);
+    if (!login?.required || this.#pendingLogins.has(hash)) return undefined;
+    for (const [id, session] of Object.entries(login.sessions)) {
+      const token = own(session.tokens, hash);
+      if (token) return session.origin === origin && this.#live(id, session) ? { sessionId: id, userId: token.userId } : undefined;
+    }
+    return undefined;
+  }
+
+  /** Notes a session's use; saved at most every LAST_SEEN_WRITE_MS. */
+  public touchLoginSession(householdId: string, sessionId: string): void {
+    const session = own(own(this.#state.householdLogins, householdId)?.sessions, sessionId);
+    if (!session || this.#closed || Date.now() - Date.parse(session.lastSeenAt) < LAST_SEEN_WRITE_MS) return;
+    session.lastSeenAt = new Date().toISOString();
+    this.#save().catch(() => undefined);
+  }
+
+  /** Ends every session past its expiry (S2), so their idle connections close too. */
+  public sweepLoginSessions(): void {
+    if (this.#closed) return;
+    if (this.#loginTransaction(() => this.#expireSessions()).ended) this.#save().catch(() => undefined);
+  }
+
+  /** Sets or changes the password (hashed by the caller since `generation`): every device session ends. */
+  public async setLoginPassword(householdIdInput: string, password: HouseholdPasswordHash, generation: string): Promise<void> {
+    this.#assertOpen();
+    const householdId = normalizeId(householdIdInput);
+    const { ended } = this.#loginTransaction(() => {
+      this.#requireGroup(householdId);
+      if (this.loginGeneration(householdId) !== generation) throw new HouseholdLoginError('household sign-in changed while the password was hashed; try again', 'household_sign_in_changed', 409);
+      const login = own(this.#state.householdLogins, householdId) ?? { required: false, sessions: {} };
+      this.#setLogin(householdId, { ...login, password, passwordChangedAt: new Date().toISOString() });
+      this.#endHousehold(householdId);
+    });
+    await this.#saveEnded(ended);
+  }
+
+  /** Clears the password (refused while required): every device session ends. */
+  public async clearLoginPassword(householdIdInput: string): Promise<void> {
+    this.#assertOpen();
+    const householdId = normalizeId(householdIdInput);
+    const { ended } = this.#loginTransaction(() => {
+      this.#requireGroup(householdId);
+      const login = own(this.#state.householdLogins, householdId);
+      if (login?.required) throw new HouseholdLoginError('turn "Require household sign-in" off before clearing the password', 'household_sign_in_required_on', 409);
+      this.#endHousehold(householdId);
+      if (login) this.#setLogin(householdId, undefined);
+    });
+    await this.#saveEnded(ended);
+  }
+
+  /** Turns "Require household sign-in" on (with a password only) or off: every device session ends either way. */
+  public async setLoginRequired(householdIdInput: string, required: boolean): Promise<void> {
+    this.#assertOpen();
+    const householdId = normalizeId(householdIdInput);
+    const { ended } = this.#loginTransaction(() => {
+      this.#requireGroup(householdId);
+      const login = own(this.#state.householdLogins, householdId);
+      if ((login?.required ?? false) === required) return;
+      if (!login?.password) throw new HouseholdLoginError('set a household password first', 'household_password_not_set', 409);
+      // Ended while the switch is as it was, so turning it off closes what it let in too.
+      this.#endHousehold(householdId, required);
+      this.#setLogin(householdId, { ...login, required });
+    });
+    await this.#saveEnded(ended);
+  }
+
+  /** "Sign out every device" (S1). */
+  public async endLoginHousehold(householdIdInput: string): Promise<void> {
+    this.#assertOpen();
+    const householdId = normalizeId(householdIdInput);
+    const { ended } = this.#loginTransaction(() => {
+      this.#requireGroup(householdId);
+      this.#endHousehold(householdId);
+    });
+    await this.#saveEnded(ended);
+  }
+
+  /** Ends one device session and its tokens (S2); false when there is none. */
+  public async endLoginSession(householdIdInput: string, sessionId: string): Promise<boolean> {
+    this.#assertOpen();
+    const householdId = normalizeId(householdIdInput);
+    if (!own(own(this.#state.householdLogins, householdId)?.sessions, sessionId)) return false;
+    await this.#saveEnded(this.#loginTransaction(() => this.#endSession(householdId, sessionId)).ended);
+    return true;
+  }
+
+  /** Ends one profile's token (S2); its device session stays. */
+  public async endLoginToken(householdId: string, hash: string): Promise<void> {
+    this.#assertOpen();
+    const login = own(this.#state.householdLogins, householdId);
+    const sessionId = Object.entries(login?.sessions ?? {}).find(([, session]) => own(session.tokens, hash))?.[0];
+    if (sessionId === undefined) return;
+    await this.#saveEnded(this.#loginTransaction(() => this.#endToken(householdId, sessionId, hash)).ended);
+  }
+
+  /**
+   * Records a new device session for an unlock whose password was checked: only if the switch is still on, the
+   * household's generation is the one the unlock began under and the password is the one it checked, and, when it
+   * replaces the device's live session, that session is still live (so one of two concurrent replacements commits). It
+   * is pending (authorizes nothing) until a write that contains it succeeded and those checks hold again; a failed write
+   * removes it. Beyond MAX_SESSIONS_PER_HOUSEHOLD the least recently used session ends.
+   */
+  public async addLoginSession(candidate: {
+    householdId: string; origin: string; generation: string; passwordHash: string; replaces?: string;
+    carrier: 'cookie' | 'device'; label: string; secretHash: string;
+  }): Promise<{ id: string; session: HouseholdDeviceSession } | 'changed' | 'not_saved'> {
+    this.#assertOpen();
+    const { householdId } = candidate;
+    const id = randomBytes(16).toString('hex');
+    const valid = () => {
+      const login = own(this.#state.householdLogins, householdId);
+      return login?.required === true && login.password?.hash === candidate.passwordHash && this.loginGeneration(householdId) === candidate.generation;
+    };
+    const { result: session } = this.#loginTransaction(() => {
+      const login = own(this.#state.householdLogins, householdId);
+      if (!login || !valid()) return undefined;
+      if (candidate.replaces !== undefined) {
+        const replaced = own(login.sessions, candidate.replaces);
+        if (!replaced || !this.#live(candidate.replaces, replaced)) return undefined;
+        this.#endSession(householdId, candidate.replaces);
+      }
+      const byUse = Object.entries(login.sessions).sort(([, left], [, right]) => left.lastSeenAt.localeCompare(right.lastSeenAt));
+      while (byUse.length >= MAX_SESSIONS_PER_HOUSEHOLD) this.#endSession(householdId, (byUse.shift() as [string, HouseholdDeviceSession])[0]);
+      const now = new Date().toISOString();
+      const created: HouseholdDeviceSession = { secretHash: candidate.secretHash, carrier: candidate.carrier, label: candidate.label, origin: candidate.origin, createdAt: now, lastSeenAt: now, tokens: {} };
+      login.sessions[id] = created;
+      login.fingerprint = this.#fingerprint(householdId);
+      this.#pendingLogins.add(id);
+      return created;
+    });
+    if (!session) return 'changed';
+    const activated = await this.#activate(id, () => valid() && own(own(this.#state.householdLogins, householdId)?.sessions, id) === session);
+    return activated === 'ok' ? { id, session: clone(session) } : activated;
+  }
+
+  /**
+   * Records the token a profile sign-in issued, under the device session it began under: only if the switch is still on,
+   * the generation unchanged, the session live, the token that was the sign-in's only proof (`viaToken`) still recorded,
+   * and `allowed()` (the issued user still a member, within the device's Kids scope). Pending and activated as
+   * addLoginSession's. A token already recorded is never moved: `owned` when it is this session's for this user (nothing
+   * to record), `conflict` otherwise. Beyond MAX_TOKENS_PER_SESSION the session's oldest token ends.
+   */
+  public async addLoginToken(candidate: {
+    householdId: string; generation: string; sessionId: string; viaToken?: string | undefined; hash: string; userId: string; allowed: () => boolean;
+  }): Promise<'recorded' | 'owned' | 'conflict' | 'changed' | 'not_saved'> {
+    this.#assertOpen();
+    const { householdId, sessionId, hash } = candidate;
+    const sessionOf = () => {
+      const login = own(this.#state.householdLogins, householdId);
+      return login?.required ? own(login.sessions, sessionId) : undefined;
+    };
+    const valid = () => {
+      const session = sessionOf();
+      return session !== undefined && this.#live(sessionId, session) && this.loginGeneration(householdId) === candidate.generation
+        && (candidate.viaToken === undefined || (own(session.tokens, candidate.viaToken) !== undefined && !this.#pendingLogins.has(candidate.viaToken)))
+        && candidate.allowed();
+    };
+    const { result: outcome } = this.#loginTransaction((): 'inserted' | 'owned' | 'conflict' | 'changed' => {
+      const session = sessionOf();
+      if (!session || !valid()) return 'changed';
+      const owner = this.#tokenOwner(hash);
+      if (owner) return owner.sessionId === sessionId && sameUserId(owner.userId, candidate.userId) && !this.#pendingLogins.has(hash) ? 'owned' : 'conflict';
+      const byAge = Object.entries(session.tokens).sort(([, left], [, right]) => left.at.localeCompare(right.at));
+      while (byAge.length >= MAX_TOKENS_PER_SESSION) this.#endToken(householdId, sessionId, (byAge.shift() as [string, { at: string }])[0]);
+      session.tokens[hash] = { userId: candidate.userId, at: new Date().toISOString() };
+      this.#pendingLogins.add(hash);
+      return 'inserted';
+    });
+    if (outcome !== 'inserted') return outcome;
+    const activated = await this.#activate(hash, () => valid() && own(sessionOf()?.tokens, hash) !== undefined);
+    return activated === 'ok' ? 'recorded' : activated;
+  }
+
+  /**
+   * Activates a pending record once a write that contains it succeeded and `recheck` holds; otherwise it is removed
+   * (a failed write already removed it, see #write).
+   */
+  async #activate(key: string, recheck: () => boolean): Promise<'ok' | 'changed' | 'not_saved'> {
+    try {
+      await this.#save();
+    } catch {
+      return 'not_saved';
+    }
+    if (!this.#pendingLogins.has(key) || !recheck()) {
+      this.#discard(key);
+      return 'changed';
+    }
+    this.#pendingLogins.delete(key);
+    return 'ok';
+  }
+
+  /** Removes a record that is on disk but was never activated, and saves that like any ending. */
+  #discard(key: string): void {
+    const { ended } = this.#loginTransaction(() => {
+      for (const [householdId, login] of Object.entries(this.#state.householdLogins ?? {})) {
+        if (own(login.sessions, key)) return this.#endSession(householdId, key);
+        const owner = Object.entries(login.sessions).find(([, session]) => own(session.tokens, key));
+        if (owner) return this.#endToken(householdId, owner[0], key);
+      }
+      return undefined;
+    });
+    if (ended) this.#save().catch(() => undefined);
+  }
+
+  /** Removes the pending records a failed write contained, before any later write can serialize them. */
+  #dropCandidates(keys: readonly string[]): void {
+    for (const key of keys) {
+      if (!this.#pendingLogins.delete(key)) continue;
+      for (const login of Object.values(this.#state.householdLogins ?? {})) {
+        delete login.sessions[key];
+        for (const session of Object.values(login.sessions)) delete session.tokens[key];
+      }
+    }
+  }
+
+  /**
+   * Runs one synchronous change; with `compare`, every household whose fingerprint (members, routed addresses, backend)
+   * differs afterwards ends. On success the collected ending is applied (generations renewed, pending records
+   * forgotten) and its connections are closed, before the caller awaits any write; on a throw nothing of it applies.
+   * `ended`: some record or sign-in household was ended, so a failed write is StateNotSavedError.
+   */
+  #loginTransaction<T>(mutate: () => T, compare = false): { result: T; ended: boolean } {
+    const before = compare ? this.#fingerprints() : undefined;
+    const ending = { ...emptyEnding(), bumped: new Set<string>() };
+    this.#ending = ending;
+    let result: T;
+    try {
+      result = mutate();
+      if (before) {
+        const after = this.#fingerprints();
+        for (const householdId of new Set([...before.keys(), ...after.keys()])) {
+          if (before.get(householdId) !== after.get(householdId)) this.#endHousehold(householdId);
+        }
+      }
+    } finally {
+      this.#ending = undefined;
+    }
+    for (const householdId of ending.bumped) this.#generations.set(householdId, randomUUID());
+    const ended = ending.households.size + ending.sessions.size + ending.tokens.size > 0;
+    if (!ended) return { result, ended };
+    for (const key of [...ending.sessions, ...ending.tokens]) this.#pendingLogins.delete(key);
+    this.#endingSerial += 1;
+    try {
+      this.#onLoginEnded(ending);
+    } catch (error) {
+      console.error(JSON.stringify({ level: 'error', message: 'household sign-in could not close connections', error: error instanceof Error ? error.message : String(error) }));
+    }
+    return { result, ended };
+  }
+
+  /** S1: deletes every device session and token of the household and renews its generation (in a transaction). */
+  #endHousehold(householdId: string, switchedOn = false): void {
+    const ending = this.#ending as LoginEnding & { bumped: Set<string> };
+    ending.bumped.add(householdId);
+    const login = own(this.#state.householdLogins, householdId);
+    // A household with the switch off and no session (a password set, at most) has nothing to end: it is main's.
+    if (!login || !(switchedOn || login.required || Object.keys(login.sessions).length > 0)) return;
+    ending.households.add(householdId);
+    if (switchedOn) ending.switchedOn.add(householdId);
+    for (const sessionId of Object.keys(login.sessions)) this.#endSession(householdId, sessionId);
+    delete login.fingerprint;
+  }
+
+  /** S2: deletes one device session and its tokens (in a transaction). */
+  #endSession(householdId: string, sessionId: string): void {
+    const ending = this.#ending as LoginEnding;
+    const login = own(this.#state.householdLogins, householdId) as HouseholdLoginState;
+    const session = own(login.sessions, sessionId);
+    if (!session) return;
+    ending.sessions.add(sessionId);
+    for (const hash of Object.keys(session.tokens)) ending.tokens.add(hash);
+    delete login.sessions[sessionId];
+  }
+
+  /** S2: deletes one token (in a transaction). */
+  #endToken(householdId: string, sessionId: string, hash: string): void {
+    const session = own(own(this.#state.householdLogins, householdId)?.sessions, sessionId);
+    if (!session || !own(session.tokens, hash)) return;
+    (this.#ending as LoginEnding).tokens.add(hash);
+    delete session.tokens[hash];
+  }
+
+  #expireSessions(): void {
+    const now = Date.now();
+    for (const [householdId, login] of Object.entries(this.#state.householdLogins ?? {})) {
+      for (const [sessionId, session] of Object.entries(login.sessions)) if (sessionExpiresAt(session) <= now) this.#endSession(householdId, sessionId);
+    }
+  }
+
+  #live(id: string, session: Readonly<HouseholdDeviceSession>): boolean {
+    return !this.#pendingLogins.has(id) && sessionExpiresAt(session) > Date.now();
+  }
+
+  #tokenOwner(hash: string): { sessionId: string; userId: string } | undefined {
+    for (const login of Object.values(this.#state.householdLogins ?? {})) {
+      for (const [sessionId, session] of Object.entries(login.sessions)) {
+        const token = own(session.tokens, hash);
+        if (token) return { sessionId, userId: token.userId };
+      }
+    }
+    return undefined;
+  }
+
+  #fingerprint(householdId: string): string {
+    return loginFingerprint({
+      householdId,
+      members: own(this.#state.groups, householdId)?.userIds ?? [],
+      entry: own(this.#state.householdAddresses, householdId),
+      ...this.#loginConfig,
+    });
+  }
+
+  /** The fingerprint of every household that has household sign-in state. */
+  #fingerprints(): Map<string, string> {
+    return new Map(Object.keys(this.#state.householdLogins ?? {}).map((householdId) => [householdId, this.#fingerprint(householdId)]));
+  }
+
+  #setLogin(householdId: string, login: HouseholdLoginState | undefined): void {
+    const { [householdId]: _, ...others } = this.#state.householdLogins ?? {};
+    const next = login ? { ...others, [householdId]: login } : others;
+    if (Object.keys(next).length > 0) this.#state.householdLogins = next;
+    else delete this.#state.householdLogins;
+  }
+
+  #requireGroup(householdId: string): void {
+    if (!own(this.#state.groups, householdId)) throw new HouseholdLoginError('household not found', 'household_not_found', 404);
+  }
+
+  /** Saves; a failed write after an ending is StateNotSavedError (the ending stays in effect, and is retried). */
+  async #saveEnded(ended: boolean): Promise<void> {
+    try {
+      await this.#save();
+    } catch (error) {
+      throw ended ? new StateNotSavedError(error) : error;
+    }
+  }
+
+  /** After a failed write that left an ending unsaved: one coalesced retry of the latest state, backing off to a minute. */
+  #scheduleRetry(): void {
+    if (this.#closed || this.#retry || this.#savedSerial >= this.#endingSerial) return;
+    this.#retryMs = Math.min(60_000, this.#retryMs ? this.#retryMs * 2 : 1_000);
+    this.#retry = setTimeout(() => {
+      this.#retry = undefined;
+      this.#save().catch(() => undefined);
+    }, this.#retryMs);
+    this.#retry.unref();
+  }
+
   /** Every mutator calls this before touching state, so a change refused after close() leaves memory untouched too. */
   #assertOpen(): void {
     if (this.#closed) throw new Error('state store is closed');
@@ -1733,6 +2189,7 @@ export class GrantStore {
    */
   public async close(): Promise<void> {
     this.#closed = true;
+    clearTimeout(this.#retry);
     await this.#writing;
   }
 
@@ -1740,21 +2197,31 @@ export class GrantStore {
     await mkdir(path.dirname(this.#file), { recursive: true });
     // A unique name per write, so a stray concurrent writer can never rename another's file.
     const temporary = `${this.#file}.${randomUUID()}.tmp`;
-    // The intents this write holds, taken with the state it serializes.
+    // The intents this write holds, taken with the state it serializes; so are the endings and pending sign-in records.
     const intents = Object.keys(this.#state.appRequestIntents ?? {});
+    const serial = this.#endingSerial;
+    const pending = [...this.#pendingLogins];
     try {
+      // The invariants the loader holds a file to hold for every write too.
+      const problem = this.#state.householdLogins === undefined ? undefined : loginStateProblem(this.#state.householdLogins, new Set(Object.keys(this.#state.groups)));
+      if (problem) throw new Error(`refusing to write invalid household sign-in state: ${problem}`);
       await writeFile(temporary, `${JSON.stringify(this.#state, null, 2)}\n`, { mode: 0o600 });
       await rename(temporary, this.#file);
       this.#durableIntents = new Set(intents);
+      this.#savedSerial = Math.max(this.#savedSerial, serial);
+      this.#retryMs = 0;
     } catch (error) {
+      // Synchronously, before any later write can serialize them: pending records this write held were never saved.
+      this.#dropCandidates(pending);
       await rm(temporary, { force: true }).catch(() => undefined);
+      this.#scheduleRetry();
       throw error;
     }
   }
 }
 
 /** Publish only complete, synced backups; a rollback followed by another upgrade must preserve its new source too. */
-async function writePreV9Backup(file: string, primary: string, contents: string): Promise<void> {
+async function writeUpgradeBackup(file: string, primary: string, contents: string): Promise<void> {
   const temporary = `${primary}.${randomUUID()}.tmp`;
   let backup = primary;
   let createdTemporary = false;
@@ -1779,7 +2246,7 @@ async function writePreV9Backup(file: string, primary: string, contents: string)
           backup = `${primary.slice(0, -4)}.${new Date().toISOString().replace(/[-:]|\.\d{3}/g, '')}.${randomUUID()}.bak`;
         }
       }
-      // Make the published directory entry durable before the state file can advance to v9.
+      // Make the published directory entry durable before the state file can advance to the new schema.
       const directory = await open(path.dirname(file), 'r');
       try {
         await directory.sync();
@@ -1788,12 +2255,12 @@ async function writePreV9Backup(file: string, primary: string, contents: string)
       } finally {
         await directory.close();
       }
-      if (backup !== primary) console.info(JSON.stringify({ level: 'info', message: 'pre-v9 state backup saved', path: backup }));
+      if (backup !== primary) console.info(JSON.stringify({ level: 'info', message: 'pre-upgrade state backup saved', path: backup }));
     } finally {
       if (createdTemporary) await rm(temporary, { force: true }).catch(() => undefined);
     }
   } catch (error) {
-    throw new Error(`could not write pre-v9 state backup ${backup}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new Error(`could not write pre-upgrade state backup ${backup}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
 }
 
@@ -1854,6 +2321,11 @@ function deepFreeze<T>(value: T): T {
     Object.freeze(value);
   }
   return value;
+}
+
+function sameUserId(left: string, right: string): boolean {
+  const key = (value: string) => value.toLowerCase().replace(/[{}-]/g, '');
+  return key(left) === key(right);
 }
 
 export function normalizeId(value: string): string {
@@ -1995,7 +2467,7 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   if (typeof candidate.version === 'number' && candidate.version >= 1 && candidate.version < 7) {
     throw new Error('1.x state (schema v1–v6) is unsupported: upgrade via 3.9.x first');
   }
-  if (candidate.version !== 9 && candidate.version !== 8 && candidate.version !== 7) throw new Error('unsupported state schema version');
+  if (candidate.version !== 10 && candidate.version !== 9 && candidate.version !== 8 && candidate.version !== 7) throw new Error('unsupported state schema version');
   if (!candidate.groups || typeof candidate.groups !== 'object') throw new Error('state file is missing groups');
   if (!candidate.catalog || typeof candidate.catalog !== 'object') throw new Error('state file is missing catalog');
   if (!Array.isArray(candidate.passwordlessUserIds)) throw new Error('state file is missing passwordlessUserIds');
@@ -2025,15 +2497,24 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
   if (origin !== undefined && (!safeMap(origin) || !validOriginFilters(origin))) throw new Error('state file has an invalid householdOriginFilters');
   if (extra.keptRestricted !== undefined && !validKeptRestricted(extra.keptRestricted)) throw new Error('state file has an invalid keptRestricted');
   if (extra.forgottenWithoutSeerrAt !== undefined && !Number.isFinite(Date.parse(extra.forgottenWithoutSeerrAt))) throw new Error('state file has an invalid forgottenWithoutSeerrAt');
-  if (candidate.version !== 9) {
+  if (candidate.version === 9) {
+    // Schema 10 adds household sign-in, off for every household: nothing of it carries over.
     const state = value as GrantState;
+    delete state.householdLogins;
+    checkFeatures(state);
+    state.version = 10;
+    return { state, changed: true };
+  }
+  if (candidate.version !== 10) {
+    const state = value as GrantState;
+    delete state.householdLogins;
     const legacy = process.env.TV_ADDON_HOUSEHOLDS?.trim().toLowerCase();
     const selected = new Set(legacy?.split(',').map((id) => id.trim()).filter(Boolean));
     for (const group of Object.values(state.groups)) {
       group.appEnabled = true;
       group.tvAddonEnabled = legacy === '*' || selected.has(group.id.toLowerCase());
     }
-    state.version = 9;
+    state.version = 10;
     const groups = Object.values(state.groups);
     const ids = new Set(groups.map((group) => group.id.toLowerCase()));
     return { state, changed: true, ...(legacy !== undefined ? { seedCounts: {
@@ -2042,8 +2523,15 @@ function migrateState(value: unknown): { state: GrantState; changed: boolean; se
       unmatched: legacy === '*' ? 0 : [...selected].filter((id) => !ids.has(id)).length,
     } } : {}) };
   }
-  for (const group of Object.values((value as GrantState).groups)) {
+  checkFeatures(value as GrantState);
+  const logins = (value as GrantState).householdLogins;
+  const problem = logins === undefined ? undefined : loginStateProblem(logins, new Set(Object.keys((value as GrantState).groups)));
+  if (problem) throw new Error(`state file has invalid household sign-in state: ${problem}`);
+  return { state: value as GrantState, changed: false };
+}
+
+function checkFeatures(state: GrantState): void {
+  for (const group of Object.values(state.groups)) {
     if (typeof group.appEnabled !== 'boolean' || typeof group.tvAddonEnabled !== 'boolean') throw new Error('state file has invalid household features');
   }
-  return { state: value as GrantState, changed: false };
 }
