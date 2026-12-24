@@ -185,20 +185,43 @@ it('preserves audited member routes from both pinned jellyfin-web bundles', asyn
   }
 });
 
-it('bounds concurrent household probes and the overall proxy duration', async () => {
+it('bounds concurrent household probes and the overall proxy duration', async (t) => {
+  // Deliver the shared abort while the deadline clock still reads before expiry.
+  t.mock.method(Date, 'now', () => 1000);
+  t.mock.method(performance, 'now', () => 1000);
+  const overall = new AbortController();
+  const probeTimers = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    if (ms === 60) return overall.signal;
+    assert.equal(ms, 30);
+    const timer = new AbortController();
+    probeTimers.push(timer);
+    return timer.signal;
+  });
+
   let active = 0, peak = 0, calls = 0;
-  const check = new SelfCheck({ ...options, timeoutMs: 30, householdUrls: () => Array.from({ length: 64 }, (_, i) => `https://house${i}.example.com`), fetch: async (url, init) => {
+  const check = new SelfCheck({ ...options, timeoutMs: 30, householdUrls: () => Array.from({ length: 64 }, (_, i) => `https://house${i}.example.com`), fetch: async (url, { signal }) => {
     if (url.includes('QuickConnect')) return json(false);
-    calls++; active++; peak = Math.max(peak, active);
-    try { await new Promise((resolve, reject) => { const timer = setTimeout(resolve, 1000); init.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true }); }); }
-    finally { active--; }
-    return json({});
+    calls++;
+    signal.throwIfAborted();
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    } finally { active--; }
   } });
-  const start = Date.now();
-  await check.run();
+  const running = check.run();
+  assert.equal(calls, 4);
+  for (const timer of probeTimers.slice(1)) timer.abort();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 8);
+  assert.equal(active, 4);
+
+  overall.abort();
+  assert.equal((await running).find(({ check }) => check === 'proxy').status, 'warn');
+  assert.equal(active, 0);
   assert.equal(peak, 4);
-  assert.ok(calls < 64);
-  assert.ok(Date.now() - start < 500);
+  assert.equal(calls, 8, 'no probes start after the shared abort');
 });
 
 it('logs every additional plugin template at startup and uses the live version gate for self-check', { timeout: 15000 }, async (t) => {

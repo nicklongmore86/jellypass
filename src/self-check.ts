@@ -127,11 +127,12 @@ export class SelfCheck {
       if (!urls.length) return result('proxy', 'warn', 'No household public addresses are configured to probe.');
       let passed = 0;
       // Four workers and a shared deadline bound connections and total run duration.
-      const deadline = Date.now() + (this.options.timeoutMs ?? 4000) * 2;
-      const signal = AbortSignal.timeout((this.options.timeoutMs ?? 4000) * 2);
+      const budget = (this.options.timeoutMs ?? 4000) * 2;
+      const deadline = performance.now() + budget;
+      const signal = AbortSignal.timeout(budget);
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(4, urls.length) }, async () => {
-        while (next < urls.length && Date.now() < deadline) {
+        while (next < urls.length && !signal.aborted && performance.now() < deadline) {
           const value = urls[next++]!;
           const nonce = randomBytes(24).toString('hex');
           const url = new URL(value);
