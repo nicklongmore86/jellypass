@@ -407,7 +407,8 @@ export class HouseholdLogin {
    * starts revoking what is due, and starts the expiry timer.
    */
   public async start(): Promise<void> {
-    await this.#ready();
+    // The key is read at start only when the state needs it; otherwise it is created when household sign-in first does.
+    if (this.#keyNeeded()) await this.#ready();
     await this.reconcile().catch((error: unknown) => log('household sign-in could not be reconciled at start', { error: errorText(error) }, 'warn'));
     this.#scheduleRevocations(0);
     this.#scheduleMaintenance();
@@ -419,6 +420,8 @@ export class HouseholdLogin {
     clearTimeout(this.#revokeTimer);
     clearTimeout(this.#lastSeenWrite);
     clearTimeout(this.#maintenanceTimer);
+    // A key load still running finishes first (it may record the key identifier), so nothing is written after close.
+    await this.#keyLoad?.catch(() => undefined);
     const unsaved = this.#flushTimer !== undefined;
     clearTimeout(this.#flushTimer);
     this.#flushTimer = undefined;
@@ -1365,7 +1368,8 @@ export class HouseholdLogin {
     for (const login of Object.values(this.#store.getHouseholdLogins())) {
       for (const [id, session] of Object.entries(login.sessions)) soonest = Math.min(soonest, this.#expiresAt(id, session));
     }
-    if (soonest === Number.POSITIVE_INFINITY && this.#vault.available) return;
+    // Nothing to expire and no faulted key to look for again: no timer.
+    if (soonest === Number.POSITIVE_INFINITY && this.#vault.fault === undefined) return;
     const wait = Math.max(50, Math.min(this.#maintenanceMs, soonest - now + 50));
     if (this.#maintenanceTimer && this.#maintenanceAt <= Date.now() + wait) return;
     clearTimeout(this.#maintenanceTimer);
@@ -1373,7 +1377,7 @@ export class HouseholdLogin {
     this.#maintenanceTimer = setTimeout(() => {
       this.#maintenanceTimer = undefined;
       void (async () => {
-        if (!this.#vault.available) await this.#recheckKey(true);
+        if (this.#vault.fault !== undefined) await this.#recheckKey(true);
         await this.reconcile().catch((error: unknown) => log('household sign-in expiry could not be saved', { error: errorText(error) }, 'warn'));
         this.#scheduleMaintenance();
       })();
@@ -1406,6 +1410,12 @@ export class HouseholdLogin {
     if (this.#vault.available && expected !== undefined) this.#scheduleRevocations(0);
   }
 
+  /** Whether the state needs the token key now: it records one, holds a sealed token, or a household requires sign-in. */
+  #keyNeeded(): boolean {
+    return this.#store.getLoginKeyId() !== undefined || this.#sealedSample() !== undefined
+      || Object.values(this.#store.getHouseholdLogins()).some((login) => login.required);
+  }
+
   /** Looks for a faulted token key again (one put back works at once); throttled unless `now`. */
   async #recheckKey(now = false): Promise<void> {
     await this.#ready();
@@ -1436,6 +1446,7 @@ export class HouseholdLogin {
   /** The revocation worker: every due token signed out at Jellyfin (see #attempt), the outcomes then saved (#settle). */
   async #revokeDue(): Promise<void> {
     if (this.#revoking || this.#closed) return;
+    if (!this.#store.getLoginRevocations().length) return;
     this.#revoking = true;
     try {
       await this.#ready();
