@@ -249,6 +249,13 @@ export interface HouseholdAppRequest {
    * is already the request's scope.
    */
   kids?: { profileIds: readonly string[]; deviceBound: boolean; refused(path: 'app_get_this' | 'app_search' | 'app_discover'): void };
+  /**
+   * Set for every request on a household address once household sign-in is configured: whether what let it in still
+   * holds (with the switch off, that the switch was not turned on since). Hide, unhide, "Get this" and cancel check it
+   * synchronously as they are accepted, before anything is counted: once false, the change is refused (`unauthorized`)
+   * and nothing is done. A change already accepted runs to completion as on main, whoever signs out afterwards.
+   */
+  alive?: () => boolean;
 }
 
 export interface HouseholdAppHandler {
@@ -1320,6 +1327,8 @@ export class HouseholdApp implements HouseholdAppHandler {
     const tmdbId = tmdbParameter(input);
     const seasons = getThisSeasons(mediaType, await readBody(request));
     const callerId = normalizedUserId(caller.id);
+    // Accepted here, with nothing awaited from this check to the call being handed to `requests`.
+    stillAdmitted(context);
     this.#spendGetThisBudgets('get', callerId, context);
     try {
       await requests.submit({
@@ -1368,6 +1377,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     if (!/^[A-Za-z0-9_-]{22}$/.test(id)) throw new AppAnswer('invalid');
     getThisSeasons('movie', await readBody(request));
     const callerId = normalizedUserId(caller.id);
+    stillAdmitted(context);
     this.#spendGetThisBudgets('cancel', callerId, context);
     await requests.cancel({
       householdId: context.householdId,
@@ -1389,6 +1399,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     const hidden = this.#hidden as HiddenTitles;
     const tmdbId = tmdbParameter(input);
     getThisSeasons('movie', await readBody(request));
+    stillAdmitted(context);
     const result = await hidden.hide({
       householdId: context.householdId,
       userId: normalizedUserId(caller.id),
@@ -1406,6 +1417,7 @@ export class HouseholdApp implements HouseholdAppHandler {
     const hidden = this.#hidden as HiddenTitles;
     const tmdbId = tmdbParameter(input);
     getThisSeasons('movie', await readBody(request));
+    stillAdmitted(context);
     const result = await hidden.unhide({ householdId: context.householdId, userId: normalizedUserId(caller.id), mediaType, tmdbId });
     if (result === 'not_member') throw new AppAnswer('unauthorized');
     return { hidden: false };
@@ -1903,6 +1915,11 @@ function getThisSeasons(mediaType: MediaType, body: Buffer): number[] {
     throw new AppAnswer('invalid');
   }
   return [...(seasons as number[])].sort((left, right) => left - right);
+}
+
+/** Refuses a change once what let the request in has ended (see HouseholdAppRequest.alive): checked synchronously. */
+function stillAdmitted(context: HouseholdAppRequest): void {
+  if (context.alive?.() === false) throw new AppAnswer('unauthorized');
 }
 
 /** A request body of at most MAX_GET_THIS_BODY_BYTES bytes; a larger one is `invalid`. */

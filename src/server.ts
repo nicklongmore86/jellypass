@@ -13,6 +13,8 @@ import { ClientIpResolver, clientNetwork } from './client-ip.js';
 import type { LogLevel } from './config.js';
 import { HouseholdAddresses, HouseholdAddressError, normalizeEntry } from './household-addresses.js';
 import { HouseholdGateway } from './household-gateway.js';
+import { HouseholdLogin, HouseholdLoginError, StateNotSavedError, type HouseholdLoginOptions } from './household-login.js';
+import type { GrantStore } from './store.js';
 import type { HouseholdRequests } from './household-requests.js';
 import { writeWhole } from './html-response.js';
 import type { KidsAdmin } from './kids-admin.js';
@@ -122,7 +124,14 @@ export interface ServerOptions {
    * Kids mode (kids-admin.ts): household hosts scope requests from bound devices to the kids profiles, and root manages
    * it at /v1/groups/{id}/kids on the admin listener. Without it, no request is scoped and those paths are 404.
    */
-  kids?: Pick<KidsAdmin, 'scope' | 'seen' | 'refused' | 'renderMetrics' | 'summary' | 'get' | 'update' | 'recentDevices' | 'bindRecentDevice' | 'unbind'>;
+  kids?: Pick<KidsAdmin, 'scope' | 'scopeNow' | 'seen' | 'refused' | 'renderMetrics' | 'summary' | 'get' | 'update' | 'recentDevices' | 'bindRecentDevice' | 'unbind'>;
+  /**
+   * Household sign-in (household-login.ts): its page and API on household addresses, the check in front of households
+   * that require it, and root's controls at /v1/groups/{id}/household-login on the admin listener. Given with or without
+   * the household gateway: at startup it ends what changed while JellyPass was stopped (losing the gateway ends every
+   * device session). Without it those paths are 404 and nothing is checked.
+   */
+  householdLogin?: HouseholdLoginOptions & { store: GrantStore };
 }
 
 export interface JellyPassServer extends Server {
@@ -142,6 +151,8 @@ export interface JellyPassServers {
    * household's gets a fixed 421 (WebSocket upgrades are dropped), never the admin site.
    */
   member?: JellyPassServer;
+  /** Household sign-in, when configured: `ready` settles once startup's endings were saved or tried. */
+  householdLogin?: HouseholdLogin;
 }
 
 export function makeServers(
@@ -152,6 +163,7 @@ export function makeServers(
 ): JellyPassServers {
   const background = options?.background ?? new BackgroundTasks();
   const { tvAddon: tvOption, domain, hostPrefix, ...gatewayOptions } = options?.householdGateway ?? {};
+  const householdLogin = options?.householdLogin ? new HouseholdLogin(options.householdLogin.store, options.householdLogin) : undefined;
   const householdGateway = options?.householdGateway
     ? new HouseholdGateway({
         ...gatewayOptions,
@@ -169,6 +181,7 @@ export function makeServers(
         sessions: () => service.listJellyfinSessions(),
         protectMember: (user) => service.protectMember(user),
         ...(options.kids ? { kids: options.kids } : {}),
+        ...(householdLogin ? { householdLogin } : {}),
         ...(options.householdApp ? {
           appAssets: AppAssets.load(),
           app: new HouseholdApp({
@@ -199,6 +212,17 @@ export function makeServers(
   const legacyRule = domain ? { domain, prefix: hostPrefix ?? 'jelly-' } : undefined;
   let addressSource = service.getHouseholdAddresses();
   let addressBook = new HouseholdAddresses(addressSource, legacyRule);
+  if (householdLogin) {
+    // What device sessions are valid under (see loginFingerprint), and what closes connections when access ends. Endings
+    // found now (a change while JellyPass was stopped) keep their household unavailable until they are saved.
+    householdLogin.ready = householdLogin.store.configureLogin({
+      legacy: householdGateway ? legacyRule : undefined,
+      routes: householdGateway !== undefined,
+      backend: options?.householdGateway?.jellyfinUrl ?? '',
+      onEnded: (ending) => householdLogin.connections.close(ending),
+    });
+    householdLogin.start();
+  }
   const addresses = (): HouseholdAddresses => {
     const current = service.getHouseholdAddresses();
     if (current !== addressSource) {
@@ -478,6 +502,7 @@ export function makeServers(
             // Every address that selects the household, the canonical one first (shown where householdUrl is).
             ...(householdGateway ? { householdAddresses: [origin, ...aliases, legacy].filter((address) => address !== undefined) } : {}),
             ...(options?.kids ? { kids: options.kids.summary(group.id) } : {}),
+            ...(householdLogin && householdGateway ? { householdLogin: loginSummary(householdLogin, group.id) } : {}),
             // The household's country filter for Discover rows: its allowed countries, empty while it is off.
             originCountries: [...service.getHouseholdOriginCountries(group.id)],
           };
@@ -496,6 +521,7 @@ export function makeServers(
         return json(response, 200, { status: 'saved', group: { ...group, ...tvAddonLock() } });
       }
       if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'kids' && await kidsRoute(request, response, url, segments, options?.kids)) return;
+      if (segments.length >= 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'household-login' && await householdLoginRoute(request, response, segments, householdGateway ? householdLogin : undefined)) return;
       if (segments.length === 4 && segments[0] === 'v1' && segments[1] === 'groups' && segments[3] === 'addresses') {
         if (request.method === 'GET') {
           const groupId = validId(segments[2], 'groupId').toLowerCase();
@@ -654,7 +680,7 @@ export function makeServers(
   admin.on('connect', (_request, socket) => socket.destroy());
 
   if (!householdGateway) {
-    return { admin: Object.assign(admin, { closeWebSockets: async () => 0 }) };
+    return { admin: Object.assign(admin, { closeWebSockets: async () => 0 }), ...(householdLogin ? { householdLogin } : {}) };
   }
   const member = createServer({ requireHostHeader: false }, async (request, response) => {
     try {
@@ -668,7 +694,10 @@ export function makeServers(
         // Every household address, whichever source gave it, waits on the Jellyfin version check.
         const decision = jellyfinVersion ? await jellyfinVersion.householdDecision() : 'serve';
         if (decision !== 'serve') return versionRefused(response, decision);
-        await householdGateway.handle(request, response, household.householdId, household.origin);
+        // Resolved again after the wait: the address may have moved to another household, or to none, meanwhile.
+        const current = addresses().resolve(request.headers.host);
+        if (current?.householdId !== household.householdId) return json(response, 421, { error: 'unknown_host' });
+        await householdGateway.handle(request, response, current.householdId, current.origin);
         return;
       }
       // The request target is parsed only to look for the legacy webhook; otherwise it is never read.
@@ -702,7 +731,15 @@ export function makeServers(
     }
     const decided = (settled: HouseholdDecision): void | Promise<void> => {
       if (socket.destroyed) return;
-      if (settled === 'serve') return householdGateway.handleUpgrade(request, socket, head, household.householdId);
+      if (settled === 'serve') {
+        // Resolved again after the wait, as for any other request.
+        const current = addresses().resolve(request.headers.host);
+        if (current?.householdId !== household.householdId) {
+          socket.destroy();
+          return;
+        }
+        return householdGateway.handleUpgrade(request, socket, head, current.householdId, current.origin);
+      }
       const { headers, body } = versionRefusal(settled);
       const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('');
       refuseSocket(socket, `HTTP/1.1 503 Service Unavailable\r\n${lines}Connection: close\r\n\r\n${body}`);
@@ -713,7 +750,56 @@ export function makeServers(
   return {
     admin: Object.assign(admin, { closeWebSockets: async () => 0 }),
     member: Object.assign(member, { closeWebSockets: () => householdGateway.closeWebSockets() }),
+    ...(householdLogin ? { householdLogin } : {}),
   };
+}
+
+/** What GET /v1/groups says of a household's sign-in: never a secret, a hash or a device's details. */
+function loginSummary(login: HouseholdLogin, groupId: string): { required: boolean; passwordSet: boolean; devices: number } {
+  const view = login.view(groupId);
+  return { required: view.required, passwordSet: view.passwordSet, devices: view.devices.length };
+}
+
+/**
+ * Root's household sign-in controls (see HouseholdLogin), on the admin listener, with the household gateway only:
+ * `GET /v1/groups/{id}/household-login` (the switch, whether a password is set, the signed-in devices),
+ * `PUT /v1/groups/{id}/household-login` `{required}`, `PUT .../password` `{password}`, `DELETE .../password` (refused
+ * while required), `DELETE .../devices` (sign every device out) and `DELETE .../devices/{deviceId}`. Every change but the
+ * last signs every device of the household out. True when it answered.
+ */
+async function householdLoginRoute(request: IncomingMessage, response: ServerResponse, segments: string[], login: HouseholdLogin | undefined): Promise<boolean> {
+  const rest = segments.slice(4);
+  const method = request.method ?? 'GET';
+  const known = (rest.length === 0 && (method === 'GET' || method === 'PUT'))
+    || (rest.length === 1 && rest[0] === 'password' && (method === 'PUT' || method === 'DELETE'))
+    || (rest.length === 1 && rest[0] === 'devices' && method === 'DELETE')
+    || (rest.length === 2 && rest[0] === 'devices' && method === 'DELETE');
+  if (!known) return false;
+  if (!login) {
+    json(response, 404, { error: 'household_login_not_configured' });
+    return true;
+  }
+  const groupId = validId(segments[2], 'groupId').toLowerCase();
+  if (rest.length === 0 && method === 'GET') {
+    json(response, 200, login.view(groupId));
+  } else if (rest.length === 0) {
+    const body = recordBody(await readJson(request));
+    if (Object.keys(body).length !== 1 || typeof body.required !== 'boolean') throw new Error('body must contain only required, a boolean');
+    json(response, 200, { status: 'saved', ...await login.setRequired(groupId, body.required) });
+  } else if (rest[0] === 'password' && method === 'PUT') {
+    const body = recordBody(await readJson(request));
+    if (Object.keys(body).length !== 1 || !Object.hasOwn(body, 'password')) throw new Error('body must contain only password');
+    json(response, 200, { status: 'saved', ...await login.setPassword(groupId, body.password) });
+  } else if (rest[0] === 'password') {
+    requireJsonIfBody(request);
+    json(response, 200, { status: 'cleared', ...await login.clearPassword(groupId) });
+  } else {
+    requireJsonIfBody(request);
+    const deviceId = rest[1];
+    if (deviceId !== undefined && !/^[0-9a-f]{32}$/.test(deviceId)) throw new HouseholdLoginError('device not found', 'device_not_found', 404);
+    json(response, 200, { status: 'signed_out', ...await login.signOut(groupId, deviceId) });
+  }
+  return true;
 }
 
 /**
@@ -984,6 +1070,13 @@ function answerError(response: ServerResponse, error: unknown): void {
     response.destroy();
     return;
   }
+  // Access ended in memory (refused, connections closed) but the state file write failed: the store retries it.
+  const notSaved = error instanceof StateNotSavedError ? error : error instanceof Error && error.cause instanceof StateNotSavedError ? error.cause : undefined;
+  if (notSaved) {
+    console.error(JSON.stringify({ level: 'error', message: 'state not saved; retrying', detail: loggedMessage(notSaved.message) }));
+    return json(response, 503, { error: 'the change is in effect but could not be saved yet; JellyPass keeps trying', code: 'not_saved', ...(error instanceof UserProvisioningError ? { user: error.user } : {}) });
+  }
+  if (error instanceof HouseholdLoginError) return json(response, error.status, { error: error.message, code: error.code });
   if (error instanceof UserProvisioningError) {
     console.error(JSON.stringify({ level: 'error', message: error.message, stage: error.stage, detail: error.cause instanceof Error ? loggedMessage(error.cause.message) : undefined }));
     return json(response, 502, {

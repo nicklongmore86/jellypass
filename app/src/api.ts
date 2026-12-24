@@ -298,7 +298,8 @@ export function createApi(options: ApiOptions): Api {
 }
 
 /** The only sign-in failures the app tells apart, each with a fixed message (see render.ts); upstream text is never shown. */
-export type SignInErrorKind = 'invalid' | 'rate_limited' | 'unavailable' | 'offline' | 'storage';
+/** `household`: the household requires household sign-in and this device is not signed in to it (see householdStatus). */
+export type SignInErrorKind = 'invalid' | 'rate_limited' | 'unavailable' | 'offline' | 'storage' | 'household';
 
 export class SignInError extends Error {
   public constructor(public readonly kind: SignInErrorKind) {
@@ -334,6 +335,13 @@ export interface SignInApi {
   signIn(username: string, password: string, signal?: AbortSignal): Promise<SignInResult>;
   /** Revokes `token` at Jellyfin, as Jellyfin web's own sign-out does. Best effort: never throws. */
   signOut(token: string): Promise<void>;
+  /**
+   * Whether this household requires household sign-in and this device is signed in to it (GET
+   * /jellypass/household/v1/status); undefined when that cannot be read.
+   */
+  householdStatus?(signal?: AbortSignal): Promise<{ required: boolean; unlocked: boolean } | undefined>;
+  /** Whether the last profile list said this household requires household sign-in (its gateway's header). */
+  householdRequired?(): boolean;
 }
 
 /** The client name and version Jellyfin lists with the session; the version is this sign-in client's, not the release's. */
@@ -360,10 +368,14 @@ function signInKind(status: number): SignInErrorKind {
  */
 export function createSignInApi(options: SignInApiOptions): SignInApi {
   const base = { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' } as const;
+  // The profile list, and the sign-in of a household that requires household sign-in, carry this device's household
+  // sign-in cookie (the only cookie of this origin): such a household lists and signs in no one without it.
+  const withDevice = { ...base, credentials: 'same-origin' } as const;
+  let householdRequired = false;
 
-  async function call(path: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
+  async function call(path: string, init: RequestInit, signal?: AbortSignal, device = false): Promise<Response> {
     try {
-      return await options.fetch(path, { ...base, ...init, ...(signal ? { signal } : {}) });
+      return await options.fetch(path, { ...(device ? withDevice : base), ...init, ...(signal ? { signal } : {}) });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new SignInError('offline');
@@ -380,7 +392,8 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
           ...(device ? { Authorization: `MediaBrowser DeviceId="${encodeURIComponent(device)}"` } : {}),
           ...otherDeviceHeader(otherDevice),
         },
-      }, signal);
+      }, signal, true);
+      householdRequired = response.headers.get('X-JellyPass-Household-Sign-In') === 'required';
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         throw new SignInError(response.status === 429 ? 'rate_limited' : 'unavailable');
@@ -420,9 +433,16 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
           ...otherDeviceHeader(options.deviceIds?.().find((id) => id !== deviceId)),
         },
         body: JSON.stringify({ Username: username, Pw: password }),
-      }, signal);
+      }, signal, householdRequired);
       if (!response.ok) {
+        let refusal: unknown;
+        try {
+          refusal = response.status === 401 ? await response.json() : undefined;
+        } catch {
+          refusal = undefined;
+        }
         await response.body?.cancel().catch(() => undefined);
+        if ((refusal as { error?: unknown } | undefined)?.error === 'household_sign_in_required') throw new SignInError('household');
         throw new SignInError(signInKind(response.status));
       }
       let answer: unknown;
@@ -440,6 +460,27 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
         throw new SignInError('unavailable');
       }
       return { token, userId, serverId };
+    },
+
+    householdRequired: () => householdRequired,
+
+    async householdStatus(signal) {
+      let response: Response;
+      try {
+        response = await options.fetch('/jellypass/household/v1/status', { ...withDevice, headers: { Accept: 'application/json' }, ...(signal ? { signal } : {}) });
+      } catch {
+        return undefined;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      try {
+        const state = await response.json() as Record<string, unknown>;
+        return { required: state['required'] === true, unlocked: state['unlocked'] === true };
+      } catch {
+        return undefined;
+      }
     },
 
     async signOut(token) {

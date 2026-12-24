@@ -69,7 +69,7 @@ describe('"Get this": a member\'s daily cap', { timeout: 60_000 }, () => {
     const first = await start(t, { clock, getThisDailyLimit: 2 });
     for (const tmdbId of FILMS.slice(0, 2)) assert.equal(await first.ask(tmdbId), 202);
     const stateFile = JSON.parse(await readFile(first.app.stateFile, 'utf8'));
-    assert.equal(stateFile.version, 9);
+    assert.equal(stateFile.version, 10);
     const second = await start(t, { clock, stateFile, getThisDailyLimit: 2 });
     assert.equal((await second.send(FILMS[2])).status, 429);
     // A request whose outcome was still open at the restart counts too: its intent is in the state file.

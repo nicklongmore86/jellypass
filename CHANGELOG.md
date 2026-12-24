@@ -21,6 +21,46 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- Household sign-in, off for every household (an upgrade leaves it off, and a
+  household with it off works as before). Turned on, one household password
+  unlocks a browser on the household's address, and its members then choose
+  their profile with one tap. The admin site's **Household sign-in…** dialog
+  sets the password (a generated five-word passphrase by default), turns the
+  switch on and lists the signed-in devices. Turning it on signs out every
+  device of the household. The current phone app, TVs and third-party apps
+  cannot sign in to that household yet. While it is on, any change of its
+  members, addresses or password signs out all its devices, at once, with
+  their open connections. See
+  [Household sign-in](docs/household-access.md#household-sign-in) for the API,
+  the unlock limits and the known limits. On a household that requires it,
+  token credentials are read strictly: carriers that differ, or a malformed
+  one, are refused, while identical copies pass and Jellyfin is sent one.
+  Signing a device or profile out (or, with the switch off, turning the
+  switch on) stops new actions at once: hide, unhide, "Get this" and cancel
+  are refused from then on, and no answer still being read reaches it. A
+  request or cancellation already accepted still finishes, as before. A
+  device or profile handed its sign-in is kept across an orderly restart even
+  if saving it failed at first (the save is retried).
+
+### Changed
+
+- State schema 10. The upgrade keeps the schema 9 file as
+  `<state-file>.v9.bak`. Earlier releases refuse a schema 10 file; before
+  rolling back, stop serving the addresses of households that require
+  household sign-in at the reverse proxy (see
+  [Rollback](docs/household-access.md#rollback)). The pre-upgrade backup's log
+  line now reads `pre-upgrade state backup saved`.
+- Every household address refuses a request whose URL holds something shaped
+  like a household sign-in device secret (`400 device_secret_in_url`), and
+  `/jellypass/household/` is JellyPass's own on every household address.
+- A request whose household address moved to another household (or to none)
+  while it waited for the Jellyfin version check gets `421`.
+- The household app's web client sends its cookies with `/Users/Public` (same
+  origin only), which a household that requires sign-in needs to list its
+  profiles. Earlier releases sent none there.
+
 ## [4.10.0] - 2026-12-22
 
 Before upgrading, make sure `JELLYFIN_URL` and `SEERR_URL` point to

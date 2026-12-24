@@ -1119,6 +1119,32 @@ To restore, stop JellyPass, replace `data/grants.json` with the backup, ensure
 the container user can read and write it, start JellyPass, preview a global
 reconciliation, and then apply it.
 
+The state file also holds [household sign-in](household-access.md#household-sign-in):
+each household's switch, a salted scrypt hash of its password, and its device
+sessions (only hashes of device secrets and Jellyfin tokens). Restoring an older
+backup brings back the device sessions it had, unless a household's members,
+addresses or Jellyfin changed since: JellyPass ends those at startup. To be
+sure nothing older comes back, sign every device out of a household in the admin
+site after a restore. An older release refuses a state file of schema 10; see
+[Rollback](household-access.md#rollback) before going back to one.
+
+A state file write can fail (a full disk, or a data directory that cannot be
+created, for example). Every change that signs devices out of household sign-in,
+a profile's own sign-out included, still takes effect at once and is answered
+`503` with `code: "not_saved"`; JellyPass keeps retrying the write, from 1
+second up to once a minute, and logs each failure. An unlock or profile sign-in
+whose write fails is refused (`503`, `not_saved`) and keeps nothing. Once one
+is handed out, the write that removes its "not yet decided" mark is retried the
+same way until it succeeds, and an orderly stop (`SIGTERM`) writes it once more.
+A session or token the file holds with that mark is dropped when the file is
+loaded: one JellyPass never handed out, or one handed out just before a crash,
+ahead of that write (that device unlocks or signs in again).
+
+Signing a device or profile out of household sign-in stops new actions at once
+(its requests are refused and its connections close), but work it already
+asked for is not undone or cut short: a "Get this" or cancellation already
+accepted still finishes, and its records are written as usual.
+
 ### Upgrade
 
 For the prebuilt image:
@@ -1541,7 +1567,7 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `PUT` | `/v1/grants/{itemId}/groups` | Replace assigned groups; supports `?dryRun=true`. |
 | `PUT` | `/v1/grants/{itemId}/manual` | Set manual users/groups; supports `?dryRun=true`. |
 | `POST` | `/v1/grants/{itemId}/remap` | Move a grant to another Jellyfin item (`{"toItemId": "..."}`), merging with any grant already there; supports `?dryRun=true`. |
-| `GET` | `/v1/groups` | List groups with each household's canonical address (`householdUrl`) and every address that selects it (`householdAddresses`, canonical first, the legacy one last), while the household gateway is on, and its country filter (`originCountries`, empty while off). |
+| `GET` | `/v1/groups` | List groups with each household's canonical address (`householdUrl`) and every address that selects it (`householdAddresses`, canonical first, the legacy one last), while the household gateway is on, and its country filter (`originCountries`, empty while off). With the household gateway on, also `householdLogin: {required, passwordSet, devices}`. |
 | `GET` | `/v1/groups/{groupId}/addresses` | A household's mapped `origin` and `aliases`, its `legacy` address if any, and `householdUrl`. |
 | `PUT` | `/v1/groups/{groupId}/addresses` | Set a household's addresses: `{"origin": "https://media.example.com", "aliases": [...]}`. `409 address_conflict` for an address another household (or the legacy rule) has, `400 address_invalid` for one that is not an origin. Takes effect at once. |
 | `DELETE` | `/v1/groups/{groupId}/addresses` | Remove a household's mapped addresses (its legacy one stays). |
@@ -1550,6 +1576,12 @@ Everything in this table is served by the admin listener only (`ADMIN_PORT`).
 | `GET` | `/v1/groups/{groupId}/kids/recent-devices` | Devices recently used with the household (seen on its address since JellyPass started, and Jellyfin's `GET /Devices`), kept only when the user who last used one is a member; bound ones left out. Each is identified by `key` (a hash), never by its DeviceId. |
 | `POST` | `/v1/groups/{groupId}/kids/devices` | Bind a recent device: `{"recentDevice": "<key>", "label": "Kids TV"}`. Unless a kids profile used it last, JellyPass then deletes the device at Jellyfin (`DELETE /Devices?id=`), which signs its session out; `signOut` says what happened (`revoked`, `not_needed`, `not_found`, `failed`). |
 | `DELETE` | `/v1/groups/{groupId}/kids/devices/{bindingId}?signOut=true` | Unbind a device; with `signOut=true`, also delete it at Jellyfin. |
+| `GET` | `/v1/groups/{groupId}/household-login` | A household's [household sign-in](household-access.md#household-sign-in): `required`, `passwordSet`, `passwordChangedAt` and the signed-in `devices` (label, browser or device, address, created, last used, expiry, profiles signed in). Never a password, hash or secret. With the household listener only. |
+| `PUT` | `/v1/groups/{groupId}/household-login` | `{"required": true}` or `false`. Turning it on needs a password (`409 household_password_not_set`). Either way every device of the household is signed out. |
+| `PUT` | `/v1/groups/{groupId}/household-login/password` | Set or change the household password: `{"password": "..."}`, 12 to 256 characters after NFC normalisation (`400 password_invalid`). Signs every device of the household out. |
+| `DELETE` | `/v1/groups/{groupId}/household-login/password` | Clear the password; `409 household_sign_in_required_on` while the switch is on. |
+| `DELETE` | `/v1/groups/{groupId}/household-login/devices` | Sign every device of the household out. |
+| `DELETE` | `/v1/groups/{groupId}/household-login/devices/{deviceId}` | Sign one device out (`404 device_not_found`). |
 | `PUT` | `/v1/groups/{groupId}` | Create or replace a group. With the household app enabled, creating a 101st is refused with `400`. |
 | `DELETE` | `/v1/groups/{groupId}` | Delete a group and reconcile affected grants. `409` with the `titles` and a `confirmation` while only this group restricts some titles; repeat with `?titles=keep` or `?titles=release` and `&confirmation=...`. `?dryRun=true` lists them without deleting. See [Deleting a group](#deleting-a-group). |
 | `GET` | `/v1/users` | List Jellyfin users. |

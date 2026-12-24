@@ -855,14 +855,15 @@ describe('Kids mode on a household host', { timeout: 60_000 }, () => {
 describe('Kids mode state (grants.json)', () => {
   const V9 = { version: 9, grants: {}, groups: { grove: { id: 'grove', name: 'Grove', userIds: [ALICE, ANN], appEnabled: true, tvAddonEnabled: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }, mill: { id: 'mill', name: 'Mill', userIds: [BOB], appEnabled: true, tvAddonEnabled: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } }, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
 
-  it('loads a 4.6.0-shaped state unchanged, without writing it', async (t) => {
+  it('loads a 4.6.0-shaped state with nothing changed but its schema version (v10), keeping the v9 file as a backup', async (t) => {
     const file = path.join(await makeTempDir(t, 'jfa-kids-'), 'grants.json');
     const text = `${JSON.stringify(V9, null, 2)}\n`;
     await writeFile(file, text);
     const store = new GrantStore(file);
     await store.load();
     assert.equal(store.getHouseholdKids('grove'), undefined);
-    assert.equal(await readFile(file, 'utf8'), text);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...V9, version: 10 });
+    assert.equal(await readFile(`${file}.v9.bak`, 'utf8'), text);
   });
 
   it('keeps the map through group saves and a reload, prunes a member who leaves and drops it with its group', async (t) => {

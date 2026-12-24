@@ -276,7 +276,13 @@ export async function createFakeSeerr(state) {
   const adminBodies = [];
   let onRequest;
   let nextRequestId = 7350001;
+  // `state.holdWhen(method, url)`: a promise the call waits for before it is served (and recorded), if it returns one.
   const server = createServer((request, response) => {
+    const held = state.holdWhen?.(request.method, new URL(request.url, 'http://localhost'), 'seerr');
+    if (held) return void held.then(() => serve(request, response));
+    return serve(request, response);
+  });
+  function serve(request, response) {
     const url = new URL(request.url, 'http://localhost');
     const actingUser = request.headers['x-api-user'];
     calls.push({ method: request.method, path: `${url.pathname}${url.search}`, pathname: url.pathname, actingUser });
@@ -319,7 +325,7 @@ export async function createFakeSeerr(state) {
     // Titles never come from Seerr: its title answers carry every household's media records and requests.
     violations.push(`${acting} read ${url.pathname}`);
     return send(response, 403, { message: 'canary' });
-  });
+  }
 
   /** Every request Seerr holds, with its requester's Jellyfin ID. */
   function allRequests() {
@@ -703,7 +709,13 @@ export async function createFakeJellyfinForApp(state) {
   const attempts_ = [];
   const logouts = [];
   let down = false;
+  // `state.holdWhen(method, url)`: a promise the call waits for before it is served (and recorded), if it returns one.
   const server = createServer((request, response) => {
+    const held = state.holdWhen?.(request.method, new URL(request.url, 'http://localhost'), 'jellyfin');
+    if (held) return void held.then(() => serve(request, response));
+    return serve(request, response);
+  });
+  function serve(request, response) {
     const url = new URL(request.url, 'http://localhost');
     requests.push({ method: request.method, path: `${url.pathname}${url.search}`, pathname: url.pathname, headers: request.headers });
     if (down) return send(response, 503, { message: 'down' });
@@ -739,9 +751,13 @@ export async function createFakeJellyfinForApp(state) {
         if (state.signInStatus) return send(response, state.signInStatus, { message: 'upstream detail that must never be shown' });
         if (state.signInHangs) return undefined;
         if (!entry || entry[1].Policy.IsDisabled || (state.passwords?.[entry[0]] ?? '') !== body.Pw) return send(response, 401, { message: 'upstream detail that must never be shown' });
-        const minted = `signin-token-${entry[0].slice(0, 4)}-${minted_.length + 1}`;
+        // `state.sameToken`, when set, is the token every sign-in gets (as Jellyfin could hand out one it issued before).
+        const minted = state.sameToken ?? `signin-token-${entry[0].slice(0, 4)}-${minted_.length + 1}`;
         minted_.push({ token: minted, userId: entry[0], header });
-        return send(response, 200, { User: { Id: entry[0], Name: entry[1].Name, Policy: entry[1].Policy }, AccessToken: minted, ServerId: 'server' });
+        const answer = () => send(response, 200, { User: { Id: entry[0], Name: entry[1].Name, Policy: entry[1].Policy }, AccessToken: minted, ServerId: 'server' });
+        // `state.holdSignIn`, when set, holds a granted sign-in's answer (its token already valid here) until the promise
+        // it returns settles, so a test can change things while the sign-in is in flight.
+        return state.holdSignIn ? state.holdSignIn(minted, entry[0]).then(answer) : answer();
       });
     }
     // Jellyfin 10.11 still signs anyone in by ID and password here (obsolete, but routed), never asking about households.
@@ -849,7 +865,7 @@ export async function createFakeJellyfinForApp(state) {
       });
     }
     return send(response, 404, {});
-  });
+  }
   /**
    * Jellyfin 10.11's PlaylistsController on a private playlist, for `callerId`: its items, its update by the body, and
    * reading, changing and removing a share by path. The playlist must be the caller's to see (its owner's or a user's it
@@ -998,9 +1014,28 @@ export async function createFakeJellyfinForApp(state) {
   }
 
   await listen(server);
+  // `state.holdOwn(request)`, when set, may return a promise that holds one of JellyPass's own calls (not a relayed one)
+  // until it settles.
+  const answerRequest = server.listeners('request')[0];
+  server.removeAllListeners('request');
+  server.on('request', (request, response) => {
+    const held = request.headers['x-forwarded-host'] ? undefined : state.holdOwn?.(request);
+    if (held) void held.then(() => answerRequest(request, response));
+    else answerRequest(request, response);
+  });
+  // `state.acceptWebSockets` (set before it starts): an upgrade is answered 101 and kept open (in `webSockets`) until the
+  // test or JellyPass ends it. Without it an upgrade is answered as before.
+  const webSockets = [];
+  if (state.acceptWebSockets) server.on('upgrade', (request, socket) => {
+    webSockets.push({ url: request.url, headers: request.headers, socket });
+    socket.on('error', () => undefined);
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test\r\n\r\n');
+  });
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     requests,
+    /** The WebSockets it accepted (with `state.acceptWebSockets`). */
+    webSockets,
     /** Every sign-in this Jellyfin granted: token, user and the Authorization header it came with. */
     signIns: minted_,
     /** Every sign-in Jellyfin was asked for, granted or not: the name and password it was sent, and the Authorization header. */
@@ -1009,7 +1044,10 @@ export async function createFakeJellyfinForApp(state) {
     logouts,
     state,
     set down(value) { down = value; },
-    close: () => close(server),
+    close: () => {
+      for (const { socket } of webSockets) socket.destroy();
+      return close(server);
+    },
   };
 }
 
@@ -1077,7 +1115,8 @@ function sees(user, item) {
 export async function startApp(t, state = world(), options = {}) {
   const seerr = options.seerr ? { ...options.seerr, close: async () => undefined } : await createFakeSeerr(state);
   const tmdb = await createFakeTmdb(state);
-  const jellyfin = await createFakeJellyfinForApp(state);
+  // `jellyfin`: another app's fake Jellyfin, to restart against the same Jellyfin (it stays that app's to close).
+  const jellyfin = options.jellyfin ?? await createFakeJellyfinForApp(state);
   let server;
   let adminServer;
   // Registered before the state file's directory is made, so it runs before that directory is removed (t.after hooks
@@ -1086,7 +1125,7 @@ export async function startApp(t, state = world(), options = {}) {
   t.after(async () => {
     server?.closeAllConnections();
     adminServer?.closeAllConnections();
-    await Promise.all([server && close(server), adminServer && close(adminServer), seerr.close(), tmdb.close(), jellyfin.close()]);
+    await Promise.all([server && close(server), adminServer && close(adminServer), seerr.close(), tmdb.close(), options.jellyfin ? undefined : jellyfin.close()]);
     // Checked for every test: a request sent before its intent was on disk fails it (see intentOnDisk).
     if (seerr.violations?.includes(UNSAVED_INTENT)) throw new Error(UNSAVED_INTENT);
   });
@@ -1149,10 +1188,15 @@ export async function startApp(t, state = world(), options = {}) {
   const kids = options.kids ? new KidsAdmin({ store, jellyfin: jellyfinClient, ...(typeof options.kids === 'object' ? options.kids : {}) }) : undefined;
   const servers = makeServers(service, { webhook: 'webhook-secret', admin: 'admin-secret' }, undefined, {
     background,
+    // Household sign-in is off for every household unless a test turns it on; cheap scrypt here. `householdLogin: false`
+    // leaves it out, as main had it.
+    ...(options.householdLogin === false ? {} : { householdLogin: { store, scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 }, ...options.householdLogin } }),
     ...(kids ? { kids } : {}),
     ...(options.trustedProxies ? { trustedProxies: options.trustedProxies } : {}),
     ...(options.memberWebhook ? { memberWebhook: true } : {}),
-    householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...options.gateway, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) },
+    ...(options.jellyfinVersion ? { jellyfinVersion: options.jellyfinVersion } : {}),
+    // `householdGateway: false`: HOUSEHOLD_GATEWAY_ENABLED=false, the admin listener alone.
+    ...(options.householdGateway === false ? {} : { householdGateway: { jellyfinUrl: jellyfin.url, domain: 'example.test', hostPrefix: options.hostPrefix ?? 'jelly-', loginFailureDelayMs: options.loginFailureDelayMs ?? 0, ...options.gateway, ...(options.pluginRoutes ? { additionalPluginRoutes: options.pluginRoutes } : {}), ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}), ...(options.signOutTimeoutMs ? { signOutTimeoutMs: options.signOutTimeoutMs } : {}), ...(options.tvAddon ? { tvAddon: options.tvAddon } : {}) } }),
     ...(options.seerrPermissions === false ? {} : { seerrPermissions: new SeerrPermissions({ seerr: admin, users: () => service.listUsers() }) }),
     ...(options.requests === false ? {} : {
       titleHolds: requests,
@@ -1177,8 +1221,10 @@ export async function startApp(t, state = world(), options = {}) {
   });
   server = servers.member;
   adminServer = servers.admin;
-  await Promise.all([listen(server), listen(adminServer)]);
-  const port = server.address().port;
+  t.after(() => servers.householdLogin?.close());
+  await servers.householdLogin?.ready;
+  await Promise.all([server && listen(server), listen(adminServer)]);
+  const port = server?.address().port;
   const adminPort = adminServer.address().port;
   // The admin host's requests reach the admin listener, every other host's the member listener, as behind a proxy that
   // routes the admin site's own name to the admin port.
@@ -1205,6 +1251,8 @@ export async function startApp(t, state = world(), options = {}) {
     background,
     /** Kids mode, with `kids: true`. */
     kids,
+    /** Household sign-in. */
+    householdLogin: servers.householdLogin,
     /** GET `pathname` on `host` as `user` (a Jellyfin ID, or null for no credentials, or a header object). */
     get: (pathname, { host = HOST_A, user = ALICE, headers } = {}) => get(portFor(host), pathname, {
       Host: host,

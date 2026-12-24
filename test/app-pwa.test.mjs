@@ -16,6 +16,7 @@ import { APP_CONTENT_SECURITY_POLICY, APP_PERMISSIONS_POLICY } from '../dist/app
 import { buildApp, contentHash, stampWorker } from '../scripts/build-app.mjs';
 import { ALICE, ANN, BOB, CAROL, HOST_A, HOST_B, OUTSIDER, OWN_MOVIE, T_MOVIE, T_TV, TOKENS, get, otherHouseholdWorlds, post, startApp, world } from './support/household-app.mjs';
 import { assertNoCanaries } from './support/seerr-fixtures.mjs';
+import { turnOn } from './support/household-login.mjs';
 
 const DIST_APP = path.join(import.meta.dirname, '..', 'dist', 'app');
 const PAGE = '/jellypass/app/';
@@ -4511,6 +4512,35 @@ describe('household app page: running against the API', { timeout: 60_000 }, () 
     const other = await openApp(t, app, { signedIn: false, host: HOST_B });
     await other.until(() => other.main().querySelector('ul.profiles'), 'household B\'s picker');
     assert.deepEqual([...other.main().querySelectorAll('.profile-name')].map((name) => name.textContent), ['Bob']);
+  });
+
+  it('on a household that requires household sign-in, shows the profiles at once and then the household page to a device not signed in', async (t) => {
+    const app = await signInApp(t);
+    await turnOn(app);
+    // The status call is held: the profiles (none, on a device not signed in) are shown without it.
+    let answerStatus;
+    const stalled = new Promise((resolve) => { answerStatus = resolve; });
+    const page = await openApp(t, app, { signedIn: false, override: (url) => (url === '/jellypass/household/v1/status' ? stalled : undefined) });
+    await page.until(() => page.main().querySelector('input[name="username"]'), 'the sign-in screen, before the status call is answered');
+    assert.deepEqual(page.requests.map((request) => [request.init.method ?? 'GET', request.url, request.init.credentials]), [
+      ['GET', '/Users/Public', 'same-origin'], ['GET', '/jellypass/household/v1/status', 'same-origin'],
+    ]);
+    answerStatus(await get(app.port, '/jellypass/household/v1/status', { Host: HOST_A }));
+    const link = await page.until(() => page.main().querySelector('a.button'), 'the household page');
+    assert.equal(page.main().querySelector('h1').textContent, 'Sign in to your household');
+    assert.equal(link.getAttribute('href'), '/jellypass/household/?next=%2Fjellypass%2Fapp%2F');
+  });
+
+  it('shows the household page when a sign-in is refused for household sign-in', async (t) => {
+    const app = await signInApp(t);
+    await app.store.setUserPasswordless(ANN, true);
+    // The profile list came from before the switch was turned on: the sign-in is then refused.
+    const page = await openApp(t, app, { signedIn: false });
+    await page.until(() => page.main().querySelector('ul.profiles'), 'the picker');
+    assert.deepEqual(page.requests.map((request) => request.url), ['/Users/Public'], 'the switch is off: no status call');
+    await turnOn(app);
+    click(page, profileButton(page, 'Ann'));
+    await page.until(() => page.main().querySelector('a.button[href^="/jellypass/household/"]'), 'the household page');
   });
 
   it('signs in with a password, stores the session where Jellyfin web keeps its own, and then loads the app', async (t) => {

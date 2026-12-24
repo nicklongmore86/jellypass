@@ -1,6 +1,9 @@
 import { SignInError, type Profile, type SignInApi, type SignInErrorKind } from './api.js';
-import { nameForm, passwordForm, profilePicker, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT, signInUnavailable, type SignInReason } from './render.js';
+import { householdSignIn, nameForm, passwordForm, profilePicker, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT, signInUnavailable, type SignInReason } from './render.js';
 import { signedInUser, storeSignIn } from './session.js';
+
+/** How long the household sign-in status may take before the app stops waiting for it (it never delays the profiles). */
+const HOUSEHOLD_STATUS_TIMEOUT_MS = 3_000;
 
 export interface SignInScreenOptions {
   doc: Document;
@@ -46,6 +49,15 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
   const held = expired ? userKey(signedInUser(options.storage, options.origin) ?? '') : '';
   const reason: SignInReason = !expired ? 'none' : profiles.length && !profiles.some((profile) => userKey(profile.id) === held) ? 'unlisted' : 'expired';
   let submitting = false;
+  let household: { required: boolean; unlocked: boolean } | undefined;
+  let pickerRoot: HTMLElement | undefined;
+
+  /** A household that requires household sign-in, and this device is not signed in to it: its page comes first. */
+  function showHousehold(): void {
+    announce('');
+    show(householdSignIn(doc));
+    options.focusHeading();
+  }
 
   /** Signs in; resolves to the failure to show, or undefined once the app has been told. */
   async function attempt(username: string, password: string): Promise<SignInErrorKind | undefined> {
@@ -60,7 +72,10 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
       options.signedIn();
       return undefined;
     } catch (error) {
-      return error instanceof SignInError ? error.kind : 'unavailable';
+      const kind = error instanceof SignInError ? error.kind : 'unavailable';
+      if (kind !== 'household') return kind;
+      if (options.current()) showHousehold();
+      return undefined;
     } finally {
       submitting = false;
     }
@@ -69,6 +84,7 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
   function showPicker(): void {
     const picker = profilePicker(doc, profiles, {
       reason,
+      householdSignedIn: household?.required === true && household.unlocked,
       onName: () => showName(),
       onChoose: (profile, button) => {
         if (profile.hasPassword) return showPassword(profile);
@@ -86,6 +102,7 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
         });
       },
     });
+    pickerRoot = picker.root;
     show(picker.root);
     options.focusHeading();
   }
@@ -164,6 +181,21 @@ export async function showSignIn(options: SignInScreenOptions, expired: boolean)
 
   if (profiles.length) showPicker();
   else showName(false);
+  // Only where the profile list said the household requires household sign-in (a switch-off household makes no other
+  // call): whether this device is signed in to it, asked after the profiles are shown and given a few seconds at most.
+  // A device not signed in to it lists no one, so the household's sign-in page replaces the screen.
+  if (!api.householdStatus || !api.householdRequired?.()) return;
+  const asking = new AbortController();
+  const timer = setTimeout(() => asking.abort(), HOUSEHOLD_STATUS_TIMEOUT_MS);
+  const stop = () => asking.abort();
+  options.signal.addEventListener('abort', stop, { once: true });
+  household = await api.householdStatus(asking.signal).catch(() => undefined);
+  clearTimeout(timer);
+  options.signal.removeEventListener('abort', stop);
+  if (!household?.required || !options.current() || options.signal.aborted || submitting) return;
+  if (!household.unlocked) showHousehold();
+  // Still on the picker: shown again with its link that signs the device out of the household.
+  else if (pickerRoot?.isConnected) showPicker();
 }
 
 /** A user ID as Jellyfin compares them: with or without hyphens, in any letter case. */

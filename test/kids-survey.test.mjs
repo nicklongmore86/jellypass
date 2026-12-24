@@ -97,7 +97,7 @@ describe('Kids survey and restrictions', () => {
     const file = path.join(await makeTempDir(t, 'kids-old-'), 'grants.json');
     const old = { version: 9, grants: {}, groups: { house: { id: 'house', name: 'House', userIds: [], appEnabled: true, tvAddonEnabled: false } }, catalog: { items: {} }, passwordlessUserIds: [], handledRequestIds: [] };
     await writeFile(file, JSON.stringify(old));
-    const store = new GrantStore(file); await store.load(); assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), old);
+    const store = new GrantStore(file); await store.load(); assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...old, version: 10 });
     assert.equal(store.getKidsRestrictions('house'), null);
     const first = await store.saveKidsRestrictions('house', draft()); assert.equal(first.revision, 1); assert.deepEqual(first.updatedBy, { kind: 'root' });
     await store.upsertGroup({ id: 'house', name: 'Renamed', userIds: [] });
@@ -105,7 +105,7 @@ describe('Kids survey and restrictions', () => {
     const second = await reloaded.saveKidsRestrictions('house', first); assert.equal(second.revision, 2);
     first.libraries.included.push('mutated'); assert.deepEqual(reloaded.getKidsRestrictions('house').libraries.included, ['shows']);
     await reloaded.deleteGroup('house'); assert.equal(JSON.parse(await readFile(file, 'utf8')).kidsRestrictions, undefined);
-    assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 9);
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).version, 10);
   });
 
   it('shares catalog paging for type-specific surveys, requests ratings/genres and never counts Episodes', async t => {

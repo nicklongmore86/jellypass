@@ -164,11 +164,11 @@ export interface GrantState {
   kidsLibraryNotices?: Record<string, import('./kids-policy.js').LibraryNotices>;
   kidsRestrictions?: Record<string, import('./kids-restrictions.js').KidsRestrictions>;
   /**
-   * 9 adds per-household app and TV switches; 8 added householdAddresses and appHiddenTitles. Older builds refuse
-   * schema 9; restore a pre-upgrade state backup to roll back (see the 4.0.0 rollback
-   * notes).
+   * 10 adds householdLogins; 9 added per-household app and TV switches; 8 added householdAddresses and appHiddenTitles.
+   * Older builds refuse a schema they do not know; restore the pre-upgrade state backup to roll back (see
+   * docs/household-access.md, "Household sign-in").
    */
-  version: 9;
+  version: 10;
   grants: Record<string, GrantRecord>;
   groups: Record<string, AccessGroup>;
   catalog: LibraryCatalog;
@@ -260,6 +260,72 @@ export interface GrantState {
    * so it is held for nobody. Names nobody. Additive in 9: an earlier build keeps the field without reading it.
    */
   forgottenWithoutSeerrAt?: string;
+  /**
+   * Household sign-in (see HouseholdLoginState), by household (group) ID. A household without an entry has no household
+   * password and does not require household sign-in (the default). Removed with the household. New in 10.
+   */
+  householdLogins?: Record<string, HouseholdLoginState>;
+}
+
+/**
+ * A household's sign-in (docs/household-access.md, "Household sign-in"): one household password unlocks a device, which
+ * is then remembered as a device session. While `required` is on, the household's addresses accept a Jellyfin token
+ * only if it is recorded under one of these sessions. No secret or token is stored: only hashes.
+ */
+export interface HouseholdLoginState {
+  /** "Require household sign-in". Never on without `password`, and no session exists while it is off. */
+  required: boolean;
+  password?: HouseholdPasswordHash;
+  /** When the password was last set or cleared (ISO 8601). */
+  passwordChangedAt?: string;
+  /**
+   * What the sessions were created under (see loginFingerprint): the household's members, the addresses that route to
+   * it and the Jellyfin it relays to. A mismatch at startup ends every session. Set while there are sessions.
+   */
+  fingerprint?: string;
+  /** Device sessions by a random public ID (32 hex digits) that is not a secret. */
+  sessions: Record<string, HouseholdDeviceSession>;
+}
+
+/** A household password as node:crypto's scrypt derived it, with the parameters it was derived with. */
+export interface HouseholdPasswordHash {
+  algorithm: 'scrypt';
+  N: number;
+  r: number;
+  p: number;
+  keyLength: number;
+  /** base64. */
+  salt: string;
+  /** base64. */
+  hash: string;
+}
+
+/** A device a household password unlocked; its secret (a cookie, or a device header) is known only by its hash. */
+export interface HouseholdDeviceSession {
+  /** SHA-256 of the device secret, hex. */
+  secretHash: string;
+  carrier: 'cookie' | 'device';
+  label: string;
+  /** The household address it unlocked on; it works there only. */
+  origin: string;
+  createdAt: string;
+  /** Last use, saved at most hourly. */
+  lastSeenAt: string;
+  /** Jellyfin tokens issued to it on the household address, by SHA-256 hash (hex). */
+  tokens: Record<string, HouseholdLoginToken>;
+  /**
+   * Set until the unlock that records it is published (see LoginGrant): that attempt's ID (32 hex). It authorizes
+   * nothing, and a file holding it (a restart before the unlock was handed out, or before its record was saved again
+   * after) is loaded without it.
+   */
+  pending?: string;
+}
+
+export interface HouseholdLoginToken {
+  userId: string;
+  at: string;
+  /** As HouseholdDeviceSession.pending, for the sign-in that records the token. */
+  pending?: string;
 }
 
 /**

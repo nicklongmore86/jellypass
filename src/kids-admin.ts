@@ -120,6 +120,16 @@ export class KidsAdmin {
     return kidsScope(memberIds, this.#store.getHouseholdKids(householdId), deviceIds, administrators);
   }
 
+  /**
+   * The scope as it is now, without waiting: the household's Kids mode as stored, with Jellyfin's administrators only if
+   * the last lookup succeeded and may still be reused. Otherwise (it failed, it is stale, or none ever succeeded) a
+   * bound device admits no one (see kidsScope), as scope() decides when the lookup fails; a device bound since the
+   * caller began included. What a protected household sign-in rechecks as its token is published.
+   */
+  public scopeNow(householdId: string, memberIds: readonly string[], deviceIds: readonly string[]): KidsScope {
+    return kidsScope(memberIds, this.#store.getHouseholdKids(householdId), deviceIds, this.#fresh() ? this.#administrators?.ids : undefined);
+  }
+
   /** Whether the last lookup of Jellyfin's administrators (a success or a failure) may still be reused. */
   #fresh(): boolean {
     return this.#administrators !== undefined && this.#now().getTime() < this.#administrators.expires;

@@ -122,6 +122,28 @@ function legacyHouseholdId(key: string, rule: LegacyAddressRule): string | undef
 }
 
 /**
+ * Every origin a Host can select the household by, normalised and sorted: its mapped origin and aliases, and its legacy
+ * address whenever the resolver accepts it (which is wider than HouseholdAddresses.addresses shows: an ID that is no DNS
+ * label of its own can still route behind the prefix). Household sign-in's fingerprint (see loginFingerprint) uses it.
+ */
+export function routedOrigins(householdId: string, entry: HouseholdAddressEntry | undefined, legacy: LegacyAddressRule | undefined): string[] {
+  const origins = new Set<string>();
+  for (const origin of entry ? [entry.origin, ...entry.aliases] : []) {
+    try {
+      origins.add(normalizeOrigin(origin));
+    } catch {
+      // The address map is checked when it is stored and when it is loaded; nothing invalid routes.
+    }
+  }
+  if (legacy) {
+    const rule = { domain: legacy.domain.toLowerCase(), prefix: legacy.prefix.toLowerCase() };
+    const key = `${rule.prefix}${householdId}.${rule.domain}`;
+    if (hostKey(key) === key && legacyHouseholdId(key, rule) === householdId) origins.add(`https://${key}`);
+  }
+  return [...origins].sort();
+}
+
+/**
  * The address map and the legacy rule together. Built from a snapshot of the map; {@link HouseholdAddresses.check}
  * refuses a map that conflicts with itself or with the rule, and the constructor runs it, so an instance always holds a
  * consistent map.
