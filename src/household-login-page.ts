@@ -200,9 +200,9 @@ export const PAGE_SCRIPT = `'use strict';
       if (response.ok) return load('This device is signed out of the household.');
       if (response.status === 401) return load('This device was not signed in to the household.');
       return response.json().catch(function () { return {}; }).then(function (body) {
-        status.textContent = body && body.error === 'sign_out_not_saved'
-          ? 'This device is signed out for now, but JellyPass could not save that, so it may be signed in again after a restart. Tell the server\u2019s administrator.'
-          : 'Signing out did not work just now. Try again shortly.';
+        // Signed out in memory, not saved: the page shows the device's state as it is now, with that said.
+        if (body && body.error === 'sign_out_not_saved') return load('This device is signed out for now, but JellyPass could not save that, so it may be signed in again after a restart. Tell the server\u2019s administrator.');
+        status.textContent = 'Signing out did not work just now. Try again shortly.';
       });
     }, function () {
       status.textContent = 'Signing out did not work just now. Try again shortly.';

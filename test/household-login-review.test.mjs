@@ -286,6 +286,33 @@ describe('review 2: a save that fails while ending sessions', { timeout: 60_000 
   });
 });
 
+describe('review 2: a save that fails, over HTTP', { timeout: 60_000 }, () => {
+  it('tells the device (503 sign_out_not_saved, cookie cleared) and the admin (503 not_saved) while the sign-out is in effect, then saves it', async (t) => {
+    const app = await startApp(t, appWorld(), { app: false, householdLoginOptions: { revokeRetry: { firstMs: 20, maxMs: 40, signOutDelayMs: 0 } } });
+    await turnOn(app);
+    const first = await unlock(app);
+    const second = await unlock(app, { headers: { 'X-Forwarded-For': '192.0.2.77' } });
+    const disk = await breakDisk(app.stateFile);
+    const signOut = await member(app, 'POST', '/jellypass/household/v1/sign-out', { headers: { Cookie: first.cookie, ...SAME_ORIGIN }, body: {} });
+    assert.deepEqual([signOut.status, signOut.json()], [503, { error: 'sign_out_not_saved' }]);
+    assert.match(String(signOut.headers['set-cookie']), /Max-Age=0/, 'the cookie is cleared all the same');
+    const status = await member(app, 'GET', '/jellypass/household/v1/status', { headers: { Cookie: first.cookie } });
+    assert.equal(status.json().unlocked, false, 'signed out now');
+    const all = await adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices');
+    assert.deepEqual([all.status, all.json().code], [503, 'not_saved']);
+    assert.equal((await adminCall(app, 'GET', '/v1/groups/grove/household-login')).json().devices.length, 0, 'every device signed out now');
+    await disk.recover();
+    await until(async () => {
+      try {
+        return Object.keys(JSON.parse(await readFile(app.stateFile, 'utf8')).householdLogins.grove.sessions).length === 0;
+      } catch {
+        return false;
+      }
+    }, 'saved once the disk works again', 10_000);
+    void second;
+  });
+});
+
 describe('review 3: a sign-in raced by a change', { timeout: 60_000 }, () => {
   it('refuses a sign-in whose member was removed while Jellyfin answered it, revoking its token durably', async (t) => {
     let release;
