@@ -285,8 +285,10 @@ export class HouseholdGateway {
   readonly #admissions = new WeakMap<IncomingMessage, Admission>();
   /** What strictToken read of each request to a household that requires sign-in: identity and relay read it alone. */
   readonly #presented = new WeakMap<IncomingMessage, Presented>();
-  /** Tokens whose logout at Jellyfin is under way (see #revoke), by hash: how many logouts of each. */
+  /** Tokens whose logout at Jellyfin is under way (see #revoke and #admit), by hash: how many logouts of each. */
   readonly #loggingOut = new Map<string, number>();
+  /** A profile sign-out's release of its token's logout reservation, until handle() is done with it. */
+  readonly #signingOut = new WeakMap<IncomingMessage, () => void>();
   readonly #webSocketIdleTimeoutMs: number;
   readonly #webSocketUpstreamIdleTimeoutMs: number;
   readonly #debug: boolean;
@@ -327,6 +329,16 @@ export class HouseholdGateway {
    * (HouseholdAddresses.resolve): the household app's links stay on it.
    */
   public async handle(request: IncomingMessage, response: ServerResponse, householdId: string, origin: string): Promise<void> {
+    try {
+      await this.#handle(request, response, householdId, origin);
+    } finally {
+      // A profile sign-out's logout reservation (see #admit), held until it was relayed and answered.
+      this.#signingOut.get(request)?.();
+      this.#signingOut.delete(request);
+    }
+  }
+
+  async #handle(request: IncomingMessage, response: ServerResponse, householdId: string, origin: string): Promise<void> {
     // Before anything else, on every household: a device secret never goes in a URL (see secretInTarget).
     if (secretInTarget(request.url ?? '/')) {
       writeJson(response, 400, { error: 'device_secret_in_url' }, NEVER_STORE);
@@ -888,6 +900,8 @@ export class HouseholdGateway {
     // Ended in memory now, its connections closed; its write is the store's (retried if it fails), and a failed one is
     // answered not_saved once Jellyfin was asked to sign the token out too.
     const signedOut = signingOut ? store.endLoginToken(householdId, hash as string).then(() => true, () => false) : undefined;
+    // From the moment its record ends until Jellyfin was asked to sign it out (see handle), no sign-in records that token.
+    if (signingOut) this.#signingOut.set(request, this.#reserveLogout([hash as string]));
     const admission: Admission = { householdId, protected: true, sessionId, tokenHash: signingOut ? undefined : hash, generation: store.loginGeneration(householdId), ended: false };
     this.#admissions.set(request, admission);
     return { required: true, sessionId, viaToken: session ? undefined : hash, admission, signedOut };
@@ -1534,20 +1548,35 @@ export class HouseholdGateway {
   /**
    * Signs a session out at Jellyfin. Best effort: a failure is only logged. Never a token a record of household sign-in
    * holds, published or pending (Jellyfin may hand one token out twice): a cleanup must not end a sign-in that was let
-   * in or may yet be. While the logout is under way no sign-in records that token (see #commitSignIn), so none is let in
-   * that Jellyfin is about to sign out. The limit: a logout that timed out here may still reach Jellyfin later.
+   * in or may yet be. Nor one whose logout is under way already (a cleanup's, or a client's own sign-out): that one
+   * signs it out. While the logout is under way no sign-in records that token (see #commitSignIn), so none is let in
+   * that Jellyfin is about to sign out. The limits: a logout that timed out here may still reach Jellyfin later, and a
+   * sign-in refused because a logout was under way is not signed out again should that logout fail.
    */
   async #revoke(token: string): Promise<void> {
     const hash = tokenHash(token);
-    if (this.#login?.store.loginTokenHeld(hash)) return;
-    this.#loggingOut.set(hash, (this.#loggingOut.get(hash) ?? 0) + 1);
+    if (this.#login?.store.loginTokenHeld(hash) || this.#loggingOut.has(hash)) return;
+    const release = this.#reserveLogout([hash]);
     try {
       await this.#logout(token);
     } finally {
-      const left = (this.#loggingOut.get(hash) ?? 1) - 1;
-      if (left > 0) this.#loggingOut.set(hash, left);
-      else this.#loggingOut.delete(hash);
+      release();
     }
+  }
+
+  /** Reserves the logout of each of `hashes` (token hashes, see #revoke); the function it returns releases them, once. */
+  #reserveLogout(hashes: string[]): () => void {
+    for (const hash of hashes) this.#loggingOut.set(hash, (this.#loggingOut.get(hash) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const hash of hashes) {
+        const left = (this.#loggingOut.get(hash) ?? 1) - 1;
+        if (left > 0) this.#loggingOut.set(hash, left);
+        else this.#loggingOut.delete(hash);
+      }
+    };
   }
 
   async #logout(token: string): Promise<void> {

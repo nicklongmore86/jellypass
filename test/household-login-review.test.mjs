@@ -10,9 +10,9 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { hashPassword, loginFingerprint, tokenHash } from '../dist/household-login.js';
 import { GrantStore } from '../dist/store.js';
-import { ALICE, ANN, BOB, HOST_A, HOST_B, JELLYFIN_ADMIN, T_MOVIE } from './support/household-app.mjs';
+import { ALICE, ANN, BOB, HOST_A, HOST_B, ITEMS, JELLYFIN_ADMIN, SEERR_IDS, T_MOVIE, T_TV, seerrRequest, world } from './support/household-app.mjs';
 import {
-  OTHER_PASSWORD, PASSWORD, SAME_ORIGIN, adminCall, appWorld, controlWrites, holdSignIns, member, mediaBrowser, openSocket,
+  OTHER_PASSWORD, PASSWORD, PASSWORDS, SAME_ORIGIN, adminCall, appWorld, controlWrites, holdSignIns, member, mediaBrowser, openSocket,
   refused, savedPublished, setPassword, signIn, startApp, streaming, tokenHeader, turnOn, unlock, unlockDevice, until,
 } from './support/household-login.mjs';
 import { makeTempDir } from './support/temp-dir.mjs';
@@ -34,8 +34,8 @@ function raw(app, method, target, lines = [], host = HOST_A, body = '') {
 }
 
 /** A protected grove with Alice signed in on an unlocked browser. */
-async function signedIn(t, options = {}) {
-  const app = await startApp(t, appWorld(), { app: false, ...options });
+async function signedIn(t, { state = appWorld(), ...options } = {}) {
+  const app = await startApp(t, state, { app: false, ...options });
   await turnOn(app);
   const { cookie } = await unlock(app);
   const { token } = await signIn(app, 'Alice', 'alice-pass', { headers: { Cookie: cookie } });
@@ -205,22 +205,23 @@ describe('review: Kids scope at a protected sign-in\'s commit (item 2a)', { time
   });
 });
 
-describe('review: each pending record is its own attempt (item 3 and pending records on disk)', { timeout: 60_000 }, () => {
-  async function protectedStore(t) {
-    const file = path.join(await makeTempDir(t, 'login-attempts-'), 'grants.json');
-    const store = new GrantStore(file);
-    await store.load();
-    t.after(() => store.close());
-    await store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN] });
-    await store.upsertGroup({ id: 'mill', name: 'Mill', userIds: [BOB] });
-    await store.configureLogin({ routes: true, backend: 'http://jellyfin.example.test', onEnded: () => undefined });
-    const password = await hashPassword(PASSWORD, CHEAP);
-    await store.setLoginPassword('mill', password, store.loginGeneration('mill'));
-    await store.setLoginRequired('mill', true);
-    const session = (secretHash) => ({ householdId: 'mill', origin: 'https://jelly-mill.example.test', generation: store.loginGeneration('mill'), passwordHash: password.hash, carrier: 'cookie', label: 'Browser', secretHash });
-    return { file, store, session };
-  }
+/** A store with grove and a protected mill, and the input of an unlock of mill's browser with `secretHash`. */
+async function protectedStore(t) {
+  const file = path.join(await makeTempDir(t, 'login-attempts-'), 'grants.json');
+  const store = new GrantStore(file);
+  await store.load();
+  t.after(() => store.close());
+  await store.upsertGroup({ id: 'grove', name: 'Grove', userIds: [ALICE, ANN] });
+  await store.upsertGroup({ id: 'mill', name: 'Mill', userIds: [BOB] });
+  await store.configureLogin({ routes: true, backend: 'http://jellyfin.example.test', onEnded: () => undefined });
+  const password = await hashPassword(PASSWORD, CHEAP);
+  await store.setLoginPassword('mill', password, store.loginGeneration('mill'));
+  await store.setLoginRequired('mill', true);
+  const session = (secretHash) => ({ householdId: 'mill', origin: 'https://jelly-mill.example.test', generation: store.loginGeneration('mill'), passwordHash: password.hash, carrier: 'cookie', label: 'Browser', secretHash });
+  return { file, store, session };
+}
 
+describe('review: each pending record is its own attempt (item 3 and pending records on disk)', { timeout: 60_000 }, () => {
   it('forgetting a person in another household, which rebuilds the state, keeps a pending unlock', async (t) => {
     const { file, store, session } = await protectedStore(t);
     const writes = controlWrites(t, file);
@@ -568,6 +569,22 @@ function tokenRecords(store, hash, householdId = 'grove') {
  * Waits until the call answered or the write `writes.holdIf` picks is held, whichever comes first: 'answered' or 'held'.
  * Never rejects for the one that did not come.
  */
+/** A store loaded from a copy of `file` as it is now: what a restart would find. */
+async function reloadedFrom(t, file) {
+  const copy = `${file}.restart-${process.hrtime.bigint()}.json`;
+  await writeFile(copy, await readFile(file, 'utf8'));
+  const store = new GrantStore(copy);
+  await store.load();
+  t.after(() => store.close());
+  return store;
+}
+
+/** The household sign-in records `file` holds now, pending ones included, read as a store's householdLogin answers them. */
+async function onDisk(file) {
+  const logins = JSON.parse(await readFile(file, 'utf8')).householdLogins ?? {};
+  return { householdLogin: (householdId) => logins[householdId] };
+}
+
 const within = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve('timed out'), ms))]);
 
 async function answeredOrHeld(call, writes, what) {
@@ -607,9 +624,33 @@ describe('review 2: a sign-in record is unusable until saved, and rechecked as i
           assert.equal(index, 2);
           const result = await within(signing, 10_000);
           assert.equal(result.answer?.status, 200, `answered while the write is held: ${result.answer?.text ?? result}`);
-          writes.holdIf = undefined;
-          writes.release();
-          await until(async () => (await readFile(app.stateFile, 'utf8')).includes(newHash), 'the saved record');
+          // Write 2 is the published record's own save, still held: the ending, or the failure, comes now, behind it.
+          if (ending === 'device') {
+            const ended = adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices');
+            await until(() => Object.keys(store.householdLogin('grove').sessions).length === 0, 'the devices to end in memory');
+            writes.holdIf = undefined;
+            writes.release();
+            assert.equal((await ended).status, 200);
+            assert.deepEqual((await reloadedFrom(t, app.stateFile)).householdLogin('grove').sessions, {}, 'no device after a restart');
+          } else if (ending === 'parent bearer') {
+            const out = member(app, 'POST', '/Sessions/Logout', { headers: tokenHeader(token) });
+            await until(() => tokenRecords(store, tokenHash(token)).length === 0, 'Alice\'s token to end in memory');
+            writes.holdIf = undefined;
+            writes.release();
+            await out;
+            await until(async () => !(await readFile(app.stateFile, 'utf8')).includes(tokenHash(token)), 'Alice\'s token to leave the state file', 10_000);
+            // Ann's token was handed out on its proof before Alice signed out, so it stays; Alice's does not.
+            const reloaded = await reloadedFrom(t, app.stateFile);
+            assert.deepEqual(tokenRecords(reloaded, newHash).map((record) => record.pending), [undefined], 'Ann\'s token after a restart');
+            assert.deepEqual(tokenRecords(reloaded, tokenHash(token)), [], 'Alice\'s token after a restart');
+          } else {
+            // Its only save fails, and nothing else is asked of the server: the retry saves it, so a restart keeps it.
+            writes.failHeld = true;
+            writes.holdIf = undefined;
+            writes.release();
+            await until(async () => tokenRecords(await onDisk(app.stateFile), newHash).some((record) => record.pending === undefined), 'the retry to save the published token', 10_000);
+            assert.deepEqual(tokenRecords(await reloadedFrom(t, app.stateFile), newHash).map((record) => record.pending), [undefined], 'Ann\'s token after a restart');
+          }
           return;
         }
         // Held: the token Jellyfin issued is not let in, by any carrier.
@@ -657,8 +698,21 @@ describe('review 2: a sign-in record is unusable until saved, and rechecked as i
           assert.equal(index, 2);
           const result = await within(unlocking, 10_000);
           assert.equal(result.answer?.status, 201, `answered while the write is held: ${result.answer?.text ?? result}`);
-          writes.holdIf = undefined;
-          writes.release();
+          if (ending === 'device') {
+            const ended = adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices');
+            await until(() => Object.keys(store.householdLogin('grove').sessions).length === 0, 'the devices to end in memory');
+            writes.holdIf = undefined;
+            writes.release();
+            assert.equal((await ended).status, 200);
+            assert.deepEqual((await reloadedFrom(t, app.stateFile)).householdLogin('grove').sessions, {}, 'no device after a restart');
+          } else {
+            writes.failHeld = true;
+            writes.holdIf = undefined;
+            writes.release();
+            const published = async () => Object.values((await onDisk(app.stateFile)).householdLogin('grove').sessions);
+            await until(async () => (await published()).some((session) => session.pending === undefined), 'the retry to save the published session', 10_000);
+            assert.deepEqual(Object.values((await reloadedFrom(t, app.stateFile)).householdLogin('grove').sessions).map((session) => session.secretHash), [record.secretHash], 'the device after a restart');
+          }
           return;
         }
         assert.ok(record, 'the session is recorded');
@@ -847,7 +901,9 @@ describe('review 2: app work that crosses an ending (finding 3)', { timeout: 60_
 
 describe('review 2: credentials, identical copies and unrelated parameters (finding 4)', { timeout: 60_000 }, () => {
   it('identical copies pass and Jellyfin is sent one; differing copies are refused; unrelated parameters are ignored', async (t) => {
-    const { app, token } = await signedIn(t);
+    const state = appWorld();
+    state.acceptWebSockets = true;
+    const { app, token } = await signedIn(t, { state });
     const web = `Authorization: ${mediaBrowser({ Client: 'Jellyfin Web', Device: 'Firefox', DeviceId: 'browser-device-1', Version: '10.11.0', Token: token })}`;
     const relayed = async (what, target, lines) => {
       const before = app.jellyfin.requests.length;
@@ -877,7 +933,8 @@ describe('review 2: credentials, identical copies and unrelated parameters (find
       assert.deepEqual([answer.status, answer.body], expected, what);
     }
     const twice = await openSocket(app, '/socket', { Authorization: [tokenHeader(token).Authorization, tokenHeader(token).Authorization] });
-    assert.doesNotMatch(twice.answer, /^HTTP\/1\.1 401 /);
+    assert.match(twice.answer, /^HTTP\/1\.1 101 /, 'the upgrade is relayed');
+    twice.socket.destroy();
   });
 });
 
@@ -919,5 +976,221 @@ describe('review 2: a token\'s logout spares a pending sign-in, and none is reco
     assert.equal(answer.status, 401, answer.text);
     assert.deepEqual(tokenRecords(store, tokenHash(SAME)), []);
     releaseLogout();
+  });
+});
+
+// Review round 3 (of 2342aae): each test failed before its fix, unless it says it guards a fix's shape.
+
+describe('review 3: a published grant whose save failed is saved by the retry, or at shutdown (finding 1)', { timeout: 60_000 }, () => {
+  const ORIGIN = 'https://jelly-mill.example.test';
+
+  it('the follow-up save fails once and nothing else is asked: the retry saves it, and a restart keeps it', async (t) => {
+    const { file, store, session } = await protectedStore(t);
+    const added = await store.addLoginSession(session('7'.repeat(64)));
+    const writes = controlWrites(t, file);
+    writes.mode = 'fail';
+    assert.equal(added.publish(), true);
+    await until(() => writes.writes === 1, 'the follow-up save to fail');
+    writes.mode = 'pass';
+    await until(async () => Object.values((await onDisk(file)).householdLogin('mill').sessions).some((entry) => entry.pending === undefined), 'the retry', 10_000);
+    assert.ok((await reloadedFrom(t, file)).householdLogin('mill').sessions[added.id], 'kept after a restart');
+    assert.ok(store.loginSession('mill', ORIGIN, '7'.repeat(64)));
+  });
+
+  it('an orderly shutdown before that retry saves it', async (t) => {
+    const { file, store, session } = await protectedStore(t);
+    const added = await store.addLoginSession(session('6'.repeat(64)));
+    const writes = controlWrites(t, file);
+    writes.mode = 'fail';
+    assert.equal(added.publish(), true);
+    await until(() => writes.writes === 1, 'the follow-up save to fail');
+    writes.mode = 'pass';
+    await store.close();
+    assert.equal(writes.writes, 2, 'one more write, at close');
+    assert.ok((await reloadedFrom(t, file)).householdLogin('mill').sessions[added.id], 'kept after a restart');
+  });
+});
+
+describe('review 3: app work is checked at each send and mutation, not only before a wait (finding 2)', { timeout: 60_000 }, () => {
+  const GET_MOVIE = `${APP}/movie/${T_MOVIE}/get`;
+  const GET_TV = `${APP}/tv/${T_TV}/get`;
+  // Held by mill only: grove's members cannot see them.
+  const movieItem = { Id: ITEMS.tMovie, Name: 'Synthetic Movie One', Type: 'Movie', ProviderIds: { Tmdb: String(T_MOVIE) }, Tags: ['jellypass-held-elsewhere'], library: 'shared' };
+  const seriesItem = { Id: ITEMS.tSeries, Name: 'Synthetic Series Two', Type: 'Series', ProviderIds: { Tmdb: String(T_TV) }, Tags: ['jellypass-held-elsewhere'], library: 'shared' };
+  const episode = (season) => ({ Id: `4444000044440000444400004444000${season}`, SeriesId: ITEMS.tSeries, ParentIndexNumber: season });
+  const bobs = (id, type, status, seasons) => Object.assign(seerrRequest({ type, tmdbId: type === 'movie' ? T_MOVIE : T_TV, status, seasons }), {
+    id, createdAt: new Date().toISOString(), requestedBy: { id: SEERR_IDS[BOB] },
+  });
+  const grant = (itemId, mediaType, requestId) => ({ request: { itemId, mediaType, requestId, userId: BOB, groupIds: ['mill'] } });
+  const worldWith = (options) => world({ passwords: PASSWORDS, ...options });
+  const endDevices = async (app) => assert.equal((await adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices')).status, 200);
+
+  /** A protected grove in `state` with Alice signed in on an unlocked browser, and the household app on. */
+  async function signedInWith(t, state) {
+    const app = await startApp(t, state, { app: true });
+    await turnOn(app);
+    const { cookie } = await unlock(app);
+    const { token } = await signIn(app, 'Alice', 'alice-pass', { headers: { Cookie: cookie } });
+    assert.ok(token);
+    return { app, token };
+  }
+
+  /** Alice asks for the movie: a pending Seerr request of hers, which she may cancel. Resolves with its entry's ID. */
+  async function requested(app, token) {
+    assert.equal((await member(app, 'POST', GET_MOVIE, { headers: tokenHeader(token), body: {} })).status, 202);
+    await app.background.settled();
+    const listed = await member(app, 'GET', `${APP}/requests`, { headers: tokenHeader(token) });
+    const [entry] = listed.json().results;
+    assert.equal(entry?.cancellable, true, listed.text);
+    return entry.id;
+  }
+
+  /** A gate to hold something on, and its release. */
+  function gate() {
+    let release;
+    const promise = new Promise((resolve) => { release = resolve; });
+    return { promise, release };
+  }
+
+  it('a cancel waiting in the grant queue when its device ends writes no withdrawal', async (t) => {
+    const { app, token } = await signedInWith(t, worldWith({}));
+    const id = await requested(app, token);
+    const serialized = app.service.serialized.bind(app.service);
+    const queue = gate();
+    const occupied = serialized(() => queue.promise);
+    let queued = 0;
+    app.service.serialized = (work) => { queued += 1; return serialized(work); };
+    assert.equal((await member(app, 'POST', `${APP}/requests/${id}/cancel`, { headers: tokenHeader(token), body: {} })).status, 202);
+    await until(() => queued === 1, 'the cancel to wait in the grant queue');
+    await endDevices(app);
+    queue.release();
+    await occupied;
+    await app.background.settled();
+    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.status, record.withdrawn ?? false]), [['pending', false]]);
+    assert.deepEqual(app.store.listAppWithdrawals(), []);
+    assert.deepEqual(app.seerr.deletes, []);
+  });
+
+  it('a join waiting in the grant queue when its device ends joins nothing', async (t) => {
+    const { app, token } = await signedInWith(t, worldWith({ items: [movieItem], grants: [grant(ITEMS.tMovie, 'movie', '7300501')], requests: { [SEERR_IDS[BOB]]: [bobs(7300501, 'movie', 5)] } }));
+    const serialized = app.service.serialized.bind(app.service);
+    const queue = gate();
+    const occupied = serialized(() => queue.promise);
+    const joinHousehold = app.service.joinHousehold.bind(app.service);
+    let joining = 0;
+    app.service.joinHousehold = (...args) => { joining += 1; return joinHousehold(...args); };
+    assert.equal((await member(app, 'POST', GET_MOVIE, { headers: tokenHeader(token), body: {} })).status, 202);
+    await until(() => joining === 1, 'the join to wait in the grant queue');
+    await endDevices(app);
+    queue.release();
+    await occupied;
+    await app.background.settled();
+    assert.deepEqual(app.store.get(ITEMS.tMovie).groupIds, ['mill']);
+    assert.deepEqual(app.store.listAppRequests(), []);
+  });
+
+  it('a cancel whose device ends while Seerr confirms the account sends no DELETE', async (t) => {
+    const { app, token } = await signedInWith(t, worldWith({}));
+    const id = await requested(app, token);
+    const confirming = gate();
+    let stateRead = false;
+    let held = 0;
+    app.seerr.state.holdWhen = (method, url, server) => {
+      if (server !== 'seerr' || method !== 'GET') return undefined;
+      if (/^\/api\/v1\/request\/[0-9]+$/.test(url.pathname)) stateRead = true;
+      else if (stateRead && /^\/api\/v1\/user\/[0-9]+$/.test(url.pathname)) {
+        held += 1;
+        return confirming.promise;
+      }
+      return undefined;
+    };
+    assert.equal((await member(app, 'POST', `${APP}/requests/${id}/cancel`, { headers: tokenHeader(token), body: {} })).status, 202);
+    await until(() => held === 1, 'the account confirmation before the DELETE');
+    await endDevices(app);
+    app.seerr.state.holdWhen = undefined;
+    confirming.release();
+    await app.background.settled();
+    assert.deepEqual(app.seerr.deletes, []);
+    assert.equal(Object.values(app.seerr.state.requests).flat().length, 1, 'the request stays in Seerr');
+  });
+
+  it('a series whose device ends while Jellyfin\'s items are read starts no season read', async (t) => {
+    const { app, token } = await signedInWith(t, worldWith({ items: [seriesItem], episodes: [episode(1)], grants: [grant(ITEMS.tSeries, 'tv', '7300502')] }));
+    const items = gate();
+    let held = 0;
+    let before;
+    app.jellyfin.state.holdWhen = (method, url, server) => {
+      if (server !== 'jellyfin' || url.pathname !== '/Items' || url.searchParams.get('HasTmdbId') !== 'true' || held > 0) return undefined;
+      held += 1;
+      before = app.jellyfin.requests.length;
+      return items.promise;
+    };
+    assert.equal((await member(app, 'POST', GET_TV, { headers: tokenHeader(token), body: { seasons: [1] } })).status, 202);
+    await until(() => held === 1, 'the items read');
+    await endDevices(app);
+    items.release();
+    await app.background.settled();
+    assert.deepEqual(app.jellyfin.requests.slice(before).filter((request) => request.pathname.startsWith('/Shows/')).map((request) => request.pathname), []);
+    assert.deepEqual(app.store.get(ITEMS.tSeries).groupIds, ['mill']);
+    assert.deepEqual(app.store.listAppRequests(), []);
+  });
+
+  it('an interest decided after its device ended is not recorded (guards the check at the write)', async (t) => {
+    const { app, token } = await signedInWith(t, worldWith({ requests: { [SEERR_IDS[BOB]]: [bobs(7300601, 'movie', 2)] } }));
+    const items = gate();
+    let held = 0;
+    app.jellyfin.state.holdWhen = (method, url, server) => {
+      if (server !== 'jellyfin' || url.pathname !== '/Items' || url.searchParams.get('HasTmdbId') !== 'true' || held > 0) return undefined;
+      held += 1;
+      return items.promise;
+    };
+    assert.equal((await member(app, 'POST', GET_MOVIE, { headers: tokenHeader(token), body: {} })).status, 202);
+    await until(() => held === 1, 'the items read');
+    await endDevices(app);
+    items.release();
+    await app.background.settled();
+    assert.deepEqual(app.store.listAppRequests(), []);
+  });
+
+  it('shutdown beginning after a join still records the call\'s interests, as on main', async (t) => {
+    const app = await startApp(t, worldWith({
+      items: [seriesItem],
+      episodes: [episode(1)],
+      grants: [grant(ITEMS.tSeries, 'tv', '7300502')],
+      requests: { [SEERR_IDS[BOB]]: [bobs(7300602, 'tv', 2, [2])] },
+    }), { app: true });
+    const { token } = await signIn(app, 'Alice', 'alice-pass');
+    const joinHousehold = app.service.joinHousehold.bind(app.service);
+    app.service.joinHousehold = async (...args) => {
+      const joined = await joinHousehold(...args);
+      void app.background.stop();
+      return joined;
+    };
+    assert.equal((await member(app, 'POST', GET_TV, { headers: tokenHeader(token), body: { seasons: [1, 2] } })).status, 202);
+    await until(() => app.store.listAppRequests().length > 0, 'the call\'s records');
+    await app.background.stop();
+    assert.deepEqual(app.store.listAppRequests().map(([, record]) => [record.branch, record.seasons]).sort(), [['interest', [2]], ['join', [1]]]);
+  });
+});
+
+describe('review 3: an explicit sign-out holds its token\'s logout reservation', { timeout: 60_000 }, () => {
+  it('a sign-in Jellyfin hands the token being signed out is refused, and that token is signed out once', async (t) => {
+    const { app, cookie, token } = await signedIn(t);
+    const store = app.householdLogin.store;
+    let release;
+    let logouts = 0;
+    app.jellyfin.state.holdLogout = () => { logouts += 1; return new Promise((resolve) => { release = resolve; }); };
+    const out = member(app, 'POST', '/Sessions/Logout', { headers: tokenHeader(token) });
+    await until(() => logouts === 1, 'the sign-out to reach Jellyfin');
+    // Jellyfin hands Ann the same token while it signs it out.
+    app.jellyfin.state.sameToken = token;
+    const { answer } = await signIn(app, 'Ann', '', { headers: { Cookie: cookie } });
+    assert.equal(answer.status, 401, answer.text);
+    assert.deepEqual(tokenRecords(store, tokenHash(token)), []);
+    app.jellyfin.state.holdLogout = undefined;
+    release();
+    await out;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(logouts, 1, 'no second logout of that token');
   });
 });

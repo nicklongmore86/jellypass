@@ -10,6 +10,7 @@ import {
   type RequestsDto,
 } from './household-requests.js';
 import { AttemptCounter } from './rate-limit.js';
+import type { Going } from './upstream-error.js';
 import {
   normalizeJellyfinUserId,
   SeerrError,
@@ -1789,11 +1790,12 @@ function imageUrl(base: string, value: unknown): string | null {
 /**
  * The titles on Seerr's blocklist, as `mediaType:tmdbId` keys, paged through with the admin key. Only each entry's
  * `mediaType` and `tmdbId` are read. The blocklist is kept by administrators and is the same for every household.
+ * `going` runs before each page (see Going).
  */
-export async function readBlocklist(seerr: Pick<SeerrClient, 'blocklist'>): Promise<Set<string>> {
+export async function readBlocklist(seerr: Pick<SeerrClient, 'blocklist'>, going?: Going): Promise<Set<string>> {
   const keys = new Set<string>();
   for (let page = 0; page < MAX_BLOCKLIST_PAGES; page += 1) {
-    const results = field(await seerr.blocklist(BLOCKLIST_PAGE, page * BLOCKLIST_PAGE), 'results');
+    const results = field(await seerr.blocklist(BLOCKLIST_PAGE, page * BLOCKLIST_PAGE, going), 'results');
     const entries = Array.isArray(results) ? results : [];
     for (const entry of entries) {
       const type = field(entry, 'mediaType');

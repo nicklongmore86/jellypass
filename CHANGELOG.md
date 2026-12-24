@@ -39,7 +39,10 @@ listed at the top of the release notes.
   one, are refused, while identical copies pass and Jellyfin is sent one.
   Household app work started for a device or profile that is then signed out
   (or, with the switch off, when the switch is turned on) starts nothing more
-  in Jellyfin or Seerr; a Seerr request already sent is still recorded.
+  in Jellyfin or Seerr and changes nothing more, checked at each call and
+  each queued change; a Seerr request already sent is still recorded. A
+  device or profile handed its sign-in is kept across an orderly restart even
+  if saving it failed at first (the save is retried).
 
 ### Changed
 

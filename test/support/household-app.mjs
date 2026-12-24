@@ -276,7 +276,13 @@ export async function createFakeSeerr(state) {
   const adminBodies = [];
   let onRequest;
   let nextRequestId = 7350001;
+  // `state.holdWhen(method, url)`: a promise the call waits for before it is served (and recorded), if it returns one.
   const server = createServer((request, response) => {
+    const held = state.holdWhen?.(request.method, new URL(request.url, 'http://localhost'), 'seerr');
+    if (held) return void held.then(() => serve(request, response));
+    return serve(request, response);
+  });
+  function serve(request, response) {
     const url = new URL(request.url, 'http://localhost');
     const actingUser = request.headers['x-api-user'];
     calls.push({ method: request.method, path: `${url.pathname}${url.search}`, pathname: url.pathname, actingUser });
@@ -319,7 +325,7 @@ export async function createFakeSeerr(state) {
     // Titles never come from Seerr: its title answers carry every household's media records and requests.
     violations.push(`${acting} read ${url.pathname}`);
     return send(response, 403, { message: 'canary' });
-  });
+  }
 
   /** Every request Seerr holds, with its requester's Jellyfin ID. */
   function allRequests() {
@@ -703,7 +709,13 @@ export async function createFakeJellyfinForApp(state) {
   const attempts_ = [];
   const logouts = [];
   let down = false;
+  // `state.holdWhen(method, url)`: a promise the call waits for before it is served (and recorded), if it returns one.
   const server = createServer((request, response) => {
+    const held = state.holdWhen?.(request.method, new URL(request.url, 'http://localhost'), 'jellyfin');
+    if (held) return void held.then(() => serve(request, response));
+    return serve(request, response);
+  });
+  function serve(request, response) {
     const url = new URL(request.url, 'http://localhost');
     requests.push({ method: request.method, path: `${url.pathname}${url.search}`, pathname: url.pathname, headers: request.headers });
     if (down) return send(response, 503, { message: 'down' });
@@ -853,7 +865,7 @@ export async function createFakeJellyfinForApp(state) {
       });
     }
     return send(response, 404, {});
-  });
+  }
   /**
    * Jellyfin 10.11's PlaylistsController on a private playlist, for `callerId`: its items, its update by the body, and
    * reading, changing and removing a share by path. The playlist must be the caller's to see (its owner's or a user's it

@@ -115,8 +115,12 @@ export class GrantStore {
   readonly #switchedOn = new Map<string, number>();
   /** The ending being collected by the transaction in progress (see #loginTransaction). */
   #ending: (LoginEnding & { bumped: Set<string> }) | undefined;
-  /** Endings made, and the latest of them a completed write contained: anything after it is retried until saved. */
-  #endingSerial = 0;
+  /**
+   * Changes that must reach the file even if nothing else is saved after them: endings, and grants already handed out
+   * (see LoginGrant). Each takes the next serial; #savedSerial is the latest a completed write contained, and anything
+   * after it is retried until saved (#scheduleRetry), and written once more at close().
+   */
+  #mustSaveSerial = 0;
   #savedSerial = 0;
   #retry: NodeJS.Timeout | undefined;
   #retryMs = 0;
@@ -1768,7 +1772,7 @@ export class GrantStore {
       this.#expireSessions();
     });
     if (!ended) return;
-    for (const householdId of mismatched) this.#unavailable.set(householdId, this.#endingSerial);
+    for (const householdId of mismatched) this.#unavailable.set(householdId, this.#mustSaveSerial);
     await this.#save().catch(() => undefined);
   }
 
@@ -2012,7 +2016,9 @@ export class GrantStore {
           return false;
         }
         delete current.pending;
-        // Until this write succeeds (or the store's retry does), the file still marks it: a restart drops it then.
+        // Handed out from here on: saved like an ending, retried until a write contains it and written at close(). Until
+        // then the file still marks it, so a crash (not an orderly stop) before that drops it.
+        this.#mustSaveSerial += 1;
         this.#save().catch(() => undefined);
         return true;
       },
@@ -2065,7 +2071,7 @@ export class GrantStore {
     for (const householdId of ending.switchedOn) this.#switchedOn.set(householdId, (this.#switchedOn.get(householdId) ?? 0) + 1);
     const ended = ending.households.size + ending.sessions.size + ending.tokens.size > 0;
     if (!ended) return { result, ended };
-    this.#endingSerial += 1;
+    this.#mustSaveSerial += 1;
     try {
       this.#onLoginEnded(ending);
     } catch (error) {
@@ -2200,9 +2206,12 @@ export class GrantStore {
     }
   }
 
-  /** After a failed write that left an ending unsaved: one coalesced retry of the latest state, backing off to a minute. */
+  /**
+   * After a failed write that left an ending or a handed-out grant unsaved (see #mustSaveSerial): one coalesced retry of
+   * the latest state, backing off to a minute.
+   */
   #scheduleRetry(): void {
-    if (this.#closed || this.#retry || this.#savedSerial >= this.#endingSerial) return;
+    if (this.#closed || this.#retry || this.#savedSerial >= this.#mustSaveSerial) return;
     this.#retryMs = Math.min(60_000, this.#retryMs ? this.#retryMs * 2 : 1_000);
     this.#retry = setTimeout(() => {
       this.#retry = undefined;
@@ -2235,11 +2244,15 @@ export class GrantStore {
 
   /**
    * Refuses further changes, then waits for the write in flight and any queued behind it, so the state file is complete
-   * when the process exits. Rejects if the last write failed: the file on disk is then missing changes.
+   * when the process exits; if an ending or a handed-out grant is still unsaved then (its write failed, its retry not
+   * run yet), writes once more. Rejects if the last write failed: the file on disk is then missing changes.
    */
   public async close(): Promise<void> {
     this.#closed = true;
     clearTimeout(this.#retry);
+    this.#retry = undefined;
+    await this.#writing.catch(() => undefined);
+    if (this.#savedSerial < this.#mustSaveSerial) this.#writing = this.#write();
     await this.#writing;
   }
 
@@ -2248,7 +2261,7 @@ export class GrantStore {
     const temporary = `${this.#file}.${randomUUID()}.tmp`;
     // The intents this write holds, taken with the state it serializes; so are the endings and pending sign-in records.
     const intents = Object.keys(this.#state.appRequestIntents ?? {});
-    const serial = this.#endingSerial;
+    const serial = this.#mustSaveSerial;
     const pending = pendingAttempts(this.#state);
     try {
       await mkdir(path.dirname(this.#file), { recursive: true });

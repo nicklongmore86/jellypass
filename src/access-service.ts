@@ -1275,19 +1275,25 @@ export class AccessService {
    * of the caller sticks, manual-only grants and items without a grant are left alone) and applies each join. Resolves
    * `joined` when a grant changed, `already` when the household was already on one, `ungranted` when none of the items
    * has a grant at all, and `refused` otherwise. It runs in the background, its result must never reach the caller's answer, failures are logged and
-   * reported as `error`, and an aborted `signal` (shutdown) stops it before its next step (`cancelled`).
+   * reported as `error`, and an aborted `signal` (shutdown) stops it before its next step (`cancelled`). With `alive`
+   * (the household app's request: see HouseholdAppRequest.alive), nothing is joined once it is false: it is checked as
+   * the join is asked for, first thing in the write queue and before each item's join; a join already stored is
+   * applied all the same.
    */
   public async joinHousehold(
     input: { itemIds: string[]; userId: string; householdId: string; householdEpoch?: number; recordId?: string },
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; alive?: (() => boolean) | undefined } = {},
   ): Promise<HouseholdJoinResult> {
     const { signal } = options;
+    const live = () => options.alive?.() !== false;
     // Once stored, a join is reported as such even if applying it is cut short: it is applied after restart.
     let stored: 'joined' | 'already' | 'refused' | 'ungranted' | undefined;
     try {
       throwIfAborted(signal);
+      if (!live()) return 'cancelled';
       return await this.#exclusive(async () => {
         throwIfAborted(signal);
+        if (!live()) return 'cancelled';
         // A household deleted (or deleted and created again) since the call began joins nothing.
         if (input.householdEpoch !== undefined && this.#store.householdEpoch(input.householdId) !== input.householdEpoch) {
           stored = 'refused';
@@ -1299,7 +1305,7 @@ export class AccessService {
           stored = 'refused';
           return stored;
         }
-        const { result, joined } = await this.#joinHouseholdNow(input.itemIds, input.userId, input.householdId);
+        const { result, joined } = await this.#joinHouseholdNow(input.itemIds, input.userId, input.householdId, live);
         stored = result;
         for (const grant of joined) {
           throwIfAborted(signal);
@@ -1328,8 +1334,8 @@ export class AccessService {
     }
   }
 
-  /** The joins of joinHousehold, stored but not yet applied; in the write queue. */
-  async #joinHouseholdNow(itemIds: string[], userId: string, householdId: string): Promise<{
+  /** The joins of joinHousehold, stored but not yet applied; in the write queue. Stops before an item once `live` is false. */
+  async #joinHouseholdNow(itemIds: string[], userId: string, householdId: string, live: () => boolean = () => true): Promise<{
     result: 'joined' | 'already' | 'refused' | 'ungranted';
     joined: GrantRecord[];
   }> {
@@ -1339,6 +1345,7 @@ export class AccessService {
     let result: 'joined' | 'already' | 'refused' | 'ungranted' = 'refused';
     const joined: GrantRecord[] = [];
     for (const itemId of itemIds) {
+      if (!live()) break;
       const change = await this.#store.joinGrant({ itemId, userId, groupIds: [groupId] });
       if (change) {
         joined.push(change.current);

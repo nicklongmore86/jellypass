@@ -1133,11 +1133,12 @@ created, for example). Every change that signs devices out of household sign-in,
 a profile's own sign-out included, still takes effect at once and is answered
 `503` with `code: "not_saved"`; JellyPass keeps retrying the write, from 1
 second up to once a minute, and logs each failure. An unlock or profile sign-in
-whose write fails is refused (`503`, `not_saved`) and keeps nothing. A session
-or token the file holds marked as not yet decided is dropped when the file is
-loaded: one JellyPass stopped before handing out, or one handed out just before
-it stopped, ahead of the write that removes the mark (that device unlocks or
-signs in again).
+whose write fails is refused (`503`, `not_saved`) and keeps nothing. Once one
+is handed out, the write that removes its "not yet decided" mark is retried the
+same way until it succeeds, and an orderly stop (`SIGTERM`) writes it once more.
+A session or token the file holds with that mark is dropped when the file is
+loaded: one JellyPass never handed out, or one handed out just before a crash,
+ahead of that write (that device unlocks or signs in again).
 
 ### Upgrade
 

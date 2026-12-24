@@ -1,4 +1,5 @@
 import { normalizeJellyfinUserId, SeerrMemberClient, type SeerrClient, type SeerrUserId, type SeerrUserResolver } from './seerr.js';
+import type { Going } from './upstream-error.js';
 
 /** How long a Jellyfin user's Seerr user is offered as the candidate once found (it is still confirmed before each call). */
 export const SEERR_USER_TTL_MS = 60_000;
@@ -58,11 +59,12 @@ export class SeerrUserMap implements SeerrUserResolver {
 
   /**
    * The client for this Jellyfin user's own Seerr data, or undefined if `jellyfinUserId` is not a Jellyfin user ID. It
-   * holds the Jellyfin user, not a Seerr user, and confirms the Seerr user before every call, so it may be kept.
+   * holds the Jellyfin user, not a Seerr user, and confirms the Seerr user before every call, so it may be kept. With
+   * `going` (see Going), it stops when the work it was made for does.
    */
-  public member(jellyfinUserId: string): SeerrMemberClient | undefined {
+  public member(jellyfinUserId: string, going?: Going): SeerrMemberClient | undefined {
     const key = normalizeJellyfinUserId(jellyfinUserId);
-    return key ? new SeerrMemberClient(this.#seerr, key, this) : undefined;
+    return key ? new SeerrMemberClient(this.#seerr, key, this, going) : undefined;
   }
 
   /**
