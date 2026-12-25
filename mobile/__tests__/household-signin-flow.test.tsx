@@ -1532,11 +1532,11 @@ describe('review round 4', () => {
 describe('review round 5: start-up reads that failed are unknown, not none', () => {
   const SESSION = 'jellypass.session';
   let failing = false;
-  /** While `failing`, every read of the session and of the device secret fails (a locked Keychain). */
-  const lockReads = () => {
+  /** While `failing`, every read of `keys` (the session and the device secret) fails (a locked Keychain). */
+  const lockReads = (keys = [SESSION, DEVICE_SECRET_KEY]) => {
     failing = true;
     store.getItemAsync.mockImplementation(async (key: string, options?: unknown) => {
-      if (failing && (key === SESSION || key === DEVICE_SECRET_KEY)) throw new Error('keychain locked');
+      if (failing && keys.includes(key)) throw new Error('keychain locked');
       return storeCalls.get(key, options);
     });
   };
@@ -1649,5 +1649,173 @@ describe('review round 5: start-up reads that failed are unknown, not none', () 
     const reads = store.getItemAsync.mock.calls.map(([key]) => key as string).filter((key) => key === SESSION || key === DEVICE_SECRET_KEY);
     expect(reads).toEqual([SESSION, DEVICE_SECRET_KEY]);
     expect(gateway.routes()).toEqual(['GET /Users/Public', 'GET /jellypass/household/v1/status', 'POST /Users/AuthenticateByName', 'GET /jellypass/app/v1/me']);
+  });
+
+  describe('review round 6', () => {
+    it('only the session unreadable: the move ends A\'s device, and A\'s session is ended before B\'s is kept', async () => {
+      lockReads([SESSION]);
+      const routes = households(false);
+      const gateway = await start(routes);
+      await toB();
+      expect(at(gateway).filter((call) => call.includes(ORIGIN))).toEqual([`POST ${ORIGIN}/jellypass/household/v1/sign-out`]);
+      failing = false;
+      await press('Ana Lima');
+      await settle();
+      expect(shows('Synthetic Member · Synthetic Household')).toBe(true);
+      expect(at(gateway).filter((call) => call.includes(ORIGIN))).toEqual([`POST ${ORIGIN}/jellypass/household/v1/sign-out`, `POST ${ORIGIN}/Sessions/Logout`]);
+      expect(storedSession()).toMatchObject({ address: OTHER_ORIGIN, token: 'synthetic-b-token-0001' });
+      expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(false);
+    });
+
+    it('only the secret unreadable: the unlock at B ends A\'s device before B\'s secret is stored', async () => {
+      store.__items.delete(SESSION);
+      lockReads([DEVICE_SECRET_KEY]);
+      const gateway = await start(households(true));
+      await toB();
+      expect(at(gateway).filter((call) => call.includes(ORIGIN))).toEqual([]);
+      failing = false;
+      await unlock();
+      expect(shows('Choose your profile to sign in.')).toBe(true);
+      expect(at(gateway).filter((call) => call.includes(ORIGIN))).toEqual([`POST ${ORIGIN}/jellypass/household/v1/sign-out`]);
+      expect(gateway.calls.find((call) => call.url === `${ORIGIN}/jellypass/household/v1/sign-out`)!.init.headers[DEVICE]).toBe(SECRET);
+      expect(storedSecret()).toEqual({ address: OTHER_ORIGIN, secret: NEXT_SECRET });
+    });
+
+    it('item 1: a sign-in at B that waited on A\'s slow logout is not kept once the app has moved back to A and signed in there', async () => {
+      store.__items.delete(DEVICE_SECRET_KEY);
+      lockReads([SESSION]);
+      const logoutGate = gate();
+      const base = households(false);
+      const gateway = await start({
+        ...base,
+        'POST /Sessions/Logout': async (call) => {
+          if (call.url.startsWith(ORIGIN) && call.init.headers.Authorization?.includes(TOKEN)) await logoutGate.promise;
+          return answer(204);
+        },
+        'GET /Users/Public': () => answer(200, PROFILES),
+        'POST /Users/AuthenticateByName': (call) =>
+          signedInAnswer('Ben', call.url.startsWith(OTHER_ORIGIN) ? 'synthetic-b-token-0001' : 'synthetic-a-token-0002'),
+      });
+      await toB();
+      failing = false;
+      // B's sign-in is answered, then waits on the logout of A's old session found by the read that works again.
+      await press('Ana Lima');
+      await settle();
+      await act(async () => offer!(ORIGIN));
+      await press('Continue');
+      await settle();
+      await press('Ana Lima');
+      await settle();
+      expect(shows('Synthetic Member · Synthetic Household')).toBe(true);
+      expect(storedSession()).toMatchObject({ address: ORIGIN, token: 'synthetic-a-token-0002' });
+      await logoutGate.release();
+      await settle();
+      expect(storedSession()).toMatchObject({ address: ORIGIN, token: 'synthetic-a-token-0002' });
+      const bLogout = gateway.calls.filter((call) => call.url === `${OTHER_ORIGIN}/Sessions/Logout`);
+      expect(bLogout.map((call) => call.init.headers.Authorization?.includes('synthetic-b-token-0001'))).toEqual([true]);
+    });
+
+    it('item 2: an unlock at B superseded by moving back to A never ends A\'s live device', async () => {
+      store.__items.delete(SESSION);
+      lockReads([DEVICE_SECRET_KEY]);
+      const unlockGate = gate();
+      const base = households(true);
+      const gateway = await start({
+        ...base,
+        'POST /jellypass/household/v1/devices': async (call) => {
+          await unlockGate.promise;
+          return base['POST /jellypass/household/v1/devices']!(call);
+        },
+      });
+      await toB();
+      await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
+      await press(HOUSEHOLD_TEXT.submit);
+      await act(async () => offer!(ORIGIN));
+      await press('Continue');
+      await settle();
+      failing = false;
+      await unlockGate.release();
+      await settle();
+      const signOuts = gateway.calls.filter((call) => call.route === 'POST /jellypass/household/v1/sign-out');
+      expect(signOuts.map((call) => [call.url, call.init.headers[DEVICE]])).toEqual([[`${OTHER_ORIGIN}/jellypass/household/v1/sign-out`, NEXT_SECRET]]);
+      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
+    });
+
+    describe('item 4: only the secret unreadable, recovering after the move and before B\'s list check', () => {
+      /** The first two reads of the device secret fail (start-up and the move); the list check's read works. */
+      const failTwoSecretReads = () => {
+        let reads = 0;
+        store.getItemAsync.mockImplementation(async (key: string, options?: unknown) => {
+          if (key === DEVICE_SECRET_KEY && ++reads <= 2) throw new Error('keychain locked');
+          return storeCalls.get(key, options);
+        });
+      };
+      const signOutsAt = (gateway: { calls: Call[] }) =>
+        gateway.calls.filter((call) => call.route === 'POST /jellypass/household/v1/sign-out').map((call) => [call.url, call.init.headers[DEVICE]]);
+      const aGated = (routes: Routes, held: Promise<void>): Routes => ({
+        ...routes,
+        'POST /jellypass/household/v1/sign-out': async (call) => {
+          if (call.url.startsWith(ORIGIN)) await held;
+          return routes['POST /jellypass/household/v1/sign-out']!(call);
+        },
+      });
+      beforeEach(() => {
+        store.__items.delete(SESSION);
+        failTwoSecretReads();
+      });
+
+      it('a marked B: the unlock ends A\'s device before B\'s secret is stored', async () => {
+        const gateway = await start(households(true));
+        await toB();
+        expect(shows(HOUSEHOLD_TEXT.title)).toBe(true);
+        await unlock();
+        expect(shows('Choose your profile to sign in.')).toBe(true);
+        expect(signOutsAt(gateway)).toEqual([[`${ORIGIN}/jellypass/household/v1/sign-out`, SECRET]]);
+        expect(storedSecret()).toEqual({ address: OTHER_ORIGIN, secret: NEXT_SECRET });
+      });
+
+      it('an ordinary B: the profile sign-in ends A\'s device before B\'s session is kept', async () => {
+        const gateway = await start(households(false));
+        await toB();
+        await press('Ana Lima');
+        await settle();
+        expect(shows('Synthetic Member · Synthetic Household')).toBe(true);
+        expect(signOutsAt(gateway)).toEqual([[`${ORIGIN}/jellypass/household/v1/sign-out`, SECRET]]);
+        expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(false);
+        expect(storedSession()).toMatchObject({ address: OTHER_ORIGIN });
+      });
+
+      it('a link to another household accepted while the sign-in at B waits on that ending: B\'s sign-in is not kept', async () => {
+        const outGate = gate();
+        const gateway = await start(aGated(households(false), outGate.promise));
+        await toB();
+        await press('Ana Lima');
+        await settle();
+        await act(async () => offer!(ORIGIN));
+        await press('Continue');
+        await settle();
+        await outGate.release();
+        await settle();
+        expect(storedSession()).toBeUndefined();
+        expect(gateway.calls.filter((call) => call.url === `${OTHER_ORIGIN}/Sessions/Logout`)).toHaveLength(1);
+        expect(gateway.routes()).not.toContain('GET /jellypass/app/v1/me');
+      });
+
+      it('a link accepted and the provider gone while the unlock at B waits on that ending: B\'s secret is never stored', async () => {
+        const outGate = gate();
+        const gateway = await start(aGated(households(true), outGate.promise));
+        await toB();
+        await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
+        await press(HOUSEHOLD_TEXT.submit);
+        await settle();
+        await act(async () => offer!(ORIGIN));
+        await press('Continue');
+        await settle();
+        await mounted!.unmount();
+        await outGate.releaseUnmounted();
+        expect(storedSecret()?.secret).not.toBe(NEXT_SECRET);
+        expect(signOutsAt(gateway)).toContainEqual([`${OTHER_ORIGIN}/jellypass/household/v1/sign-out`, NEXT_SECRET]);
+      });
+    });
   });
 });

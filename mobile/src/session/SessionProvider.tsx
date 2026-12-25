@@ -438,8 +438,14 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
         return;
       }
       const session: StoredSession = { address, token: result.token, userId: result.userId, name: result.name };
-      // A start-up read that failed may hide another household's place on this phone: ended before this is kept.
-      if (signin.unknown()) await signin.endOthers(address.origin);
+      // Another household's place on this phone (or one a failed start-up read may hide) is ended before this is kept.
+      if (signin.mustEnd(address.origin)) {
+        await signin.endOthers(address.origin);
+        if (generation.current !== epoch) {
+          await revoke();
+          return;
+        }
+      }
       try {
         await writeSession(session);
       } catch {

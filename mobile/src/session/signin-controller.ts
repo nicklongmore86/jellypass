@@ -85,12 +85,13 @@ export interface SignInController {
   signOutDevice: () => Promise<void>;
   /** Whether an operation is in flight (the screen's other actions, Change household included, wait). */
   busy: () => boolean;
-  /** Whether moving to `destination` (an origin; undefined for none) may have a device to end first. */
+  /**
+   * Whether moving to (or storing something for) `destination` (an origin; undefined for none) may have something of
+   * another household to end first: a start-up read that failed, or a kept secret of another origin.
+   */
   mustEnd: (destination: string | undefined) => boolean;
   /** Moving household, first step: stops accepting results of this household's work, and forgets what was shown. */
   stop: () => void;
-  /** Whether a start-up read (the session's or the secret's) failed and has not worked since. */
-  unknown: () => boolean;
   /**
    * Moving household (after the profile sign-out), and again just before anything is stored for the new household:
    * reads again whichever start-up read failed; a profile session found that way (never the one in use) is signed out
@@ -283,6 +284,8 @@ export function createSignInController(): SignInController {
     if (reload) await load();
   }
 
+  const mustEnd = (destination: string | undefined) => unread || sessionUnknown || (kept !== undefined && kept.address.origin !== destination);
+
   async function endOthers(destination: string | undefined): Promise<void> {
     let found: Awaited<ReturnType<typeof readSession>>;
     if (sessionUnknown) {
@@ -323,12 +326,18 @@ export function createSignInController(): SignInController {
       return kindOf(error) === 'not_set_up';
     }
     const made: StoredDeviceSecret = { address, secret };
-    // A start-up read that failed may hide another household's place on this phone: ended before this is stored.
-    if (unread || sessionUnknown) await endOthers(address.origin);
     // Moved on (or gone) while this was out: not kept, and the household signs that device out.
     if (op !== mine) {
       await api.signOutDevice(secret);
       return false;
+    }
+    // Another household's place on this phone (or one a failed start-up read may hide) is ended before this is stored.
+    if (mustEnd(address.origin)) {
+      await endOthers(address.origin);
+      if (op !== mine) {
+        await api.signOutDevice(secret);
+        return false;
+      }
     }
     try {
       await writeDeviceSecret(made);
@@ -484,8 +493,7 @@ export function createSignInController(): SignInController {
     },
 
     busy: () => op !== undefined,
-    mustEnd: (destination) => unread || sessionUnknown || (kept !== undefined && kept.address.origin !== destination),
-    unknown: () => unread || sessionUnknown,
+    mustEnd,
     stop,
 
     endOthers,
