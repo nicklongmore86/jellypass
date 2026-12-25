@@ -76,7 +76,7 @@ function phone(app) {
     assert.ok(profile, `${name} is listed`);
     if (password) {
       await signin.choose(profile);
-      await signin.submitPassword(password);
+      await signin.submitPassword(address, profile, password);
     } else {
       signin.showName();
       await signin.submitName(name, '');

@@ -88,7 +88,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
     case 'picker':
       return <PickerStep {...props} />;
     case 'password':
-      return <PasswordStep key={step.profile.id} {...props} profile={step.profile} />;
+      return <PasswordStep key={step.profile.id} {...props} address={address} profile={step.profile} />;
     case 'name':
       return <NameStep {...props} />;
   }
@@ -97,10 +97,9 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
 function HouseholdStep({ signin, view, busy, where, changeLink, message, again }: StepProps & { again: boolean }) {
   // Its own state, never Jellyfin's password field; emptied as it is sent, and gone with the step.
   const [password, setPassword] = useState('');
+  // Emptied only when the controller took it (refused, e.g. on hold, nothing was sent and what was typed stays).
   const submit = () => {
-    const secret = password;
-    setPassword('');
-    void signin.unlock(secret);
+    if (signin.unlock(password) !== false) setPassword('');
   };
   return (
     <Page>
@@ -162,13 +161,11 @@ function PickerStep({ signin, view, busy, where, changeLink, deviceAction, intro
   );
 }
 
-function PasswordStep({ signin, view, busy, where, message, profile }: StepProps & { profile: Profile }) {
+function PasswordStep({ signin, view, busy, where, message, address, profile }: StepProps & { address: HouseholdAddress; profile: Profile }) {
   const [password, setPassword] = useState('');
   const submit = () => {
-    // The field is emptied as it is read, so the password is held by nothing but the one call that sends it.
-    const secret = password;
-    setPassword('');
-    void signin.submitPassword(secret);
+    // For the profile and address this form was drawn for; emptied once taken, so only that one call holds the password.
+    if (signin.submitPassword(address, profile, password) !== false) setPassword('');
   };
   return (
     <Page>
@@ -199,9 +196,7 @@ function NameStep({ signin, view, busy, where, changeLink, deviceAction, intro, 
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const submit = () => {
-    const secret = password;
-    setPassword('');
-    void signin.submitName(name, secret);
+    if (signin.submitName(name, password) !== false) setPassword('');
   };
   return (
     <Page>

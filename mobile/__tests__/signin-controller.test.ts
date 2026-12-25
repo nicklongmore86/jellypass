@@ -2,6 +2,7 @@
 // cancelled by the provider going, a sign-in API that cannot even be made).
 import { createSignInController, type SignInControllerOptions } from '../src/session/signin-controller';
 import type { SignInApi } from '../src/signin/signin-api';
+import { parseHouseholdAddress } from '../src/api/address';
 import { ADDRESS, store } from './support/household';
 
 /** A promise held until `release()`. */
@@ -86,5 +87,23 @@ describe('the sign-in controller', () => {
     expect(controller.getSnapshot()).toMatchObject({ operation: undefined, notice: 'unavailable', step: { kind: 'household' } });
     expect(controller.busy()).toBe(false);
     expect(api.calls).toEqual(['directory', 'status']);
+  });
+});
+
+describe('a password submission is bound to its form (review round 4, item 4)', () => {
+  it('is refused for another address than the one on screen', async () => {
+    const signIn = jest.fn(async () => ({ token: 't', userId: 'u', name: 'n' }));
+    const api = fakeApi({ directory: async () => ({ profiles: [{ id: 'u-ben', name: 'ben', hasPassword: true }], householdSignIn: false }), signIn });
+    const controller = controllerWith(() => api);
+    await controller.enter(ADDRESS);
+    const profile = controller.getSnapshot().profiles[0]!;
+    controller.choose(profile);
+    expect(controller.getSnapshot().step).toEqual({ kind: 'password', profile });
+    const elsewhere = parseHouseholdAddress('https://films.example.net:8443')!;
+    expect(controller.submitPassword(elsewhere, profile, 'secret')).toBe(false);
+    expect(controller.submitPassword(ADDRESS, { ...profile, id: 'u-other' }, 'secret')).toBe(false);
+    expect(signIn).not.toHaveBeenCalled();
+    await controller.submitPassword(ADDRESS, profile, 'secret');
+    expect(signIn).toHaveBeenCalledTimes(1);
   });
 });

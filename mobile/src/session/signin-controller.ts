@@ -69,11 +69,16 @@ export interface SignInController {
   retry: () => Promise<void>;
   /** A profile tapped on the picker: one tap signs a passwordless member in, the others get their password step. */
   choose: (profile: Profile) => Promise<void>;
-  submitPassword: (password: string) => Promise<void>;
-  submitName: (name: string, password: string) => Promise<void>;
+  /**
+   * The submissions return false when refused (wrong step, in flight, on hold, or a form drawn for another profile or
+   * address): nothing was sent, so the screen keeps what was typed. A password goes only with the profile and address
+   * its form was drawn for.
+   */
+  submitPassword: (address: HouseholdAddress, profile: Profile, password: string) => Promise<void> | false;
+  submitName: (name: string, password: string) => Promise<void> | false;
   showName: () => void;
   showPicker: () => void;
-  unlock: (password: string) => Promise<void>;
+  unlock: (password: string) => Promise<void> | false;
   signOutDevice: () => Promise<void>;
   /** Whether an operation is in flight (the screen's other actions, Change household included, wait). */
   busy: () => boolean;
@@ -125,6 +130,8 @@ export function createSignInController(): SignInController {
   let unread = false;
   let reading: Promise<void> | undefined;
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The provider has gone: no hold (and so no timer) is started any more. */
+  let disposed = false;
   const listeners = new Set<() => void>();
   let view: SignInView = { ...shown, operation: undefined, held: false };
 
@@ -145,7 +152,7 @@ export function createSignInController(): SignInController {
   /** Holds `origin`'s buttons for a 429's Retry-After (in memory; it outlasts any screen). */
   function hold(error: unknown, origin: string) {
     const seconds = error instanceof SignInError && error.kind === 'rate_limited' ? error.retryAfterSeconds : undefined;
-    if (!seconds) return;
+    if (!seconds || disposed) return;
     clearTimeout(holds.get(origin));
     holds.set(
       origin,
@@ -251,8 +258,9 @@ export function createSignInController(): SignInController {
       const result = await apiFor(address, secret).signIn(username, password);
       await configured().complete(address, result, sentAt);
     } catch (error) {
-      if (op !== mine) return;
+      // The hold is the origin's that answered, whichever screen is on show; the rest only for the current attempt.
       hold(error, address.origin);
+      if (op !== mine) return;
       const failure = kindOf(error);
       // The household no longer has this phone unlocked: the list decides which step this is.
       if (failure === 'locked') reload = true;
@@ -302,6 +310,20 @@ export function createSignInController(): SignInController {
     return true;
   }
 
+  /** An accepted unlock: takes the slot, unlocks, and loads the list again when that is what comes next. */
+  async function unlockNow(address: HouseholdAddress, password: string): Promise<void> {
+    const mine = begin('unlock', true);
+    let reload = false;
+    try {
+      reload = await unlockAs(address, password, mine);
+    } catch {
+      if (op === mine) show({ notice: 'unavailable' });
+    } finally {
+      if (!end(mine)) reload = false;
+    }
+    if (reload) await load();
+  }
+
   const can = (step: SignInStep['kind']) => shown.address !== undefined && shown.step.kind === step && !op;
 
   /** Clears what was shown and cancels the check: nothing of the work under way shows or is kept from now on. */
@@ -340,6 +362,11 @@ export function createSignInController(): SignInController {
       if (shown.address?.origin !== address.origin) {
         stop();
         shown = { ...FRESH, address };
+        // An origin on hold is not asked: its held failure shows, and Try again waits for the hold to end.
+        if (isHeld()) {
+          show({ step: { kind: 'failed', problem: 'rate_limited' } });
+          return Promise.resolve();
+        }
         return load();
       }
       // An operation of a household that asks for its password, or a hold: this screen shows it, and asks nothing.
@@ -357,18 +384,24 @@ export function createSignInController(): SignInController {
       await signIn(shown.address!, profile.name, '', profile);
     },
 
-    async submitPassword(password) {
-      const { step, address } = shown;
-      if (step.kind !== 'password' || !can('password') || isHeld()) return;
-      if (!password) return show({ notice: 'invalid' });
-      await signIn(address!, step.profile.name, password);
+    submitPassword(address, profile, password) {
+      const { step } = shown;
+      if (step.kind !== 'password' || step.profile.id !== profile.id || shown.address?.origin !== address.origin || !can('password') || isHeld()) return false;
+      if (!password) {
+        show({ notice: 'invalid' });
+        return Promise.resolve();
+      }
+      return signIn(address, step.profile.name, password);
     },
 
-    async submitName(name, password) {
-      if (!can('name') || isHeld()) return;
+    submitName(name, password) {
+      if (!can('name') || isHeld()) return false;
       const username = name.trim();
-      if (!username) return show({ notice: 'name_missing' });
-      await signIn(shown.address!, username, password);
+      if (!username) {
+        show({ notice: 'name_missing' });
+        return Promise.resolve();
+      }
+      return signIn(shown.address!, username, password);
     },
 
     showName() {
@@ -379,20 +412,14 @@ export function createSignInController(): SignInController {
       if ((can('password') || can('name')) && shown.profiles.length) show({ step: { kind: 'picker' }, notice: undefined });
     },
 
-    async unlock(password) {
+    unlock(password) {
       const address = shown.address;
-      if (!can('household') || isHeld() || !address) return;
-      if (!password) return show({ notice: 'household_password' });
-      const mine = begin('unlock', true);
-      let reload = false;
-      try {
-        reload = await unlockAs(address, password, mine);
-      } catch {
-        if (op === mine) show({ notice: 'unavailable' });
-      } finally {
-        if (!end(mine)) reload = false;
+      if (!can('household') || isHeld() || !address) return false;
+      if (!password) {
+        show({ notice: 'household_password' });
+        return Promise.resolve();
       }
-      if (reload) await load();
+      return unlockNow(address, password);
     },
 
     async signOutDevice() {
@@ -435,6 +462,7 @@ export function createSignInController(): SignInController {
     },
 
     dispose() {
+      disposed = true;
       for (const timer of holds.values()) clearTimeout(timer);
       holds.clear();
       stop();

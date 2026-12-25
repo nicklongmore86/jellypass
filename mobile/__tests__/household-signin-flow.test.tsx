@@ -1421,3 +1421,110 @@ describe('review round 3 (contract v2)', () => {
     });
   });
 });
+
+describe('review round 4', () => {
+  const field = (label: string) => screen.getByLabelText(label);
+  const lists = (gateway: { routes: () => string[] }) => gateway.routes().filter((route) => route === 'GET /Users/Public').length;
+  const later = async (ms: number) =>
+    act(async () => {
+      jest.advanceTimersByTime(ms);
+    });
+
+  it('item 1: entering the same address again during a hold asks nothing, shows the hold, and Try again works once it ends', async () => {
+    jest.useFakeTimers();
+    let limited = true;
+    const gateway = await toHousehold({
+      'GET /Users/Public': () => (limited ? answer(429, { error: 'too_many_requests' }, { 'Retry-After': '60' }) : answer(200, PROFILES)),
+    });
+    expect(isDisabled('Try again')).toBe(true);
+    await press('Change household');
+    await settle();
+    await type('Household address', 'media.example.com');
+    await press('Continue');
+    await settle();
+    expect(lists(gateway)).toBe(1);
+    expect(shows(SIGNIN_ERROR_TEXT.rate_limited)).toBe(true);
+    expect(isDisabled('Try again')).toBe(true);
+    limited = false;
+    await later(61_000);
+    expect(isDisabled('Try again')).toBe(false);
+    await press('Try again');
+    await settle();
+    expect(lists(gateway)).toBe(2);
+    expect(shows('Choose your profile to sign in.')).toBe(true);
+  });
+
+  it('item 2: an ordinary household\'s 429 on a sign-in answered after a link was opened and cancelled still holds the profiles', async () => {
+    const signInGate = gate();
+    await toHousehold({
+      'GET /Users/Public': () => answer(200, PROFILES),
+      'POST /Users/AuthenticateByName': async () => {
+        await signInGate.promise;
+        return answer(429, { error: 'too_many_login_attempts' }, { 'Retry-After': '60' });
+      },
+    });
+    await press('Ana Lima');
+    await act(async () => offer!(OTHER_ORIGIN));
+    await settle();
+    await press('Cancel');
+    await settle();
+    expect(isDisabled('Ana Lima')).toBe(false);
+    await signInGate.release();
+    await settle();
+    expect(isDisabled('Ana Lima')).toBe(true);
+  });
+
+  describe('item 3: Go on the keyboard during a hold keeps what was typed, and sends nothing', () => {
+    const limited = () => answer(429, { error: 'too_many_requests' }, { 'Retry-After': '60' });
+
+    it('the household password', async () => {
+      const gateway = await toHousehold(server([], { 'POST /jellypass/household/v1/devices': limited }));
+      await unlock();
+      await type(HOUSEHOLD_TEXT.field, 'typed-during-hold');
+      await act(async () => field(HOUSEHOLD_TEXT.field).props.onSubmitEditing());
+      expect(field(HOUSEHOLD_TEXT.field).props.value).toBe('typed-during-hold');
+      expect(gateway.routes().filter((route) => route.includes('/household/v1/devices'))).toHaveLength(1);
+    });
+
+    it('a profile\'s password', async () => {
+      const gateway = await toHousehold({ 'GET /Users/Public': () => answer(200, PROFILES), 'POST /Users/AuthenticateByName': limited });
+      await press('ben');
+      await type('Password', 'first');
+      await press('Sign in');
+      await settle();
+      await type('Password', 'typed-during-hold');
+      await act(async () => field('Password').props.onSubmitEditing());
+      expect(field('Password').props.value).toBe('typed-during-hold');
+      expect(gateway.routes().filter((route) => route === 'POST /Users/AuthenticateByName')).toHaveLength(1);
+    });
+
+    it('the name form', async () => {
+      const gateway = await toHousehold({ 'GET /Users/Public': () => answer(200, PROFILES), 'POST /Users/AuthenticateByName': limited });
+      await press('Sign in with a different name');
+      await type('Name', 'hidden member');
+      await press('Sign in');
+      await settle();
+      await type('Password', 'typed-during-hold');
+      await act(async () => field('Password').props.onSubmitEditing());
+      expect(field('Password').props.value).toBe('typed-during-hold');
+      expect(gateway.routes().filter((route) => route === 'POST /Users/AuthenticateByName')).toHaveLength(1);
+    });
+  });
+
+  it('item 4: a password typed on one profile\'s form is never sent for another profile', async () => {
+    const gateway = await toHousehold({
+      'GET /Users/Public': () => answer(200, [...PROFILES, { Id: 'u-cara', Name: 'Cara Diaz', HasPassword: true }]),
+      'POST /Users/AuthenticateByName': () => answer(401, { error: 'unauthorized' }),
+    });
+    await press('ben');
+    await type('Password', 'bens-password');
+    // The form as drawn for ben (it still holds the typed password), called once another profile's form is up.
+    const stale = field('Password').props.onSubmitEditing as () => void;
+    await press('Choose another profile');
+    await press('Cara Diaz');
+    expect(shows('Sign in as Cara Diaz')).toBe(true);
+    await act(async () => stale());
+    await settle();
+    expect(gateway.routes()).not.toContain('POST /Users/AuthenticateByName');
+  });
+});
