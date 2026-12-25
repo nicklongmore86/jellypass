@@ -2,7 +2,7 @@
 // waiting to be confirmed comes before everything but the start. Signed in, it hands over to the tabs
 // (src/app/(tabs)), or to `signedIn` when given one (the sign-in tests, which run without the router).
 import { router } from 'expo-router';
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 
 import type { Me } from '../api/types';
 import { useSession } from '../session/SessionProvider';
@@ -24,10 +24,13 @@ function ToTabs() {
 }
 
 export function Root({ signedIn = () => <ToTabs /> }: { signedIn?: (me: Me) => ReactNode }) {
-  const { phase, link } = useSession();
+  const { phase, link, householdDevice } = useSession();
+  // An unlock, a device sign-out or a profile sign-in on a household that asks for its password is in flight.
+  const operating = useSyncExternalStore(householdDevice.subscribe, () => householdDevice.snapshot().busy);
   if (phase.kind === 'starting') return <Loading label="Loading…" />;
-  // A link waits while the app signs out: it is shown once that is done, and cannot be accepted over it.
-  if (link && phase.kind !== 'signingOut') return <ConfirmLinkScreen offer={link} />;
+  // A link waits while the app signs out or such an operation is in flight: it is shown once that is done, and cannot be
+  // accepted over it. Every one of them is time-bounded, so it is always shown in the end.
+  if (link && phase.kind !== 'signingOut' && !operating) return <ConfirmLinkScreen offer={link} />;
   switch (phase.kind) {
     case 'address':
       return <AddressScreen />;

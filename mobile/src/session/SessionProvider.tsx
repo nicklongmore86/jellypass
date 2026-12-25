@@ -176,9 +176,8 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
     householdDevice.configure({
       createApi: (address, secrets) =>
         createSignInApi({ address, identity, deviceSecret: secrets.device, signInSecret: secrets.signIn, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) }),
-      now: clock,
     });
-  }, [householdDevice, identity, fetch, now, clock]);
+  }, [householdDevice, identity, fetch, now]);
   const signInApi = useCallback((address: HouseholdAddress) => householdDevice.api(address), [householdDevice]);
   // Whatever unlock or device sign-out is under way stops being current when the provider goes.
   useEffect(() => () => householdDevice.supersede(), [householdDevice]);
@@ -246,7 +245,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
         session = undefined;
       }
       // Only reads: nothing is written for a household that never asked for a password.
-      await householdDevice.restore();
+      await householdDevice.restore(() => live);
       if (!live) return;
       if (session) void check(session);
       else move({ kind: 'address' });
@@ -258,7 +257,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
 
   /** Signs out of the current sign-in, if any, then shows `next` (unless the app has moved on meanwhile). */
   const leave = useCallback(
-    async (next: (session: StoredSession | undefined) => Phase, endHousehold = false) => {
+    async (next: (session: StoredSession | undefined) => Phase, endHousehold = false, keepOrigin?: string) => {
       // A link the app held back (to the household it was on) is moot once it moves on.
       setLink(undefined);
       askedRef.current?.forget();
@@ -270,7 +269,8 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       const session = sessionOf(phase);
       // Changing household ends this phone's place in the household the kept secret belongs to, wherever the app is.
       if (endHousehold) householdDevice.supersede();
-      const ending = endHousehold && householdDevice.stored() !== undefined;
+      // Not for the household the member is going to (its link names the origin the kept secret belongs to): that device stays.
+      const ending = endHousehold && householdDevice.mayHold() && householdDevice.stored()?.address.origin !== keepOrigin;
       if (session || ending) {
         const mine = move({ kind: 'signingOut' });
         try {
@@ -282,7 +282,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
             }
           }
         } finally {
-          if (ending) await householdDevice.leave();
+          if (ending) await householdDevice.leave(keepOrigin);
         }
         // A sign-in or household chosen while this was out has moved the app already: it is not undone.
         if (generation.current === mine) move(next(session));
@@ -440,7 +440,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       acceptLink: async () => {
         const address = offer?.address;
         setLink(undefined);
-        if (address) await leave(() => ({ kind: 'signin', address, expired: false }), true);
+        if (address) await leave(() => ({ kind: 'signin', address, expired: false }), true, address.origin);
       },
       dismissLink: () => setLink(undefined),
       chooseAddress: (address) => {

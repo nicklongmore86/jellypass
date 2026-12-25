@@ -342,6 +342,11 @@ describe('household sign-in calls', () => {
       [500, 'oops', false],
       [401, { error: 'other' }, false],
       [404, { error: 'not_found' }, false],
+      // A 200 that is not the household's own answer says nothing.
+      [200, '<html><body>Welcome</body></html>', false],
+      [200, {}, false],
+      [200, { status: 'ok' }, false],
+      [204, undefined, false],
     ];
     for (const [status, body, confirmed] of cases) {
       const { api } = household({ 'POST /jellypass/household/v1/sign-out': () => answer(status, body) });

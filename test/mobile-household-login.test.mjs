@@ -26,6 +26,7 @@ before(async () => {
     `export { createSignInApi, SignInError } from ${JSON.stringify(path.join(MOBILE_SRC, 'signin/signin-api.ts'))};`,
     `export { createApiClient } from ${JSON.stringify(path.join(MOBILE_SRC, 'api/client.ts'))};`,
     `export { parseHouseholdAddress } from ${JSON.stringify(path.join(MOBILE_SRC, 'api/address.ts'))};`,
+    `export { readDeviceSecret } from ${JSON.stringify(path.join(MOBILE_SRC, 'session/store.ts'))};`,
     `export { ApiError } from ${JSON.stringify(path.join(MOBILE_SRC, 'api/errors.ts'))};`,
   ].join('\n'));
   await writeFile(path.join(dir, 'secure-store.js'), [
@@ -85,7 +86,8 @@ describe('phone app against a real household gateway', () => {
     await turnOn(app);
     const { device, address, log, fetch } = phone(app);
     assert.deepEqual(await device.check(address), { kind: 'password', again: false });
-    await assert.rejects(device.unlock(address, 'not the household password'), (error) => error.kind === 'household_password');
+    assert.equal(await device.unlock(address, 'not the household password'), 'failed');
+    assert.equal(device.snapshot().notice, 'household_password');
     assert.equal(await device.unlock(address, PASSWORD), 'unlocked');
     assert.match(device.stored().secret, /^jpd_[A-Za-z0-9_-]{43}$/);
     const picker = await device.check(address);
@@ -109,20 +111,23 @@ describe('phone app against a real household gateway', () => {
   it('signing the device out, and leaving the household, end it at the household and delete the secret', async (t) => {
     const app = await startApp(t, appWorld());
     await turnOn(app);
-    const { device, address } = phone(app);
+    const { device, address, fetch } = phone(app);
     await device.unlock(address, PASSWORD);
-    assert.equal(await device.signOut(address), true);
+    assert.equal(await device.signOut(address), 'done');
     assert.equal(device.stored(), undefined);
+    assert.equal(await app_.readDeviceSecret(), undefined);
     assert.deepEqual(await device.check(address), { kind: 'password', again: false });
     await device.unlock(address, PASSWORD);
     const secret = device.stored().secret;
+    assert.equal((await app_.readDeviceSecret()).secret, secret);
     await device.leave();
     assert.equal(device.stored(), undefined);
-    // The old secret is no device the household knows: a phone that still held it learns that from the status.
-    const stale = phone(app);
-    await stale.device.unlock(stale.address, PASSWORD);
-    assert.notEqual(stale.device.stored().secret, secret);
-    assert.equal((await stale.device.check(stale.address)).kind, 'picker');
+    // The stored item is gone, and the gateway refuses the old secret: it lists no one and says the device is not unlocked.
+    assert.equal(await app_.readDeviceSecret(), undefined);
+    const old = app_.createSignInApi({ address, identity: async () => IDENTITY, fetch, deviceSecret: () => secret });
+    assert.deepEqual((await old.directory()).profiles, []);
+    assert.deepEqual(await old.status(), { required: true, unlocked: false });
+    await assert.rejects(old.signIn('Alice', 'alice-pass'), (error) => error.kind === 'locked');
   });
 
   it('the household ending every device: the phone learns it from the status, forgets the secret and says "again"', async (t) => {
@@ -143,7 +148,8 @@ describe('phone app against a real household gateway', () => {
     const { device, address } = phone(app);
     assert.equal((await device.check(address)).kind, 'password');
     await setRequired(app, false);
-    await assert.rejects(device.unlock(address, PASSWORD), (error) => error.kind === 'not_set_up');
+    assert.equal(await device.unlock(address, PASSWORD), 'failed');
+    assert.equal(device.snapshot().notice, 'not_set_up');
     assert.equal((await device.check(address)).kind, 'ordinary');
   });
 });

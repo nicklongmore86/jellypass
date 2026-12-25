@@ -90,12 +90,18 @@ logged; it has its own field state, emptied as it is sent and on every step chan
 while an unlock is out. The app does not limit its length: the server decides.
 
 Everything about this phone's place in the household lives in one object, `src/session/household-device.ts`, owned by
-the session provider, not by a screen: the secret, the unlock or device sign-out under way, the household's marker and a
-429's hold (by address, in memory), so a setup link opened and cancelled over the sign-in screen loses and repeats
-nothing. One household operation is current at a time: a second one, changing household, choosing another address or
-the provider going away supersedes it, and an unlock that still succeeds is never kept (its own secret signs that
-device out). A status answer acts only on the secret that was sent with its request; if the secret changed meanwhile the
-look is repeated.
+the session provider, not by a screen: the secret, the operation in flight, the household's marker, the last outcome and
+a 429's hold (by address, in memory). Every result is applied there, so none depends on a screen still being on show.
+One flag covers the household's operations (an unlock, a device sign-out, and a profile sign-in on a household whose
+list carried the marker): each checks and takes it before its first await, so none starts while another runs. A setup
+link opened meanwhile waits and is shown once the operation settles (each is time-bounded), so the sign-in screen never
+goes away in the middle of one; a household without the marker behaves as before, links included. Choosing another
+address, leaving the household or the provider going away supersedes the operation in flight: an unlock that still
+succeeds is never kept (its own secret signs that device out). Profile list checks are latest-wins: an older one writes
+nothing, and a cancelled one starts no further request. A status answer acts only on the secret that was sent with its
+request; if the secret changed meanwhile the look is repeated. If reading the credential item at start-up failed, it is
+read again before the secret is first used and before a device is ended or overwritten (and if it still cannot be read
+the app carries on).
 
 The secret is kept in its own `expo-secure-store` item (same options as the session), bound to the household's exact
 origin. It is sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a repeat
@@ -103,9 +109,11 @@ unlock, the device sign-out and (only if the current profile list carried the ma
 and never on the app API or a profile's sign-out. Profile sign-out, a profile's 401, being offline, a 429, a 5xx or a
 malformed answer keep it. It is deleted by **Sign this phone out of the household** (on the picker), by leaving a
 household for another address (profile sign-out first, then a bounded device sign-out, at whichever household the kept
-secret belongs to, from any screen, including the start-up address step), or when the household says this phone is not
-unlocked while it requires sign-in. Signing the device out counts as done when the household confirmed it or the local
-delete worked; if neither did, the secret stays and the app says it did not work. A 409 "not set up" answer, or a status
+secret belongs to, from any screen, including the start-up address step; typing the address of, or accepting a link to,
+that same household ends nothing), or when the household says this phone is not
+unlocked while it requires sign-in. Signing the device out counts as done when the household confirmed it (`200` with `{"status":"signed_out"}`,
+`401 household_sign_in_required` or `503 not_saved`; anything else, a page from a proxy included, is not a confirmation)
+or the local delete worked; if neither did, the secret stays and the app says it did not work. A 409 "not set up" answer, or a status
 of `required: false`, looks at the profile list once more: with the marker gone, ordinary sign-in shows. It needs a
 JellyPass server release that includes household sign-in. The app shows no profile pictures, so none is fetched with the
 secret.

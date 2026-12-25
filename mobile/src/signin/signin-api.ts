@@ -275,9 +275,14 @@ export function createSignInApi(options: SignInApiOptions): SignInApi {
     async signOutDevice(secret) {
       try {
         const { response, text } = await call('POST', `${HOUSEHOLD_PATH}/sign-out`, { Accept: 'application/json', 'Content-Type': 'application/json', ...deviceHeader(secret) }, '{}', SIGN_OUT_TIMEOUT_MS);
-        const code = record(parse(text))['error'];
-        // Out: it said so, it no longer knows this device, or it is out and only the save is pending (the server keeps trying).
-        return (response.status >= 200 && response.status < 300) || (response.status === 401 && code === 'household_sign_in_required') || (response.status === 503 && code === 'not_saved');
+        const answer = record(parse(text));
+        // Out: it said so (200 with its documented body: any other 200, a page from a proxy included, says nothing), it
+        // no longer knows this device, or it is out and only the save is pending (the server keeps trying).
+        return (
+          (response.status === 200 && answer['status'] === 'signed_out') ||
+          (response.status === 401 && answer['error'] === 'household_sign_in_required') ||
+          (response.status === 503 && answer['error'] === 'not_saved')
+        );
       } catch {
         // Offline or the household is down: the caller decides what that means.
         return false;

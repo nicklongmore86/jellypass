@@ -13,6 +13,7 @@ import type { HouseholdDevice } from '../src/session/household-device';
 import { DEVICE_SECRET_KEY } from '../src/session/store';
 import { HOUSEHOLD_TEXT, SIGNIN_ERROR_TEXT } from '../src/signin/wording';
 import {
+  ADDRESS,
   IDENTITY,
   METRICS,
   ORIGIN,
@@ -475,36 +476,6 @@ describe('the household password step', () => {
 });
 
 describe('late unlocks and storage', () => {
-  it('an unlock that finishes after the app moved on is not kept, and its device is signed out where it came from', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const base = server();
-    const gateway = await toHousehold({
-      ...base,
-      'POST /jellypass/household/v1/devices': async (call) => {
-        await gate;
-        return base['POST /jellypass/household/v1/devices']!(call);
-      },
-      'GET /Users/Public': (call) => (call.url.startsWith(OTHER_ORIGIN) ? answer(200, PROFILES) : base['GET /Users/Public']!(call)),
-    });
-    await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
-    await press(HOUSEHOLD_TEXT.submit);
-    // A setup link to another household is accepted while the unlock is out.
-    await act(async () => offer!(OTHER_ORIGIN));
-    await settle();
-    await press('Continue');
-    await settle();
-    await act(async () => release());
-    await settle();
-    expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(false);
-    const signOut = gateway.calls.filter((call) => call.route === 'POST /jellypass/household/v1/sign-out');
-    expect(signOut).toHaveLength(1);
-    expect(signOut[0]!.url).toBe(`${ORIGIN}/jellypass/household/v1/sign-out`);
-    expect(signOut[0]!.init.headers[DEVICE]).toBe(SECRET);
-    expect(shows('Choose your profile to sign in.')).toBe(true);
-    expect(shows('films.example.net:8443')).toBe(true);
-  });
-
   it('a secret that cannot be stored signs the device out, says so, and leaves the password step', async () => {
     const gateway = await toHousehold(server());
     store.setItemAsync.mockImplementation(async (key: string) => {
@@ -561,66 +532,7 @@ describe('review round 1', () => {
   });
 
   describe('one owner for the household state (findings 2 and 3, rules A to C)', () => {
-    it('a status answer sent before the secret existed never deletes the secret an unlock then stored', async () => {
-      const unlockGate = gate();
-      const statusGate = gate();
-      const base = server();
-      let holdStatus = false;
-      const gateway = await toHousehold({
-        ...base,
-        'POST /jellypass/household/v1/devices': async (call) => {
-          await unlockGate.promise;
-          return base['POST /jellypass/household/v1/devices']!(call);
-        },
-        'GET /jellypass/household/v1/status': async (call) => {
-          // The answer is decided when the request arrives (no secret then), and delivered later.
-          const decided = base['GET /jellypass/household/v1/status']!(call);
-          if (holdStatus) await statusGate.promise;
-          return decided;
-        },
-      });
-      await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
-      await press(HOUSEHOLD_TEXT.submit);
-      // A setup link is opened and cancelled while the unlock is out: the screen is gone and back.
-      holdStatus = true;
-      await act(async () => offer!(OTHER_ORIGIN));
-      await settle();
-      await press('Cancel');
-      await settle();
-      await unlockGate.release();
-      await settle();
-      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
-      await statusGate.release();
-      await settle();
-      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
-      expect(shows('Choose your profile to sign in.')).toBe(true);
-      expect(gateway.calls.filter((call) => call.route === 'POST /jellypass/household/v1/sign-out')).toEqual([]);
-    });
-
-    it('a remounted screen shows the unlock still under way, disabled, and one unlock is sent', async () => {
-      const unlockGate = gate();
-      const base = server();
-      const gateway = await toHousehold({
-        ...base,
-        'POST /jellypass/household/v1/devices': async (call) => {
-          await unlockGate.promise;
-          return base['POST /jellypass/household/v1/devices']!(call);
-        },
-      });
-      await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
-      await press(HOUSEHOLD_TEXT.submit);
-      await act(async () => offer!(OTHER_ORIGIN));
-      await settle();
-      await press('Cancel');
-      await settle();
-      expect(isDisabled(HOUSEHOLD_TEXT.submitting)).toBe(true);
-      await unlockGate.release();
-      await settle();
-      expect(shows('Choose your profile to sign in.')).toBe(true);
-      expect(unlockCalls(gateway)).toHaveLength(1);
-    });
-
-    it('an older unlock that finishes after a newer one never overwrites it, and its own device is signed out', async () => {
+    it('an older unlock that finishes after being superseded by a newer one never overwrites it, and its own device is signed out', async () => {
       const first = gate();
       const issue = [SECRET, NEXT_SECRET];
       const base = server([], {}, issue);
@@ -636,21 +548,21 @@ describe('review round 1', () => {
       });
       const device = householdDevice!;
       const address = { origin: ORIGIN } as Parameters<HouseholdDevice['unlock']>[0];
-      let older!: Promise<'unlocked' | 'superseded'>;
-      let newer!: Promise<'unlocked' | 'superseded'>;
+      let older!: ReturnType<HouseholdDevice['unlock']>;
       await act(async () => {
         older = device.unlock(address, HOUSEHOLD_PASSWORD);
-        // The older one is superseded by the newer, then answers last.
-        newer = device.unlock(address, HOUSEHOLD_PASSWORD);
-        await expect(newer).resolves.toBe('unlocked');
+        // While one is in flight none starts (rule L): a second is refused, and sends nothing.
+        await expect(device.unlock(address, HOUSEHOLD_PASSWORD)).resolves.toBe('busy');
+        // The household is left (or another address chosen): the one in flight is no longer current, and a new one runs.
+        device.supersede();
+        await expect(device.unlock(address, HOUSEHOLD_PASSWORD)).resolves.toBe('unlocked');
       });
       await first.release();
       await expect(older).resolves.toBe('superseded');
-      // The first-issued secret belongs to whichever answered first at the server; whichever it was, the one kept is
-      // the newer unlock's and the superseded one's device was signed out with its own secret.
+      // The older one's device is signed out with its own secret; the one kept is the newer unlock's.
       const signedOut = gateway.calls.filter((call) => call.route === 'POST /jellypass/household/v1/sign-out').map((call) => call.init.headers[DEVICE]);
       expect(signedOut).toHaveLength(1);
-      expect(storedSecret()?.secret).toBeDefined();
+      expect(started).toBe(2);
       expect(signedOut[0]).not.toBe(storedSecret()!.secret);
       expect(device.stored()?.secret).toBe(storedSecret()!.secret);
     });
@@ -910,5 +822,373 @@ describe('review round 1', () => {
     await start({ 'GET /Users/Public': () => answer(200, PROFILES) });
     expect(store.setItemAsync).not.toHaveBeenCalled();
     expect(store.__items.size).toBe(0);
+  });
+});
+
+describe('review round 2', () => {
+  const prompt = () => shows('Connect to this household?');
+  const signOuts = (gateway: { calls: Call[] }) => gateway.calls.filter((call) => call.route === 'POST /jellypass/household/v1/sign-out');
+  const atAddress = async (routes: Routes) => {
+    const gateway = await start(routes);
+    await type('Household address', 'media.example.com');
+    await press('Continue');
+    await settle();
+    return gateway;
+  };
+  const openLink = async (origin = OTHER_ORIGIN) => {
+    await act(async () => offer!(origin));
+    await settle();
+  };
+
+  describe('a setup link waits for an operation and is shown once afterwards (rules K and L)', () => {
+    it('an unlock in flight holds the link; it shows when the unlock settles and the secret is kept', async () => {
+      const unlockGate = gate();
+      const base = server();
+      await toHousehold({
+        ...base,
+        'POST /jellypass/household/v1/devices': async (call) => {
+          await unlockGate.promise;
+          return base['POST /jellypass/household/v1/devices']!(call);
+        },
+      });
+      await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
+      await press(HOUSEHOLD_TEXT.submit);
+      await openLink();
+      expect(prompt()).toBe(false);
+      expect(shows(HOUSEHOLD_TEXT.title)).toBe(true);
+      await unlockGate.release();
+      await settle();
+      expect(prompt()).toBe(true);
+      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
+      // Cancelled, the sign-in screen is back and shows the picker, not a password step for an unlocked phone.
+      await press('Cancel');
+      await settle();
+      expect(shows('Choose your profile to sign in.')).toBe(true);
+      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
+    });
+
+    it('accepted after the unlock, the link ends the device it made, at its own household', async () => {
+      const unlockGate = gate();
+      const base = server();
+      const gateway = await toHousehold({
+        ...base,
+        'POST /jellypass/household/v1/devices': async (call) => {
+          await unlockGate.promise;
+          return base['POST /jellypass/household/v1/devices']!(call);
+        },
+        'GET /Users/Public': (call) => (call.url.startsWith(OTHER_ORIGIN) ? answer(200, PROFILES) : base['GET /Users/Public']!(call)),
+      });
+      await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
+      await press(HOUSEHOLD_TEXT.submit);
+      await openLink();
+      await unlockGate.release();
+      await settle();
+      await press('Continue');
+      await settle();
+      expect(signOuts(gateway).map((call) => [call.url, call.init.headers[DEVICE]])).toEqual([[`${ORIGIN}/jellypass/household/v1/sign-out`, SECRET]]);
+      expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(false);
+      expect(shows('films.example.net:8443')).toBe(true);
+    });
+
+    it('an unlock that never answers times out, and the link is shown then and not lost', async () => {
+      jest.useFakeTimers();
+      await toHousehold(
+        server([], {
+          'POST /jellypass/household/v1/devices': (call) => new Promise((_resolve, reject) => call.init.signal.addEventListener('abort', () => reject(new TypeError('aborted')))),
+        }),
+      );
+      await type(HOUSEHOLD_TEXT.field, HOUSEHOLD_PASSWORD);
+      await press(HOUSEHOLD_TEXT.submit);
+      await openLink();
+      expect(prompt()).toBe(false);
+      await act(async () => {
+        jest.advanceTimersByTime(21_000);
+      });
+      await settle();
+      expect(prompt()).toBe(true);
+      await press('Cancel');
+      await settle();
+      expect(shows(SIGNIN_ERROR_TEXT.offline)).toBe(true);
+      expect(shows(HOUSEHOLD_TEXT.title)).toBe(true);
+    });
+
+    it('a device sign-out in flight holds the link; it shows when it settles', async () => {
+      keepSecret();
+      const outGate = gate();
+      const gateway = await atAddress(
+        server([SECRET], {
+          'POST /jellypass/household/v1/sign-out': async () => {
+            await outGate.promise;
+            return answer(200, { status: 'signed_out' });
+          },
+        }),
+      );
+      await press(HOUSEHOLD_TEXT.signOutDevice);
+      await openLink();
+      expect(prompt()).toBe(false);
+      await outGate.release();
+      await settle();
+      expect(prompt()).toBe(true);
+      await press('Cancel');
+      await settle();
+      // Signed out: the household password step, with no secret and nothing left of the picker.
+      expect(shows(HOUSEHOLD_TEXT.title)).toBe(true);
+      expect(store.__items.has(DEVICE_SECRET_KEY)).toBe(false);
+      expect(signOuts(gateway)).toHaveLength(1);
+    });
+
+    it('a device sign-out that failed says so after the link was opened and cancelled, and keeps the secret', async () => {
+      keepSecret();
+      const outGate = gate();
+      await atAddress(
+        server([SECRET], {
+          'POST /jellypass/household/v1/sign-out': async () => {
+            await outGate.promise;
+            throw new TypeError('Network request failed');
+          },
+        }),
+      );
+      store.deleteItemAsync.mockImplementation(async (key: string) => {
+        if (key === DEVICE_SECRET_KEY) throw new Error('keychain locked');
+      });
+      await press(HOUSEHOLD_TEXT.signOutDevice);
+      await openLink();
+      await outGate.release();
+      await settle();
+      expect(prompt()).toBe(true);
+      await press('Cancel');
+      await settle();
+      expect(shows('Choose your profile to sign in.')).toBe(true);
+      expect(shows(HOUSEHOLD_TEXT.signOutFailed)).toBe(true);
+      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
+    });
+
+    it('a profile sign-in on a marked household holds the link, and cannot overlap a device sign-out', async () => {
+      keepSecret();
+      const signInGate = gate();
+      const gateway = await atAddress(
+        server([SECRET], {
+          'POST /Users/AuthenticateByName': async () => {
+            await signInGate.promise;
+            return signedInAnswer('Ben');
+          },
+        }),
+      );
+      await press('Ana Lima');
+      await openLink();
+      expect(prompt()).toBe(false);
+      // The household's own operations refuse to start (nothing is sent), and the button is disabled too.
+      expect(isDisabled(HOUSEHOLD_TEXT.signOutDevice)).toBe(true);
+      await expect(householdDevice!.signOut(ADDRESS)).resolves.toBe('busy');
+      expect(signOuts(gateway)).toEqual([]);
+      await signInGate.release();
+      await settle();
+      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
+      expect(signOuts(gateway)).toEqual([]);
+    });
+
+    it('a household without the marker keeps today\'s behaviour: a link opened during a sign-in is shown at once', async () => {
+      const signInGate = gate();
+      await atAddress({
+        'GET /Users/Public': () => answer(200, PROFILES),
+        'POST /Users/AuthenticateByName': async () => {
+          await signInGate.promise;
+          return signedInAnswer('Ben');
+        },
+        'GET /jellypass/app/v1/me': ME,
+      });
+      await press('Ana Lima');
+      await openLink();
+      expect(prompt()).toBe(true);
+      await signInGate.release();
+      await settle();
+    });
+  });
+
+  describe('results are applied by the household, not by a screen (rule M)', () => {
+    it('a 429 that arrives while the link prompt is open still holds the buttons', async () => {
+      const listGate = gate();
+      let lists = 0;
+      const base = server();
+      await atAddressWith({
+        ...base,
+        'GET /Users/Public': async (call) => {
+          lists += 1;
+          if (lists === 1) {
+            await listGate.promise;
+            return answer(429, { error: 'too_many_requests' }, { 'Retry-After': '60' });
+          }
+          return base['GET /Users/Public']!(call);
+        },
+      });
+      await openLink();
+      expect(prompt()).toBe(true);
+      await listGate.release();
+      await settle();
+      expect(householdDevice!.isHeld(ORIGIN)).toBe(true);
+      await press('Cancel');
+      await settle();
+      expect(shows(HOUSEHOLD_TEXT.title)).toBe(true);
+      expect(isDisabled(HOUSEHOLD_TEXT.submit)).toBe(true);
+    });
+
+    async function atAddressWith(routes: Routes) {
+      await start(routes);
+      await type('Household address', 'media.example.com');
+      await press('Continue');
+    }
+  });
+
+  describe('profile list checks are latest-wins (rule N, finding 6)', () => {
+    it('an older answer arriving last restores neither the marker nor anything else', async () => {
+      keepSecret();
+      const olderGate = gate();
+      let lists = 0;
+      const gateway = await start(
+        server([SECRET], {
+          'GET /Users/Public': async () => {
+            lists += 1;
+            if (lists === 1) {
+              await olderGate.promise;
+              return answer(200, PROFILES, MARK);
+            }
+            return answer(200, PROFILES);
+          },
+          'POST /Users/AuthenticateByName': () => signedInAnswer('Ben'),
+        }),
+      );
+      const device = householdDevice!;
+      let older!: ReturnType<HouseholdDevice['check']>;
+      await act(async () => {
+        older = device.check(ADDRESS);
+        // Let the older look's list request go out (and wait at its gate) before the newer one begins.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        // The newer look sees no marker and finishes first.
+        await expect(device.check(ADDRESS)).resolves.toMatchObject({ kind: 'ordinary' });
+      });
+      await olderGate.release();
+      await expect(older).resolves.toEqual({ kind: 'stale' });
+      await device.api(ADDRESS).signIn('ben', '');
+      expect(gateway.calls.find((call) => call.route === 'POST /Users/AuthenticateByName')!.init.headers[DEVICE]).toBeUndefined();
+    });
+
+    it('a cancelled look starts no further request', async () => {
+      keepSecret();
+      const listGate = gate();
+      const gateway = await start(
+        server([SECRET], {
+          'GET /Users/Public': async () => {
+            await listGate.promise;
+            return answer(200, PROFILES, MARK);
+          },
+        }),
+      );
+      const controller = new AbortController();
+      let look!: ReturnType<HouseholdDevice['check']>;
+      await act(async () => {
+        look = householdDevice!.check(ADDRESS, controller.signal);
+        look.catch(() => undefined);
+      });
+      controller.abort();
+      await listGate.release();
+      await expect(look).rejects.toMatchObject({ name: 'AbortError' });
+      expect(gateway.routes()).toEqual(['GET /Users/Public']);
+    });
+
+    it('a status answer is about the secret it was sent with: a secret stored meanwhile is kept and looked at again', async () => {
+      const statusGate = gate();
+      const base = server();
+      let statuses = 0;
+      const gateway = await toHousehold({
+        ...base,
+        'GET /jellypass/household/v1/status': async (call) => {
+          statuses += 1;
+          const decided = base['GET /jellypass/household/v1/status']!(call);
+          if (statuses === 2) await statusGate.promise;
+          return decided;
+        },
+      });
+      const device = householdDevice!;
+      let look!: ReturnType<HouseholdDevice['check']>;
+      await act(async () => {
+        look = device.check(ADDRESS);
+      });
+      await settle();
+      await act(async () => {
+        // The unlock happens while the look's status is out (no secret was sent with it).
+        await expect(device.unlock(ADDRESS, HOUSEHOLD_PASSWORD)).resolves.toBe('unlocked');
+      });
+      await statusGate.release();
+      await expect(look).resolves.toMatchObject({ kind: 'picker' });
+      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
+      expect(signOuts(gateway)).toEqual([]);
+    });
+  });
+
+  describe('the secret\'s own origin (rule O, finding 4)', () => {
+    it('after a restart, accepting a setup link to the same household does not end its device', async () => {
+      keepSecret();
+      const gateway = await start(server([SECRET]));
+      expect(shows('Connect to your household')).toBe(true);
+      await openLink(ORIGIN);
+      expect(prompt()).toBe(true);
+      await press('Continue');
+      await settle();
+      expect(signOuts(gateway)).toEqual([]);
+      expect(storedSecret()).toEqual({ address: ORIGIN, secret: SECRET });
+      expect(shows('Choose your profile to sign in.')).toBe(true);
+    });
+  });
+
+  describe('a start-up read of the secret that failed (rule P, finding 5)', () => {
+    it('is read again before the secret is first used, and before another household overwrites it', async () => {
+      keepSecret();
+      let first = true;
+      store.getItemAsync.mockImplementation(async (key: string, options?: unknown) => {
+        if (key === DEVICE_SECRET_KEY && first) {
+          first = false;
+          throw new Error('keychain locked');
+        }
+        return storeCalls.get(key, options);
+      });
+      const gateway = await start(server([SECRET], {}, [NEXT_SECRET]));
+      await type('Household address', 'films.example.net:8443');
+      await press('Continue');
+      await settle();
+      // The second read found the live device at the first household; it was not mistaken for "none".
+      expect(shows(HOUSEHOLD_TEXT.title)).toBe(true);
+      expect(householdDevice!.stored()).toEqual(expect.objectContaining({ secret: SECRET }));
+      await unlock();
+      expect(signOuts(gateway).map((call) => [call.url, call.init.headers[DEVICE]])).toEqual([[`${ORIGIN}/jellypass/household/v1/sign-out`, SECRET]]);
+      expect(storedSecret()).toEqual({ address: OTHER_ORIGIN, secret: NEXT_SECRET });
+    });
+
+    it('carries on when it still cannot be read', async () => {
+      keepSecret();
+      store.getItemAsync.mockImplementation(async (key: string, options?: unknown) => {
+        if (key === DEVICE_SECRET_KEY) throw new Error('keychain locked');
+        return storeCalls.get(key, options);
+      });
+      const gateway = await start(server([], { 'GET /Users/Public': () => answer(200, PROFILES) }));
+      await type('Household address', 'media.example.com');
+      await press('Continue');
+      await settle();
+      expect(shows('Choose your profile to sign in.')).toBe(true);
+      expect(gateway.routes()).toEqual(['GET /Users/Public']);
+    });
+
+    it('a start-up read that finishes after the provider is gone assigns nothing', async () => {
+      const readGate = gate();
+      store.getItemAsync.mockImplementation(async (key: string, options?: unknown) => {
+        if (key === DEVICE_SECRET_KEY) await readGate.promise;
+        return storeCalls.get(key, options);
+      });
+      keepSecret();
+      await start(server());
+      const device = householdDevice!;
+      await mounted!.unmount();
+      await readGate.releaseUnmounted();
+      expect(device.stored()).toBeUndefined();
+    });
   });
 });
