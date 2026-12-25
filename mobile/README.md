@@ -89,19 +89,23 @@ is the device model the sign-in already uses) answers once with a device secret.
 logged; it has its own field state, emptied as it is sent and on every step change, and the field cannot be edited
 while an unlock is out. The app does not limit its length: the server decides.
 
-Everything about this phone's place in the household lives in one object, `src/session/household-device.ts`, owned by
-the session provider, not by a screen: the secret, the operation in flight, the household's marker, the last outcome and
-a 429's hold (by address, in memory). Every result is applied there, so none depends on a screen still being on show.
-One flag covers the household's operations (an unlock, a device sign-out, and a profile sign-in on a household whose
-list carried the marker): each checks and takes it before its first await, so none starts while another runs. A setup
-link opened meanwhile waits and is shown once the operation settles (each is time-bounded), so the sign-in screen never
-goes away in the middle of one; a household without the marker behaves as before, links included. Choosing another
-address, leaving the household or the provider going away supersedes the operation in flight: an unlock that still
-succeeds is never kept (its own secret signs that device out). Profile list checks are latest-wins: an older one writes
-nothing, and a cancelled one starts no further request. A status answer acts only on the secret that was sent with its
-request; if the secret changed meanwhile the look is repeated. If reading the credential item at start-up failed, it is
-read again before the secret is first used and before a device is ended or overwritten (and if it still cannot be read
-the app carries on).
+Everything the sign-in screens show lives in one controller, `src/session/signin-controller.ts`, owned by the session
+provider: the step (loading, failed, picker, a profile's password, name, household password), the profiles, the
+household's marker, the operation in flight, the message, a 429's hold (by address, in memory) and the device secret.
+The sign-in screen is only a view of it and keeps nothing but what is typed in its fields, so a screen that the router or
+a setup link puts in its place (the connect route replaces itself with a new one) shows the true state, and every result
+lands in the controller whichever screen is on show. A screen that mounts loads the profile list as before, unless an
+operation of a household that asks for its password, or a 429's hold, is running: then it shows that and asks nothing.
+One operation runs at a time (an unlock, a device sign-out or a profile sign-in, each taking the one slot before its
+first await), and while one runs the screen's other actions, Change household included, wait. Setup links are offered
+at any time, as before. One function moves between households (a typed address, an accepted link, Change household):
+it stops accepting the old household's results, signs the profile out, reads the secret's credential item again if the
+start-up read failed, ends the device the secret belongs to unless that is the household the app is going to (bounded,
+best effort, then deletes exactly that item), and goes on. An unlock that succeeds after that, or after the provider has
+gone, is never kept: its own secret signs that device out. A profile sign-in answered after the provider has gone is
+revoked, not kept. Profile list checks are latest-wins: a cancelled or superseded one writes nothing. A status answer
+acts only on the secret that was sent with its request. A household without the marker behaves as before, except that
+a 429's hold now outlasts the screen.
 
 The secret is kept in its own `expo-secure-store` item (same options as the session), bound to the household's exact
 origin. It is sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a repeat

@@ -31,6 +31,11 @@ build.
   includes household sign-in; app versions before this one cannot sign in to a
   household that asks for it.
 
+### Changed
+
+- After too many sign-in attempts, the wait the household asks for now still
+  applies when a setup link is opened and cancelled meanwhile.
+
 ## [1.6.2] - 2026-12-23
 
 A patch release: the app now tells the household's server which device it is, so

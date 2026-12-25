@@ -1,4 +1,4 @@
-// The phone app's household sign-in, end to end: the app's real household device object and sign-in and API modules
+// The phone app's household sign-in, end to end: the app's real sign-in controller and sign-in and API modules
 // (mobile/src, bundled in memory with esbuild; only expo-secure-store and expo/fetch are replaced, the first by a map)
 // against this repository's real gateway with household sign-in on and the tests' fake Jellyfin. Only the transport is
 // rerouted: https://<household host> goes to the local listener with that Host header. Every person, password and
@@ -22,7 +22,7 @@ let app_;
 before(async () => {
   const dir = await makeTempDir(null, 'jfa-mobile-household-');
   await writeFile(path.join(dir, 'entry.ts'), [
-    `export { createHouseholdDevice } from ${JSON.stringify(path.join(MOBILE_SRC, 'session/household-device.ts'))};`,
+    `export { createSignInController } from ${JSON.stringify(path.join(MOBILE_SRC, 'session/signin-controller.ts'))};`,
     `export { createSignInApi, SignInError } from ${JSON.stringify(path.join(MOBILE_SRC, 'signin/signin-api.ts'))};`,
     `export { createApiClient } from ${JSON.stringify(path.join(MOBILE_SRC, 'api/client.ts'))};`,
     `export { parseHouseholdAddress } from ${JSON.stringify(path.join(MOBILE_SRC, 'api/address.ts'))};`,
@@ -47,11 +47,12 @@ before(async () => {
   app_ = modules;
 });
 
-/** The app's household device on `app`, reaching the household through `log`ged local requests. */
+/** The app's sign-in controller on `app`, reaching the household through `log`ged local requests. */
 function phone(app) {
-  const { createHouseholdDevice, createSignInApi, parseHouseholdAddress } = app_;
+  const { createSignInController, createSignInApi, parseHouseholdAddress } = app_;
   const address = parseHouseholdAddress(ORIGIN);
   const log = [];
+  const signedIn = [];
   const fetch = async (url, init) => {
     assert.ok(url.startsWith(`${ORIGIN}/`), `only the household origin: ${url}`);
     assert.equal(init.redirect, 'manual');
@@ -60,47 +61,68 @@ function phone(app) {
     log.push({ route, secret: init.headers[DEVICE], status: answer.status });
     return { status: answer.status, headers: { get: (name) => [answer.headers[name.toLowerCase()]].flat()[0] ?? null }, text: async () => answer.text };
   };
-  const device = createHouseholdDevice({
-    now: Date.now,
+  const signin = createSignInController();
+  signin.configure({
     createApi: (target, secrets) => createSignInApi({ address: target, identity: async () => IDENTITY, fetch, deviceSecret: secrets.device, signInSecret: secrets.signIn }),
+    epoch: () => 0,
+    complete: async (_address, result) => void signedIn.push(result),
   });
-  return { device, address, log, fetch, routes: () => log.map((entry) => entry.route) };
+  /**
+   * Signs `name` in: from the picker with its password step, or (no password: the fake Jellyfin lists every member as
+   * having one) by name. Resolves to the token.
+   */
+  async function signInAs(name, password) {
+    const profile = signin.getSnapshot().profiles.find((entry) => entry.name === name);
+    assert.ok(profile, `${name} is listed`);
+    if (password) {
+      await signin.choose(profile);
+      await signin.submitPassword(password);
+    } else {
+      signin.showName();
+      await signin.submitName(name, '');
+    }
+    const result = signedIn.pop();
+    assert.ok(result?.token, `${name} signed in`);
+    return result.token;
+  }
+  return { signin, address, log, fetch, signInAs, step: () => signin.getSnapshot().step, routes: () => log.map((entry) => entry.route) };
 }
 
 describe('phone app against a real household gateway', () => {
   it('a household that does not ask: ordinary sign-in, no household call, no secret', async (t) => {
     const app = await startApp(t, appWorld());
-    const { device, address, log } = phone(app);
-    const found = await device.check(address);
-    assert.equal(found.kind, 'ordinary');
-    assert.ok(found.profiles.length >= 2);
-    const alice = await device.api(address).signIn('Alice', 'alice-pass');
-    assert.ok(alice.token);
+    const { signin, address, log, signInAs, step } = phone(app);
+    await signin.enter(address);
+    assert.equal(step().kind, 'picker');
+    assert.equal(signin.getSnapshot().marked, false);
+    assert.ok(signin.getSnapshot().profiles.length >= 2);
+    await signInAs('Alice', 'alice-pass');
     assert.deepEqual(log.map((entry) => entry.route), ['GET /Users/Public', 'POST /Users/AuthenticateByName']);
     assert.ok(log.every((entry) => entry.secret === undefined));
-    assert.equal(device.stored(), undefined);
+    assert.equal(await app_.readDeviceSecret(), undefined);
   });
 
   it('a household that asks: password step, unlock, picker, profile sign-in, app call, profile sign-out keeps the device', async (t) => {
     const app = await startApp(t, appWorld());
     await turnOn(app);
-    const { device, address, log, fetch } = phone(app);
-    assert.deepEqual(await device.check(address), { kind: 'password', again: false });
-    assert.equal(await device.unlock(address, 'not the household password'), 'failed');
-    assert.equal(device.snapshot().notice, 'household_password');
-    assert.equal(await device.unlock(address, PASSWORD), 'unlocked');
-    assert.match(device.stored().secret, /^jpd_[A-Za-z0-9_-]{43}$/);
-    const picker = await device.check(address);
-    assert.equal(picker.kind, 'picker');
-    assert.ok(picker.profiles.length >= 2);
-    const alice = await device.api(address).signIn('Alice', 'alice-pass');
-    const client = app_.createApiClient({ address, token: () => alice.token, fetch });
+    const { signin, address, log, fetch, signInAs, step } = phone(app);
+    await signin.enter(address);
+    assert.deepEqual(step(), { kind: 'household', again: false });
+    await signin.unlock('not the household password');
+    assert.equal(signin.getSnapshot().notice, 'household_password');
+    await signin.unlock(PASSWORD);
+    assert.match((await app_.readDeviceSecret()).secret, /^jpd_[A-Za-z0-9_-]{43}$/);
+    assert.equal(step().kind, 'picker');
+    assert.equal(signin.getSnapshot().marked, true);
+    assert.ok(signin.getSnapshot().profiles.length >= 2);
+    const alice = await signInAs('Alice', 'alice-pass');
+    const client = app_.createApiClient({ address, token: () => alice, fetch });
     assert.ok((await client.me()).apiVersion >= 1);
-    await device.api(address).signOut(alice.token);
-    // The device is still unlocked: another profile signs in with no household password.
-    assert.equal((await device.check(address)).kind, 'picker');
-    const ann = await device.api(address).signIn('Ann', '');
-    assert.ok(ann.token);
+    await app_.createSignInApi({ address, identity: async () => IDENTITY, fetch }).signOut(alice);
+    // The device is still unlocked: a new screen shows the picker, and another profile signs in with no household password.
+    await signin.enter(address);
+    assert.equal(step().kind, 'picker');
+    assert.ok(await signInAs('Ann', ''));
     // The secret went only where the contract says, and never in a URL.
     const allowed = /^(GET \/Users\/Public|GET \/jellypass\/household\/v1\/status|POST \/Users\/AuthenticateByName|POST \/jellypass\/household\/v1\/devices)$/;
     assert.ok(log.filter((entry) => entry.secret !== undefined).every((entry) => allowed.test(entry.route)));
@@ -111,17 +133,20 @@ describe('phone app against a real household gateway', () => {
   it('signing the device out, and leaving the household, end it at the household and delete the secret', async (t) => {
     const app = await startApp(t, appWorld());
     await turnOn(app);
-    const { device, address, fetch } = phone(app);
-    await device.unlock(address, PASSWORD);
-    assert.equal(await device.signOut(address), 'done');
-    assert.equal(device.stored(), undefined);
+    const { signin, address, fetch, step } = phone(app);
+    await signin.enter(address);
+    await signin.unlock(PASSWORD);
+    assert.equal(step().kind, 'picker');
+    await signin.signOutDevice();
     assert.equal(await app_.readDeviceSecret(), undefined);
-    assert.deepEqual(await device.check(address), { kind: 'password', again: false });
-    await device.unlock(address, PASSWORD);
-    const secret = device.stored().secret;
-    assert.equal((await app_.readDeviceSecret()).secret, secret);
-    await device.leave();
-    assert.equal(device.stored(), undefined);
+    assert.deepEqual(step(), { kind: 'household', again: false });
+    await signin.unlock(PASSWORD);
+    const { secret } = await app_.readDeviceSecret();
+    // Leaving for no household (Change household): the old household's work stops, then its device is ended.
+    signin.stop();
+    assert.equal(signin.mustEnd(undefined), true);
+    await signin.endDevice(undefined);
+    assert.equal(signin.mustEnd(undefined), false);
     // The stored item is gone, and the gateway refuses the old secret: it lists no one and says the device is not unlocked.
     assert.equal(await app_.readDeviceSecret(), undefined);
     const old = app_.createSignInApi({ address, identity: async () => IDENTITY, fetch, deviceSecret: () => secret });
@@ -133,23 +158,30 @@ describe('phone app against a real household gateway', () => {
   it('the household ending every device: the phone learns it from the status, forgets the secret and says "again"', async (t) => {
     const app = await startApp(t, appWorld());
     await turnOn(app);
-    const { device, address } = phone(app);
-    await device.unlock(address, PASSWORD);
+    const { signin, address, step } = phone(app);
+    await signin.enter(address);
+    await signin.unlock(PASSWORD);
     const answer = await adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices');
     assert.equal(answer.status, 200, answer.text);
-    assert.deepEqual(await device.check(address), { kind: 'password', again: true });
-    assert.equal(device.stored(), undefined);
-    assert.equal(await device.unlock(address, PASSWORD), 'unlocked');
+    await signin.enter(address);
+    assert.deepEqual(step(), { kind: 'household', again: true });
+    assert.equal(await app_.readDeviceSecret(), undefined);
+    await signin.unlock(PASSWORD);
+    assert.equal(step().kind, 'picker');
   });
 
   it('the household turning the requirement off while the password step is open: the unlock says not set up, the list is ordinary', async (t) => {
     const app = await startApp(t, appWorld());
     await turnOn(app);
-    const { device, address } = phone(app);
-    assert.equal((await device.check(address)).kind, 'password');
+    const { signin, address, step, routes } = phone(app);
+    await signin.enter(address);
+    assert.equal(step().kind, 'household');
     await setRequired(app, false);
-    assert.equal(await device.unlock(address, PASSWORD), 'failed');
-    assert.equal(device.snapshot().notice, 'not_set_up');
-    assert.equal((await device.check(address)).kind, 'ordinary');
+    await signin.unlock(PASSWORD);
+    // The 409 "not set up" loads the list once more, which no longer carries the marker: ordinary sign-in.
+    assert.equal(step().kind, 'picker');
+    assert.equal(signin.getSnapshot().marked, false);
+    assert.equal(signin.getSnapshot().notice, undefined);
+    assert.deepEqual(routes().slice(-2), ['POST /jellypass/household/v1/devices', 'GET /Users/Public']);
   });
 });

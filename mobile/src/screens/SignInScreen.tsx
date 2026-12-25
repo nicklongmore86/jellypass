@@ -1,359 +1,207 @@
 // The PWA's sign-in (app/src/signin.ts), for one household address: its profile picker (the members the gateway lists,
 // with a password step for members who have one and a single tap for members marked passwordless), and sign-in by name
 // and password for a member the picker does not list (Jellyfin's hidden users), the first screen when it lists nobody.
-// Sign-in is always by name (POST /Users/AuthenticateByName), never by a user's ID. Every message is fixed text.
+// Sign-in is always by name (POST /Users/AuthenticateByName), never by a user's ID. Every message is fixed text. On a
+// household that asks for its password first, the household password step comes before the picker, and the picker
+// offers to sign this phone out of the household.
 //
-// A 429 that says how long to wait (Retry-After) holds the buttons that would try again until then; the app never
-// retries by itself.
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+// This screen is only a view of the sign-in controller (src/session/signin-controller.ts), which the session provider
+// owns: the step, the profiles, what is in flight, the message and a 429's hold are all the controller's, so a screen
+// the router or a setup link puts in this one's place shows the same. The screen keeps only what is typed in its
+// fields, each step's own, so nothing typed is carried to another step.
+import { useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { HouseholdAddress } from '../api/address';
 import { useSession } from '../session/SessionProvider';
-import { SignInError, type Profile, type SignInErrorKind } from '../signin/signin-api';
+import type { SignInController, SignInNotice, SignInStep, SignInView } from '../session/signin-controller';
+import type { Profile } from '../signin/signin-api';
 import { HOUSEHOLD_TEXT, initials, SIGNIN_ERROR_TEXT, SIGNIN_NAME_TEXT } from '../signin/wording';
 import { Body, Button, Field, Heading, Message, Page } from '../ui';
 import { colors, layout, radii, spacing, typography } from '@/theme';
 
-type Step =
-  | { kind: 'loading' }
-  | { kind: 'failed'; problem: SignInErrorKind }
-  | { kind: 'picker' }
-  /** The household asks for its password and this phone has not entered it (`again`: it had, or the sign-in expired). */
-  | { kind: 'household'; again: boolean }
-  | { kind: 'password'; profile: Profile }
-  | { kind: 'name' };
+function noticeText(notice: SignInNotice | undefined, step: SignInStep['kind']): string {
+  if (notice === undefined) return '';
+  if (notice === 'sign_out_failed') return HOUSEHOLD_TEXT.signOutFailed;
+  if (notice === 'name_missing') return SIGNIN_NAME_TEXT.missing;
+  // The name form's refusal cannot say whether the name or the password was wrong.
+  if (notice === 'invalid' && step === 'name') return SIGNIN_NAME_TEXT.invalid;
+  return SIGNIN_ERROR_TEXT[notice];
+}
 
-function failureOf(error: unknown): SignInError {
-  return error instanceof SignInError ? error : new SignInError('unavailable');
+interface StepProps {
+  signin: SignInController;
+  view: SignInView;
+  /** An operation is in flight: the other actions wait. */
+  busy: boolean;
+  where: ReactNode;
+  changeLink: ReactNode;
+  deviceAction: ReactNode;
+  intro: (signedOut: string, again: string) => string;
+  message: string;
 }
 
 export function SignInScreen({ address, expired }: { address: HouseholdAddress; expired: boolean }) {
-  const session = useSession();
-  const { signInApi, completeSignIn, householdDevice: device, changeHousehold, epoch } = session;
-  const [api] = useState(() => signInApi(address));
-  const { origin } = address;
-  const [step, setStep] = useState<Step>({ kind: 'loading' });
-  const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
-  // Whether the household asks for its password (the picker then offers to sign this phone out of it).
-  const [householdSignIn, setHouseholdSignIn] = useState(false);
-  const [name, setName] = useState('');
+  const { signin, changeHousehold } = useSession();
+  const view = useSyncExternalStore(signin.subscribe, signin.getSnapshot, signin.getSnapshot);
+
+  // Before the first paint, so a screen never shows an earlier visit's step for a frame.
+  useLayoutEffect(() => {
+    void signin.enter(address);
+  }, [signin, address]);
+
+  const step: SignInStep = view.address?.origin === address.origin ? view.step : { kind: 'loading' };
+  const busy = view.operation !== undefined;
+  const props: StepProps = {
+    signin,
+    view,
+    busy,
+    where: <Body>{address.host}</Body>,
+    changeLink: <Button label="Change household" secondary disabled={busy} onPress={() => void changeHousehold()} />,
+    deviceAction: view.marked ? (
+      <Button label={HOUSEHOLD_TEXT.signOutDevice} secondary disabled={busy} onPress={() => void signin.signOutDevice()} />
+    ) : null,
+    intro: (signedOut, again) => (expired ? again : signedOut),
+    message: noticeText(view.notice, step.kind),
+  };
+
+  switch (step.kind) {
+    case 'loading':
+      return (
+        <Page>
+          <Heading title="Sign in" intro="Loading…" />
+          {props.where}
+        </Page>
+      );
+    case 'failed':
+      return (
+        <Page>
+          <Heading title="Sign in" />
+          {props.where}
+          <Message text={SIGNIN_ERROR_TEXT[step.problem]} />
+          <Button label="Try again" disabled={view.held} onPress={() => void signin.retry()} />
+          {props.changeLink}
+        </Page>
+      );
+    case 'household':
+      return <HouseholdStep {...props} again={step.again || expired} />;
+    case 'picker':
+      return <PickerStep {...props} />;
+    case 'password':
+      return <PasswordStep key={step.profile.id} {...props} profile={step.profile} />;
+    case 'name':
+      return <NameStep {...props} />;
+  }
+}
+
+function HouseholdStep({ signin, view, busy, where, changeLink, message, again }: StepProps & { again: boolean }) {
+  // Its own state, never Jellyfin's password field; emptied as it is sent, and gone with the step.
   const [password, setPassword] = useState('');
-  // The household password has its own state: never Jellyfin's password field, and emptied as it is sent.
-  const [householdPassword, setHouseholdPassword] = useState('');
-  const view = useSyncExternalStore(device.subscribe, device.snapshot, device.snapshot);
-  // An operation of the household's is in flight (an unlock, a device sign-out, a profile sign-in on a marked household).
-  const working = view.busy;
-  // A 429's hold is the household's (it outlasts this screen); the buttons that would try again wait for it.
-  const held = device.isHeld(origin);
-  // The outcome of the last unlock or device sign-out, which the household keeps for whichever screen is showing.
-  const noticeText = view.notice === undefined ? '' : view.notice === 'sign_out_failed' ? HOUSEHOLD_TEXT.signOutFailed : SIGNIN_ERROR_TEXT[view.notice];
-  const mounted = useRef(true);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  /** A 429 that says how long to wait holds the buttons that would try again until then. */
-  const hold = useCallback(
-    (failure: SignInError) => {
-      const seconds = failure.kind === 'rate_limited' ? failure.retryAfterSeconds : undefined;
-      if (seconds) device.hold(origin, seconds);
-    },
-    [device, origin],
-  );
-
-  // What is typed in a step is not carried to the next: every move empties the household password.
-  const go = useCallback((next: Step) => {
-    setHouseholdPassword('');
-    setStep(next);
-  }, []);
-
-  /** Looks at the household: the picker, the name step when it lists nobody, the household password step, or the failure. */
-  const load = useCallback(
-    (signal?: AbortSignal) =>
-      device.check(address, signal).then(
-        (found) => {
-          // A newer look has begun (it will say), or this one was cancelled: nothing is applied here.
-          if (found.kind === 'stale' || signal?.aborted || !mounted.current) return;
-          setHouseholdSignIn(found.kind !== 'ordinary');
-          if (found.kind === 'password') {
-            setHouseholdPassword('');
-            setMessage('');
-            go({ kind: 'household', again: found.again || expired });
-            return;
-          }
-          setMessage('');
-          setProfiles(found.profiles);
-          go(found.profiles.length ? { kind: 'picker' } : { kind: 'name' });
-        },
-        (error: unknown) => {
-          if (signal?.aborted || !mounted.current) return;
-          go({ kind: 'failed', problem: failureOf(error).kind });
-        },
-      ),
-    [device, address, expired, go],
-  );
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
-  }, [load]);
-
-  /** Signs in; resolves to the failure, or undefined once the app has the sign-in (and has moved on). */
-  async function attempt(username: string, secret: string): Promise<SignInError | undefined> {
-    setBusy(true);
-    setMessage('');
-    // Where the app is as the sign-in goes out: if it has moved on by the answer, the sign-in is not kept.
-    const sentAt = epoch();
-    try {
-      // On a household that asks for its password this is an operation in flight (setup links wait for it).
-      await device.profileSignIn(address, async () => {
-        const result = await api.signIn(username, secret);
-        await completeSignIn(address, result, sentAt);
-      });
-      return undefined;
-    } catch (error) {
-      const failure = failureOf(error);
-      if (mounted.current) hold(failure);
-      // The household no longer has this phone unlocked: ask it again which screen this is.
-      if (failure.kind === 'locked' && mounted.current) {
-        go({ kind: 'loading' });
-        void load();
-      }
-      return failure;
-    } finally {
-      if (mounted.current) setBusy(false);
-    }
-  }
-
-  /** Unlocks with the household password. The household keeps the secret and the outcome; the screen then looks again. */
-  async function unlock(secret: string) {
-    setMessage('');
-    const outcome = await device.unlock(address, secret);
-    if (!mounted.current) return;
-    // A 409 "not set up" says it asks for no password after all: look at the list once more. Ordinary sign-in shows if the
-    // marker is gone; otherwise this step stays, with the outcome.
-    if (outcome === 'unlocked' || (outcome === 'failed' && device.snapshot().notice === 'not_set_up')) {
-      if (outcome === 'unlocked') go({ kind: 'loading' });
-      void load();
-    }
-  }
-
-  /** Signs this phone out of the household; done, the household password step shows, otherwise the outcome says so. */
-  async function leaveHousehold() {
-    setMessage('');
-    const outcome = await device.signOut(address);
-    if (!mounted.current || outcome !== 'done') return;
-    go({ kind: 'loading' });
-    void load();
-  }
-
-  const blocked = busy || held || working;
-  const deviceAction = householdSignIn ? (
-    <Button label={HOUSEHOLD_TEXT.signOutDevice} secondary disabled={busy || working} onPress={() => void leaveHousehold()} />
-  ) : null;
-  const intro = (signedOut: string, again: string) => (expired ? again : signedOut);
-  const changeLink = <Button label="Change household" secondary disabled={busy} onPress={() => void changeHousehold()} />;
-  const where = <Body>{address.host}</Body>;
-
-  if (step.kind === 'loading') {
-    return (
-      <Page>
-        <Heading title="Sign in" intro="Loading…" />
-        {where}
-      </Page>
-    );
-  }
-
-  if (step.kind === 'failed') {
-    return (
-      <Page>
-        <Heading title="Sign in" />
-        {where}
-        <Message text={SIGNIN_ERROR_TEXT[step.problem]} />
-        <Button
-          label="Try again"
-          disabled={held}
-          onPress={() => {
-            go({ kind: 'loading' });
-            void load();
-          }}
-        />
-        {changeLink}
-      </Page>
-    );
-  }
-
-  if (step.kind === 'household') {
-    const submit = () => {
-      // Refused while one is under way: two taps before the button is drawn disabled send one unlock.
-      if (held || device.snapshot().busy) return;
-      // Emptied as it is read: the password is held by nothing but the one call that sends it.
-      const secret = householdPassword;
-      setHouseholdPassword('');
-      if (!secret) {
-        setMessage(SIGNIN_ERROR_TEXT.household_password);
-        return;
-      }
-      void unlock(secret);
-    };
-    return (
-      <Page>
-        <Heading title={HOUSEHOLD_TEXT.title} intro={step.again ? HOUSEHOLD_TEXT.introAgain : HOUSEHOLD_TEXT.intro} />
-        {where}
-        <Field
-          label={HOUSEHOLD_TEXT.field}
-          value={householdPassword}
-          onChangeText={setHouseholdPassword}
-          onSubmitEditing={submit}
-          editable={!working}
-          secureTextEntry
-          autoComplete="current-password"
-          textContentType="password"
-          autoCapitalize="none"
-          autoCorrect={false}
-          returnKeyType="go"
-          autoFocus
-        />
-        <Message text={message || noticeText} />
-        <Button label={view.unlocking ? HOUSEHOLD_TEXT.submitting : HOUSEHOLD_TEXT.submit} disabled={held || working} onPress={submit} />
-        {changeLink}
-      </Page>
-    );
-  }
-
-  if (step.kind === 'picker') {
-    const choose = (profile: Profile) => {
-      if (profile.hasPassword) {
-        setPassword('');
-        setMessage('');
-        go({ kind: 'password', profile });
-        return;
-      }
-      void attempt(profile.name, '').then((failure) => {
-        if (!failure || !mounted.current) return;
-        // A member who was passwordless and no longer is gets the password step rather than a dead end.
-        if (failure.kind === 'invalid') {
-          setPassword('');
-          go({ kind: 'password', profile });
-        }
-        setMessage(SIGNIN_ERROR_TEXT[failure.kind]);
-      });
-    };
-    return (
-      <Page>
-        <Heading
-          title="Sign in"
-          intro={intro('Choose your profile to sign in.', 'Your sign-in has expired. Choose your profile to sign in again.')}
-        />
-        {where}
-        <View style={styles.profiles}>
-          {profiles.map((profile) => (
-            <Pressable
-              key={profile.id}
-              accessibilityRole="button"
-              accessibilityLabel={profile.name}
-              accessibilityState={{ disabled: blocked }}
-              disabled={blocked}
-              onPress={() => choose(profile)}
-              style={({ pressed }) => [styles.profile, (pressed || blocked) && styles.dimmed]}
-            >
-              <View style={styles.avatar} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                <Text style={styles.avatarText}>{initials(profile.name)}</Text>
-              </View>
-              <Text style={styles.profileName} numberOfLines={2}>
-                {profile.name}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-        <Message text={message || noticeText} />
-        {/* Jellyfin leaves hidden members off the list; they, and anyone who prefers to, sign in by name. */}
-        <Button
-          label="Sign in with a different name"
-          secondary
-          disabled={busy}
-          onPress={() => {
-            setName('');
-            setPassword('');
-            setMessage('');
-            go({ kind: 'name' });
-          }}
-        />
-        {deviceAction}
-        {changeLink}
-      </Page>
-    );
-  }
-
-  if (step.kind === 'password') {
-    const { profile } = step;
-    const submit = () => {
-      if (blocked) return;
-      // The field is emptied as it is read, so the password is held by nothing but the one call that sends it.
-      const secret = password;
-      setPassword('');
-      if (!secret) {
-        setMessage(SIGNIN_ERROR_TEXT.invalid);
-        return;
-      }
-      void attempt(profile.name, secret).then((failure) => {
-        if (failure && mounted.current) setMessage(SIGNIN_ERROR_TEXT[failure.kind]);
-      });
-    };
-    return (
-      <Page>
-        <Heading title={`Sign in as ${profile.name}`} intro="Enter your Jellyfin password." />
-        {where}
-        <Field
-          label="Password"
-          value={password}
-          onChangeText={setPassword}
-          onSubmitEditing={submit}
-          secureTextEntry
-          autoComplete="current-password"
-          textContentType="password"
-          autoCapitalize="none"
-          autoCorrect={false}
-          returnKeyType="go"
-          maxLength={256}
-          autoFocus
-        />
-        <Message text={message} />
-        <Button label={busy ? 'Signing in…' : 'Sign in'} disabled={blocked} onPress={submit} />
-        <Button
-          label="Choose another profile"
-          secondary
-          disabled={busy}
-          onPress={() => {
-            setPassword('');
-            setMessage('');
-            go({ kind: 'picker' });
-          }}
-        />
-      </Page>
-    );
-  }
-
-  const submitName = () => {
-    if (blocked) return;
-    const username = name.trim();
+  const submit = () => {
     const secret = password;
     setPassword('');
-    if (!username) {
-      setMessage(SIGNIN_NAME_TEXT.missing);
-      return;
-    }
-    void attempt(username, secret).then((failure) => {
-      if (failure && mounted.current) setMessage(failure.kind === 'invalid' ? SIGNIN_NAME_TEXT.invalid : SIGNIN_ERROR_TEXT[failure.kind]);
-    });
+    void signin.unlock(secret);
+  };
+  return (
+    <Page>
+      <Heading title={HOUSEHOLD_TEXT.title} intro={again ? HOUSEHOLD_TEXT.introAgain : HOUSEHOLD_TEXT.intro} />
+      {where}
+      <Field
+        label={HOUSEHOLD_TEXT.field}
+        value={password}
+        onChangeText={setPassword}
+        onSubmitEditing={submit}
+        editable={!busy}
+        secureTextEntry
+        autoComplete="current-password"
+        textContentType="password"
+        autoCapitalize="none"
+        autoCorrect={false}
+        returnKeyType="go"
+        autoFocus
+      />
+      <Message text={message} />
+      <Button label={view.operation === 'unlock' ? HOUSEHOLD_TEXT.submitting : HOUSEHOLD_TEXT.submit} disabled={view.held || busy} onPress={submit} />
+      {changeLink}
+    </Page>
+  );
+}
+
+function PickerStep({ signin, view, busy, where, changeLink, deviceAction, intro, message }: StepProps) {
+  const blocked = busy || view.held;
+  return (
+    <Page>
+      <Heading title="Sign in" intro={intro('Choose your profile to sign in.', 'Your sign-in has expired. Choose your profile to sign in again.')} />
+      {where}
+      <View style={styles.profiles}>
+        {view.profiles.map((profile) => (
+          <Pressable
+            key={profile.id}
+            accessibilityRole="button"
+            accessibilityLabel={profile.name}
+            accessibilityState={{ disabled: blocked }}
+            disabled={blocked}
+            onPress={() => void signin.choose(profile)}
+            style={({ pressed }) => [styles.profile, (pressed || blocked) && styles.dimmed]}
+          >
+            <View style={styles.avatar} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+              <Text style={styles.avatarText}>{initials(profile.name)}</Text>
+            </View>
+            <Text style={styles.profileName} numberOfLines={2}>
+              {profile.name}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+      <Message text={message} />
+      {/* Jellyfin leaves hidden members off the list; they, and anyone who prefers to, sign in by name. */}
+      <Button label="Sign in with a different name" secondary disabled={busy} onPress={() => signin.showName()} />
+      {deviceAction}
+      {changeLink}
+    </Page>
+  );
+}
+
+function PasswordStep({ signin, view, busy, where, message, profile }: StepProps & { profile: Profile }) {
+  const [password, setPassword] = useState('');
+  const submit = () => {
+    // The field is emptied as it is read, so the password is held by nothing but the one call that sends it.
+    const secret = password;
+    setPassword('');
+    void signin.submitPassword(secret);
+  };
+  return (
+    <Page>
+      <Heading title={`Sign in as ${profile.name}`} intro="Enter your Jellyfin password." />
+      {where}
+      <Field
+        label="Password"
+        value={password}
+        onChangeText={setPassword}
+        onSubmitEditing={submit}
+        secureTextEntry
+        autoComplete="current-password"
+        textContentType="password"
+        autoCapitalize="none"
+        autoCorrect={false}
+        returnKeyType="go"
+        maxLength={256}
+        autoFocus
+      />
+      <Message text={message} />
+      <Button label={busy ? 'Signing in…' : 'Sign in'} disabled={busy || view.held} onPress={submit} />
+      <Button label="Choose another profile" secondary disabled={busy} onPress={() => signin.showPicker()} />
+    </Page>
+  );
+}
+
+function NameStep({ signin, view, busy, where, changeLink, deviceAction, intro, message }: StepProps) {
+  const [name, setName] = useState('');
+  const [password, setPassword] = useState('');
+  const submit = () => {
+    const secret = password;
+    setPassword('');
+    void signin.submitName(name, secret);
   };
   return (
     <Page>
@@ -378,7 +226,7 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
         label="Password"
         value={password}
         onChangeText={setPassword}
-        onSubmitEditing={submitName}
+        onSubmitEditing={submit}
         secureTextEntry
         autoComplete="current-password"
         textContentType="password"
@@ -387,21 +235,10 @@ export function SignInScreen({ address, expired }: { address: HouseholdAddress; 
         returnKeyType="go"
         maxLength={256}
       />
-      <Message text={message || noticeText} />
-      <Button label={busy ? 'Signing in…' : 'Sign in'} disabled={blocked} onPress={submitName} />
+      <Message text={message} />
+      <Button label={busy ? 'Signing in…' : 'Sign in'} disabled={busy || view.held} onPress={submit} />
       {deviceAction}
-      {profiles.length ? (
-        <Button
-          label="Choose a profile"
-          secondary
-          disabled={busy}
-          onPress={() => {
-            setPassword('');
-            setMessage('');
-            go({ kind: 'picker' });
-          }}
-        />
-      ) : null}
+      {view.profiles.length ? <Button label="Choose a profile" secondary disabled={busy} onPress={() => signin.showPicker()} /> : null}
       {changeLink}
     </Page>
   );
