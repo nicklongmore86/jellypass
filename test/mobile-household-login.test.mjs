@@ -145,7 +145,7 @@ describe('phone app against a real household gateway', () => {
     // Leaving for no household (Change household): the old household's work stops, then its device is ended.
     signin.stop();
     assert.equal(signin.mustEnd(undefined), true);
-    await signin.endDevice(undefined);
+    await signin.endOthers(undefined);
     assert.equal(signin.mustEnd(undefined), false);
     // The stored item is gone, and the gateway refuses the old secret: it lists no one and says the device is not unlocked.
     assert.equal(await app_.readDeviceSecret(), undefined);

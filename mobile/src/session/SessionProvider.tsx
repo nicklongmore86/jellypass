@@ -234,14 +234,17 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
     let live = true;
     void (async () => {
       let session: StoredSession | undefined;
+      let unknown = false;
       try {
         session = await readSession();
       } catch {
-        // The credential store could not be read (a locked device): sign in afresh.
+        // The credential store could not be read (a locked device): sign in afresh. What it holds is unknown, not none:
+        // the sign-in controller reads it again before the app moves household or keeps anything new.
         session = undefined;
+        unknown = true;
       }
       // Only reads: nothing is written for a household that never asked for a password.
-      await signin.restore(() => live);
+      await signin.restore(() => live, unknown);
       if (!live) return;
       if (session) void check(session);
       else move({ kind: 'address' });
@@ -283,7 +286,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
           if (session) await signInApi(session.address).signOut(session.token);
         } finally {
           if (session) await forget(session);
-          if (household) await signin.endDevice(household.to);
+          if (household) await signin.endOthers(household.to);
         }
         // A sign-in or household chosen while this was out has moved the app already: it is not undone.
         if (generation.current === mine) move(next(session));
@@ -435,6 +438,8 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
         return;
       }
       const session: StoredSession = { address, token: result.token, userId: result.userId, name: result.name };
+      // A start-up read that failed may hide another household's place on this phone: ended before this is kept.
+      if (signin.unknown()) await signin.endOthers(address.origin);
       try {
         await writeSession(session);
       } catch {
@@ -451,7 +456,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       }
       void check(session);
     },
-    [signInApi, check],
+    [signInApi, check, signin],
   );
   // Before any screen's effect can use it: a sign-in screen mounts only after the start, a commit later than this.
   useLayoutEffect(() => {

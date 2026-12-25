@@ -20,7 +20,7 @@
 
 import type { HouseholdAddress } from '../api/address';
 import { SignInError, type Profile, type SignInApi, type SignInErrorKind, type SignInResult } from '../signin/signin-api';
-import { clearDeviceSecretIf, readDeviceSecret, writeDeviceSecret, type StoredDeviceSecret } from './store';
+import { clearDeviceSecretIf, clearSessionIf, readDeviceSecret, readSession, writeDeviceSecret, type StoredDeviceSecret } from './store';
 
 export type SignInStep =
   | { kind: 'loading' }
@@ -61,8 +61,11 @@ export interface SignInController {
   configure: (options: SignInControllerOptions) => void;
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => SignInView;
-  /** Reads the secret's credential item at start-up (writes nothing); the read is kept only while `live()` says so. */
-  restore: (live: () => boolean) => Promise<void>;
+  /**
+   * Reads the secret's credential item at start-up (writes nothing); the read is kept only while `live()` says so.
+   * `sessionUnknown`: the provider's start-up read of the profile session failed (unknown, not none).
+   */
+  restore: (live: () => boolean, sessionUnknown: boolean) => Promise<void>;
   /** A sign-in screen for `address` mounted. */
   enter: (address: HouseholdAddress) => Promise<void>;
   /** Try again, after the profile list failed. */
@@ -86,11 +89,16 @@ export interface SignInController {
   mustEnd: (destination: string | undefined) => boolean;
   /** Moving household, first step: stops accepting results of this household's work, and forgets what was shown. */
   stop: () => void;
+  /** Whether a start-up read (the session's or the secret's) failed and has not worked since. */
+  unknown: () => boolean;
   /**
-   * Moving household, after the profile sign-out: reads the secret again if it was never read, and if it belongs to an
-   * origin other than `destination`, ends that device there (bounded, best effort) and deletes exactly that item.
+   * Moving household (after the profile sign-out), and again just before anything is stored for the new household:
+   * reads again whichever start-up read failed; a profile session found that way (never the one in use) is signed out
+   * and deleted, and the kept secret, if it belongs to an origin other than `destination`, ends that device there
+   * (bounded, best effort) and is deleted. Once both items have been read it reads nothing; if they still cannot be
+   * read it carries on.
    */
-  endDevice: (destination: string | undefined) => Promise<void>;
+  endOthers: (destination: string | undefined) => Promise<void>;
   /** The provider is going: everything outstanding is invalidated and every timer cleared. */
   dispose: () => void;
 }
@@ -128,6 +136,8 @@ export function createSignInController(): SignInController {
   let kept: StoredDeviceSecret | undefined;
   /** The start-up read of the secret failed, and no read has worked since. */
   let unread = false;
+  /** The provider's start-up read of the profile session failed, and no read has worked since. */
+  let sessionUnknown = false;
   let reading: Promise<void> | undefined;
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
   /** The provider has gone: no hold (and so no timer) is started any more. */
@@ -273,6 +283,32 @@ export function createSignInController(): SignInController {
     if (reload) await load();
   }
 
+  async function endOthers(destination: string | undefined): Promise<void> {
+    let found: Awaited<ReturnType<typeof readSession>>;
+    if (sessionUnknown) {
+      try {
+        found = await readSession();
+        sessionUnknown = false;
+      } catch {
+        // Still unreadable: carry on without it.
+      }
+    }
+    await ensureRead();
+    const device = kept && kept.address.origin !== destination ? kept : undefined;
+    // The normal ending: profile sign-out, device sign-out (both bounded, best effort), then exactly those items deleted.
+    try {
+      if (found) await configured().createApi(found.address, { device: () => undefined, signIn: () => undefined }).signOut(found.token);
+      if (device) await apiFor(device.address).signOutDevice(device.secret);
+    } catch {
+      // Best effort: the items are deleted whatever came of it.
+    }
+    if (found) await clearSessionIf(found);
+    if (device) {
+      await clearDeviceSecretIf(device);
+      if (kept === device) kept = undefined;
+    }
+  }
+
   /** The unlock itself; resolves whether the list should be loaded again (unlocked, or a 409 "not set up"). */
   async function unlockAs(address: HouseholdAddress, password: string, mine: Operation): Promise<boolean> {
     const api = apiFor(address);
@@ -287,6 +323,8 @@ export function createSignInController(): SignInController {
       return kindOf(error) === 'not_set_up';
     }
     const made: StoredDeviceSecret = { address, secret };
+    // A start-up read that failed may hide another household's place on this phone: ended before this is stored.
+    if (unread || sessionUnknown) await endOthers(address.origin);
     // Moved on (or gone) while this was out: not kept, and the household signs that device out.
     if (op !== mine) {
       await api.signOutDevice(secret);
@@ -345,7 +383,7 @@ export function createSignInController(): SignInController {
     },
     getSnapshot: () => view,
 
-    async restore(live) {
+    async restore(live, sessionFailed) {
       let read: StoredDeviceSecret | undefined;
       let failed = false;
       try {
@@ -355,6 +393,7 @@ export function createSignInController(): SignInController {
       }
       if (!live()) return;
       unread = failed;
+      sessionUnknown = sessionFailed;
       kept = read;
     },
 
@@ -445,21 +484,11 @@ export function createSignInController(): SignInController {
     },
 
     busy: () => op !== undefined,
-    mustEnd: (destination) => unread || (kept !== undefined && kept.address.origin !== destination),
+    mustEnd: (destination) => unread || sessionUnknown || (kept !== undefined && kept.address.origin !== destination),
+    unknown: () => unread || sessionUnknown,
     stop,
 
-    async endDevice(destination) {
-      await ensureRead();
-      const target = kept;
-      if (!target || target.address.origin === destination) return;
-      try {
-        await apiFor(target.address).signOutDevice(target.secret);
-      } catch {
-        // Best effort: the item is deleted whatever came of it.
-      }
-      await clearDeviceSecretIf(target);
-      if (kept === target) kept = undefined;
-    },
+    endOthers,
 
     dispose() {
       disposed = true;
