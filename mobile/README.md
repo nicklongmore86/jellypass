@@ -80,6 +80,48 @@ The PWA's sign-in (`app/src/signin.ts`) with an address step in front, as `docs/
 7. **Sign-out** sends `POST /Sessions/Logout` with the token (best effort, five seconds; the gateway forgets the session
    at once), then deletes the sign-in from the device whatever came of that.
 
+**Household password.** On a household whose administrator turned on household sign-in, `GET /Users/Public` answers
+with `X-JellyPass-Household-Sign-In: required` (and lists no one until the phone is unlocked). Only then does the app ask
+`GET /jellypass/household/v1/status`; without that marker (an older server, or the switch off) it makes no further call,
+writes no further item and shows nothing new (start-up only reads the secret's credential item). A phone that is not
+unlocked shows a **Household password** step, and `POST /jellypass/household/v1/devices` `{password, label}` (the label
+is the device model the sign-in already uses) answers once with a device secret. The password is never stored or
+logged; it has its own field state, emptied as it is sent and on every step change, and the field cannot be edited
+while an unlock is out. The app does not limit its length: the server decides.
+
+Everything the sign-in screens show lives in one controller, `src/session/signin-controller.ts`, owned by the session
+provider: the step (loading, failed, picker, a profile's password, name, household password), the profiles, the
+household's marker, the operation in flight, the message, a 429's hold (by address, in memory) and the device secret.
+The sign-in screen is only a view of it and keeps nothing but what is typed in its fields, so a screen that the router or
+a setup link puts in its place (the connect route replaces itself with a new one) shows the true state, and every result
+lands in the controller whichever screen is on show. A screen that mounts loads the profile list as before, unless an
+operation of a household that asks for its password, or a 429's hold, is running: then it shows that and asks nothing.
+One operation runs at a time (an unlock, a device sign-out or a profile sign-in, each taking the one slot before its
+first await), and while one runs the screen's other actions, Change household included, wait. Setup links are offered
+at any time, as before. One function moves between households (a typed address, an accepted link, Change household):
+it stops accepting the old household's results, signs the profile out, reads the secret's credential item again if the
+start-up read failed, ends the device the secret belongs to unless that is the household the app is going to (bounded,
+best effort, then deletes exactly that item), and goes on. An unlock that succeeds after that, or after the provider has
+gone, is never kept: its own secret signs that device out. A profile sign-in answered after the provider has gone is
+revoked, not kept. Profile list checks are latest-wins: a cancelled or superseded one writes nothing. A status answer
+acts only on the secret that was sent with its request. A household without the marker behaves as before, except that
+a 429's hold now outlasts the screen.
+
+The secret is kept in its own `expo-secure-store` item (same options as the session), bound to the household's exact
+origin. It is sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a repeat
+unlock, the device sign-out and (only if the current profile list carried the marker) a profile sign-in; never in a URL
+and never on the app API or a profile's sign-out. Profile sign-out, a profile's 401, being offline, a 429, a 5xx or a
+malformed answer keep it. It is deleted by **Sign this phone out of the household** (on the picker), by leaving a
+household for another address (profile sign-out first, then a bounded device sign-out, at whichever household the kept
+secret belongs to, from any screen, including the start-up address step; typing the address of, or accepting a link to,
+that same household ends nothing), or when the household says this phone is not
+unlocked while it requires sign-in. Signing the device out counts as done when the household confirmed it (`200` with `{"status":"signed_out"}`,
+`401 household_sign_in_required` or `503 not_saved`; anything else, a page from a proxy included, is not a confirmation)
+or the local delete worked; if neither did, the secret stays and the app says it did not work. A 409 "not set up" answer, or a status
+of `required: false`, looks at the profile list once more: with the marker gone, ordinary sign-in shows. It needs a
+JellyPass server release that includes household sign-in. The app shows no profile pictures, so none is fetched with the
+secret.
+
 Signed in, the Account tab shows "name · household" from `/me`, **Sign out** and **Change household** (below).
 
 ### Household addresses

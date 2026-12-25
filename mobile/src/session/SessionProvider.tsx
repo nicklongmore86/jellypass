@@ -10,6 +10,12 @@
 // - A setup link is only ever offered: nothing happens until the member confirms it, and it never signs anyone in.
 // - Sign-out asks the gateway to forget the session (best effort, five seconds), then deletes the sign-in from the
 //   device whatever came of that.
+// - Everything the sign-in screens show (the step, the profiles, the household password's unlock and device secret, a
+//   429's hold) lives in one controller, `signin` (signin-controller.ts), which this provider owns: a screen the router
+//   or a setup link replaces loses nothing. One function moves between households (a typed address, an accepted link,
+//   Change household): it stops the old household's work, signs the profile out, then ends this phone's place in the
+//   household the kept device secret belongs to, unless that is where the app is going. A profile's sign-out keeps it.
+// - The provider going away drops every late answer: a sign-in answered afterwards is revoked, not kept.
 // - What the member just asked for (src/title/asked.ts) belongs to one signed-in session: a sign-out, a 401 or any
 //   other sign-in (household, member or token) starts it empty. Coming back to the foreground reads its clocks again
 //   (a timer may have slept with the app), and leaving the provider stops its timer. The titles My requests has named
@@ -17,7 +23,7 @@
 //   its See all page (src/home/rowPages.ts), and what the member hid or unhid here (src/hidden/store.ts) with its sheet
 //   and toast.
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { AppState } from 'react-native';
 
 import type { HouseholdAddress } from '../api/address';
@@ -37,6 +43,7 @@ import { createRequestFilterStore, type RequestFilterStore } from '../requests/f
 import { createTitleCache, type TitleCache } from '../requests/titleCache';
 import { createAsked, type Asked } from '../title/asked';
 import { clientIdentity } from './identity';
+import { createSignInController, type SignInController } from './signin-controller';
 import { clearSessionIf, readSession, storedDeviceId, writeSession, type StoredSession } from './store';
 
 export type Phase =
@@ -71,7 +78,7 @@ export interface Session {
   dismissLink: () => void;
   /** The address step's answer: on to the profile picker. */
   chooseAddress: (address: HouseholdAddress) => void;
-  /** Back to the address step, signing out first if signed in. */
+  /** Back to the address step, signing out first if signed in (not while a sign-in operation is in flight). */
   changeHousehold: () => Promise<void>;
   /** The clock `retryAt` is on. */
   now: () => number;
@@ -82,6 +89,8 @@ export interface Session {
    * Throws SignInError `storage` (having revoked the token) if it cannot be kept.
    */
   completeSignIn: (address: HouseholdAddress, result: SignInResult, epoch: number) => Promise<void>;
+  /** What the sign-in screens show, and their actions (signin-controller.ts). */
+  signin: SignInController;
   /** Checks the kept sign-in again, after it stalled (not before a 429's Retry-After has passed). */
   retry: () => void;
   signOut: () => Promise<void>;
@@ -166,6 +175,8 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
     (address: HouseholdAddress) => createSignInApi({ address, identity, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) }),
     [fetch, identity, now],
   );
+  // The sign-in controller, made once for the provider and given its latest props after every render (below).
+  const [signin] = useState<SignInController>(createSignInController);
 
   // The device ID this install signs in with, kept here once it has been read. Read only: a call never makes one.
   const deviceId = useMemo(() => {
@@ -223,12 +234,17 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
     let live = true;
     void (async () => {
       let session: StoredSession | undefined;
+      let unknown = false;
       try {
         session = await readSession();
       } catch {
-        // The credential store could not be read (a locked device): sign in afresh.
+        // The credential store could not be read (a locked device): sign in afresh. What it holds is unknown, not none:
+        // the sign-in controller reads it again before the app moves household or keeps anything new.
         session = undefined;
+        unknown = true;
       }
+      // Only reads: nothing is written for a household that never asked for a password.
+      await signin.restore(() => live, unknown);
       if (!live) return;
       if (session) void check(session);
       else move({ kind: 'address' });
@@ -236,11 +252,23 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
     return () => {
       live = false;
     };
-  }, [check, move]);
+  }, [check, move, signin]);
+  // The provider going: no answer that comes back later is kept or shown.
+  useEffect(
+    () => () => {
+      generation.current += 1;
+      signin.dispose();
+    },
+    [signin],
+  );
 
-  /** Signs out of the current sign-in, if any, then shows `next` (unless the app has moved on meanwhile). */
+  /**
+   * Signs out of the current sign-in, if any, then shows `next` (unless the app has moved on meanwhile). Given
+   * `household` it moves between households, the one way to do so: the old household's work stops being accepted, the
+   * profile is signed out, then the device the kept secret belongs to is ended unless it is `household.to`'s.
+   */
   const leave = useCallback(
-    async (next: (session: StoredSession | undefined) => Phase) => {
+    async (next: (session: StoredSession | undefined) => Phase, household?: { to: string | undefined }) => {
       // A link the app held back (to the household it was on) is moot once it moves on.
       setLink(undefined);
       askedRef.current?.forget();
@@ -250,12 +278,15 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       rowPagesRef.current?.forget();
       hiddenRef.current?.forget();
       const session = sessionOf(phase);
-      if (session) {
+      if (household) signin.stop();
+      const ending = household !== undefined && signin.mustEnd(household.to);
+      if (session || ending) {
         const mine = move({ kind: 'signingOut' });
         try {
-          await signInApi(session.address).signOut(session.token);
+          if (session) await signInApi(session.address).signOut(session.token);
         } finally {
-          await forget(session);
+          if (session) await forget(session);
+          if (household) await signin.endOthers(household.to);
         }
         // A sign-in or household chosen while this was out has moved the app already: it is not undone.
         if (generation.current === mine) move(next(session));
@@ -263,7 +294,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       }
       move(next(session));
     },
-    [phase, move, signInApi, forget],
+    [phase, move, signInApi, forget, signin],
   );
 
   const offerLink = useCallback((param: string | string[] | undefined) => setLink({ address: parseLinkAddress(param) }), []);
@@ -398,6 +429,51 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
     }
   }, [signedPhase, move, forget]);
 
+  const completeSignIn = useCallback(
+    async (address: HouseholdAddress, result: SignInResult, epoch: number) => {
+      // The app moved on while this sign-in was out: it is not kept, and the household it came from forgets it.
+      const revoke = () => signInApi(address).signOut(result.token);
+      if (generation.current !== epoch) {
+        await revoke();
+        return;
+      }
+      const session: StoredSession = { address, token: result.token, userId: result.userId, name: result.name };
+      // Another household's place on this phone (or one a failed start-up read may hide) is ended before this is kept.
+      if (signin.mustEnd(address.origin)) {
+        await signin.endOthers(address.origin);
+        if (generation.current !== epoch) {
+          await revoke();
+          return;
+        }
+      }
+      try {
+        await writeSession(session);
+      } catch {
+        // Not kept, so not used: the gateway forgets it too.
+        await revoke();
+        throw new SignInError('storage');
+      }
+      if (generation.current !== epoch) {
+        // It moved on while the sign-in was being written. Nothing newer has been kept (that would have moved to a
+        // phase with a session), so the device forgets this one.
+        if (!sessionOf(phaseRef.current)) await clearSessionIf(session);
+        await revoke();
+        return;
+      }
+      void check(session);
+    },
+    [signInApi, check, signin],
+  );
+  // Before any screen's effect can use it: a sign-in screen mounts only after the start, a commit later than this.
+  useLayoutEffect(() => {
+    signin.configure({
+      createApi: (address, secrets) =>
+        createSignInApi({ address, identity, deviceSecret: secrets.device, signInSecret: secrets.signIn, ...(fetch ? { fetch } : {}), ...(now ? { now } : {}) }),
+      epoch: () => generation.current,
+      complete: completeSignIn,
+    });
+  }, [signin, identity, fetch, now, completeSignIn]);
+
   const canHide = signedPhase !== undefined && signedPhase.me.apiVersion >= HIDE_API_VERSION;
   const hasCollections = signedPhase !== undefined && signedPhase.me.apiVersion >= COLLECTIONS_API_VERSION;
 
@@ -413,40 +489,16 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       acceptLink: async () => {
         const address = offer?.address;
         setLink(undefined);
-        if (address) await leave(() => ({ kind: 'signin', address, expired: false }));
+        if (address) await leave(() => ({ kind: 'signin', address, expired: false }), { to: address.origin });
       },
       dismissLink: () => setLink(undefined),
-      chooseAddress: (address) => {
-        setLink(undefined);
-        move({ kind: 'signin', address, expired: false });
-      },
-      changeHousehold: () => leave(() => ({ kind: 'address' })),
+      chooseAddress: (address) => void leave(() => ({ kind: 'signin', address, expired: false }), { to: address.origin }),
+      // Not while an unlock, a device sign-out or a profile sign-in is in flight: it waits for that to settle.
+      changeHousehold: () => (signin.busy() ? Promise.resolve() : leave(() => ({ kind: 'address' }), { to: undefined })),
       now: clock,
       epoch: () => generation.current,
-      completeSignIn: async (address, result, epoch) => {
-        // The app moved on while this sign-in was out: it is not kept, and the household it came from forgets it.
-        const revoke = () => signInApi(address).signOut(result.token);
-        if (generation.current !== epoch) {
-          await revoke();
-          return;
-        }
-        const session: StoredSession = { address, token: result.token, userId: result.userId, name: result.name };
-        try {
-          await writeSession(session);
-        } catch {
-          // Not kept, so not used: the gateway forgets it too.
-          await revoke();
-          throw new SignInError('storage');
-        }
-        if (generation.current !== epoch) {
-          // It moved on while the sign-in was being written. Nothing newer has been kept (that would have moved to a
-          // phase with a session), so the device forgets this one.
-          if (!sessionOf(phaseRef.current)) await clearSessionIf(session);
-          await revoke();
-          return;
-        }
-        void check(session);
-      },
+      completeSignIn,
+      signin,
       retry: () => {
         const session = sessionOf(phase);
         if (!session) return;
@@ -469,7 +521,7 @@ export function SessionProvider({ children, deps = {} }: { children: ReactNode; 
       cancelRequest,
       setHidden,
     }),
-    [phase, offer, household, offerLink, leave, move, check, signInApi, clock, api, expire, asked, titles, requestFilters, hideHeld, rowPages, canHide, hasCollections, hiddenTitles, getThis, cancelRequest, setHidden],
+    [phase, offer, household, offerLink, leave, completeSignIn, signin, check, signInApi, clock, api, expire, asked, titles, requestFilters, hideHeld, rowPages, canHide, hasCollections, hiddenTitles, getThis, cancelRequest, setHidden],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

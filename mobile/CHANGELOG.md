@@ -15,6 +15,27 @@ build.
 
 ## [Unreleased]
 
+### Added
+
+- **Household password.** On a household whose administrator has turned on
+  household sign-in, the app now asks for the household password once on this
+  phone, then shows the profile picker as before. Choosing another profile, or
+  signing a profile out, does not ask for it again. **Sign this phone out of the
+  household** on the profile picker, and **Change household**, end this phone's
+  place in the household and make it ask again. The household password is never
+  stored; the app keeps only the key the household hands back, in the phone's
+  secure storage, for that one household address. If signing the phone out of the
+  household cannot be completed, the app says so and keeps the key instead of
+  showing it as signed out. A household that does not ask
+  for a password works exactly as before. Needs a JellyPass server release that
+  includes household sign-in; app versions before this one cannot sign in to a
+  household that asks for it.
+
+### Changed
+
+- After too many sign-in attempts, the wait the household asks for now still
+  applies when a setup link is opened and cancelled meanwhile.
+
 ## [1.6.2] - 2026-12-23
 
 A patch release: the app now tells the household's server which device it is, so

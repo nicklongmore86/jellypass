@@ -214,3 +214,169 @@ describe('redirects', () => {
     }
   });
 });
+
+describe('household sign-in calls', () => {
+  const SECRET = `jpd_${'A'.repeat(43)}`;
+  const NEXT = `jpd_${'B'.repeat(43)}`;
+  const HEADER = 'X-JellyPass-Device';
+
+  function household(routes: Parameters<typeof fakeGateway>[0], secret: string | null = SECRET) {
+    const gateway = fakeGateway(routes);
+    const api = createSignInApi({ address: ADDRESS, identity: async () => IDENTITY, fetch: gateway.fetch, deviceSecret: () => secret ?? undefined });
+    return { api, gateway };
+  }
+
+  it('reads the marker on the profile list, case-insensitively, and only asks for it when the answer has it', async () => {
+    const marked = household({ 'GET /Users/Public': () => answer(200, PROFILES, { 'x-jellypass-household-sign-in': ' Required ' }) });
+    expect((await marked.api.directory()).householdSignIn).toBe(true);
+    for (const headers of [{} as Record<string, string>, { 'X-JellyPass-Household-Sign-In': 'off' }]) {
+      const plain = household({ 'GET /Users/Public': () => answer(200, PROFILES, headers) });
+      expect((await plain.api.directory()).householdSignIn).toBe(false);
+    }
+  });
+
+  it('sends the secret on the profile list, status, profile sign-in and device sign-out, and not on a profile sign-out', async () => {
+    const { api, gateway } = household({
+      'GET /Users/Public': () => answer(200, PROFILES),
+      'GET /jellypass/household/v1/status': () => answer(200, { required: true, available: true, unlocked: true, device: null }),
+      'POST /Users/AuthenticateByName': () => signedInAnswer('Ben'),
+      'POST /jellypass/household/v1/sign-out': () => answer(200, { status: 'signed_out' }),
+      'POST /Sessions/Logout': () => answer(204),
+    });
+    await api.profiles();
+    expect(await api.status()).toEqual({ required: true, unlocked: true });
+    await api.signIn('ben', PASSWORD);
+    await api.signOutDevice(SECRET);
+    await api.signOut(TOKEN);
+    const sent = Object.fromEntries(gateway.calls.map((call) => [call.route, call.init.headers[HEADER]]));
+    expect(sent).toEqual({
+      'GET /Users/Public': SECRET,
+      'GET /jellypass/household/v1/status': SECRET,
+      'POST /Users/AuthenticateByName': SECRET,
+      'POST /jellypass/household/v1/sign-out': SECRET,
+      'POST /Sessions/Logout': undefined,
+    });
+    // Never in a URL.
+    for (const call of gateway.calls) expect(call.url).not.toContain('jpd_');
+    // The sign-out names what it signs out of, the secret it was given, not whatever is kept.
+    const other = household({ 'POST /jellypass/household/v1/sign-out': () => answer(200, {}) }, null);
+    await other.api.signOutDevice(NEXT);
+    expect(other.gateway.calls[0]!.init.headers[HEADER]).toBe(NEXT);
+  });
+
+  it('sends no device header and asks nothing more of a household with none kept', async () => {
+    const { api, gateway } = household({ 'GET /Users/Public': () => answer(200, PROFILES) }, null);
+    await api.directory();
+    expect(gateway.calls.map((call) => Object.keys(call.init.headers))).toEqual([['Accept']]);
+  });
+
+  it('unlocks with the password and the device model, and hands back the secret', async () => {
+    const { api, gateway } = household({ 'POST /jellypass/household/v1/devices': () => answer(201, { status: 'unlocked', deviceSecret: NEXT, device: {} }) }, null);
+    expect(await api.unlock(PASSWORD)).toBe(NEXT);
+    const [call] = gateway.calls;
+    expect(call!.url).toBe(`${ORIGIN}/jellypass/household/v1/devices`);
+    expect(JSON.parse(call!.init.body!)).toEqual({ password: PASSWORD, label: IDENTITY.device });
+    expect(call!.init.headers['Content-Type']).toBe('application/json');
+    expect(call!.init.headers[HEADER]).toBeUndefined();
+    expect(call!.init.redirect).toBe('manual');
+  });
+
+  it('a repeat unlock carries the kept secret', async () => {
+    const { api, gateway } = household({ 'POST /jellypass/household/v1/devices': () => answer(201, { deviceSecret: NEXT }) });
+    await api.unlock(PASSWORD);
+    expect(gateway.calls[0]!.init.headers[HEADER]).toBe(SECRET);
+  });
+
+  it.each([
+    [401, { error: 'invalid_household_password' }, {}, 'household_password'],
+    [401, { error: 'something_else' }, {}, 'unavailable'],
+    [429, { error: 'too_many_unlock_attempts' }, { 'Retry-After': '90' }, 'rate_limited'],
+    [503, { error: 'busy' }, { 'Retry-After': '1' }, 'busy'],
+    [503, { error: 'not_saved', code: 'not_saved' }, {}, 'busy'],
+    [503, 'unavailable', {}, 'busy'],
+    [409, { error: 'household_sign_in_changed' }, {}, 'changed'],
+    [409, { error: 'household_sign_in_not_set_up' }, {}, 'not_set_up'],
+    [409, { error: 'other' }, {}, 'unavailable'],
+    [400, { error: 'invalid_request' }, {}, 'unavailable'],
+    [201, { deviceSecret: 'jpd_short' }, {}, 'unavailable'],
+    [201, 'not json', {}, 'unavailable'],
+  ])('maps an unlock answer %i %j to %s', async (status, body, headers, kind) => {
+    const { api } = household({ 'POST /jellypass/household/v1/devices': () => answer(status, body, headers) });
+    const failure = await kindOf(api.unlock(PASSWORD));
+    expect(failure.kind).toBe(kind);
+    if (kind === 'rate_limited') expect(failure.retryAfter).toBe(90);
+    // No answer text, password or secret in the error.
+    expect(failure.message).toBe(kind);
+  });
+
+  it('is offline when an unlock gets no answer', async () => {
+    const { api } = household({ 'POST /jellypass/household/v1/devices': offline });
+    expect((await kindOf(api.unlock(PASSWORD))).kind).toBe('offline');
+  });
+
+  it.each([
+    [404, { error: 'household_not_found' }, 'not_found'],
+    [429, {}, 'rate_limited'],
+    [503, {}, 'unavailable'],
+    [200, { required: 'yes', unlocked: true }, 'unavailable'],
+    [200, 'junk', 'unavailable'],
+  ])('maps a status answer %i %j to %s', async (status, body, kind) => {
+    const { api } = household({ 'GET /jellypass/household/v1/status': () => answer(status, body) });
+    expect((await kindOf(api.status())).kind).toBe(kind);
+  });
+
+  it('reads a profile sign-in refused for the household sign-in as locked', async () => {
+    const { api } = household({ 'POST /Users/AuthenticateByName': () => answer(401, { error: 'household_sign_in_required' }) });
+    expect((await kindOf(api.signIn('ben', PASSWORD))).kind).toBe('locked');
+  });
+
+  it('never throws from a device sign-out, and says whether the household confirmed it', async () => {
+    const offlineApi = household({ 'POST /jellypass/household/v1/sign-out': offline }).api;
+    await expect(offlineApi.signOutDevice(SECRET)).resolves.toBe(false);
+    const cases: [number, unknown, boolean][] = [
+      [200, { status: 'signed_out' }, true],
+      // It no longer knows this device, or it is out and only the save is pending.
+      [401, { error: 'household_sign_in_required' }, true],
+      [503, { error: 'not_saved', code: 'not_saved' }, true],
+      [503, { error: 'busy' }, false],
+      [500, 'oops', false],
+      [401, { error: 'other' }, false],
+      [404, { error: 'not_found' }, false],
+      // A 200 that is not the household's own answer says nothing.
+      [200, '<html><body>Welcome</body></html>', false],
+      [200, {}, false],
+      [200, { status: 'ok' }, false],
+      [204, undefined, false],
+    ];
+    for (const [status, body, confirmed] of cases) {
+      const { api } = household({ 'POST /jellypass/household/v1/sign-out': () => answer(status, body) });
+      expect([status, await api.signOutDevice(SECRET)]).toEqual([status, confirmed]);
+    }
+  });
+
+  it('sends the profile sign-in the secret its own option gives, not the list and status secret', async () => {
+    const gateway = fakeGateway({ 'POST /Users/AuthenticateByName': () => signedInAnswer('Ben') });
+    const api = createSignInApi({ address: ADDRESS, identity: async () => IDENTITY, fetch: gateway.fetch, deviceSecret: () => SECRET, signInSecret: () => undefined });
+    await api.signIn('ben', PASSWORD);
+    expect(gateway.calls[0]!.init.headers[HEADER]).toBeUndefined();
+  });
+
+  it.each(
+    REDIRECT_STATUSES.flatMap((status) => Object.entries(REDIRECT_TARGETS).map(([where, target]) => [status, where, target] as const)),
+  )('a %i (%s) on an unlock, status or device sign-out makes no second request', async (status, _where, target) => {
+    const calls: [string, (api: SignInApi) => Promise<unknown>][] = [
+      ['GET /jellypass/household/v1/status', (api) => api.status().catch(() => undefined)],
+      ['POST /jellypass/household/v1/devices', (api) => api.unlock(PASSWORD).catch(() => undefined)],
+      ['POST /jellypass/household/v1/sign-out', (api) => api.signOutDevice(SECRET)],
+    ];
+    for (const [name, call] of calls) {
+      let redirect: ReturnType<typeof answer> | undefined;
+      const network = redirectingNetwork((url) => (redirect = answer(status, { deviceSecret: NEXT }, { Location: target(url) })));
+      await call(createSignInApi({ address: ADDRESS, identity: async () => IDENTITY, fetch: network.fetch, deviceSecret: () => SECRET }));
+      expect(network.requests).toHaveLength(1);
+      expect(`${network.requests[0]!.init.method} ${network.requests[0]!.url}`).toBe(`${name.split(' ')[0]} ${ORIGIN}${name.split(' ')[1]}`);
+      expect(network.requests[0]!.init.redirect).toBe('manual');
+      expect(redirect!.text).not.toHaveBeenCalled();
+    }
+  });
+});

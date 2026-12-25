@@ -177,8 +177,9 @@ In the admin site, open **Groups**, then **Household sign-in…** on the househo
 passphrase (any 12 to 256 characters also work). Save it, give it to the household, then turn on **Require household
 sign-in** and confirm.
 
-Turning it on signs out every device of the household. The current phone app, TVs and third-party apps cannot sign in
-to that household yet (they come in later steps). While it is on, any later change of the household's members, its
+Turning it on signs out every device of the household. The phone app signs in to it from the version that adds the
+household password step (see the app's changelog, `mobile/CHANGELOG.md`); earlier app versions, TVs and third-party apps
+cannot sign in to that household yet (TVs and third-party apps come in later steps). While it is on, any later change of the household's members, its
 addresses or its password signs out all its devices.
 
 The admin API is on the admin listener:

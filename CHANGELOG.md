@@ -29,8 +29,9 @@ listed at the top of the release notes.
   their profile with one tap. The admin site's **Household sign-in…** dialog
   sets the password (a generated five-word passphrase by default), turns the
   switch on and lists the signed-in devices. Turning it on signs out every
-  device of the household. The current phone app, TVs and third-party apps
-  cannot sign in to that household yet. While it is on, any change of its
+  device of the household. The phone app signs in to it from the app version
+  that adds the household password step (see `mobile/CHANGELOG.md`); earlier app
+  versions, TVs and third-party apps cannot sign in to that household yet. While it is on, any change of its
   members, addresses or password signs out all its devices, at once, with
   their open connections. See
   [Household sign-in](docs/household-access.md#household-sign-in) for the API,
