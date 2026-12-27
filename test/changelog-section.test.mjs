@@ -82,6 +82,22 @@ describe('CHANGELOG.md comparison links', () => {
 });
 
 describe('changelogSection with the real CHANGELOG.md', () => {
+  it('extracts 4.11.0 with who can use household sign-in and rollback guidance', () => {
+    const notes = changelogSection(CHANGELOG, 'v4.11.0');
+    assertSection(notes, {
+      version: '4.11.0', nextVersion: '4.10.0',
+      subheadings: ['Upgrade from 4.10.0', 'Rollback to 4.10.0', 'Added', 'Changed', 'Fixed'],
+    });
+    const flat = notes.replace(/\s+/g, ' ');
+    for (const text of ['off for every household', 'keeps signing in as before, on the same apps and TVs', 'No setting has to change', '1.7.0',
+      'cannot sign in to a household that turns it on', "signs out all of that household's devices",
+      "does not protect Jellyfin's own address", 'schema 10', '<state-file>.v9.bak', 'unsupported state schema version',
+      'What you lose', 'jellypass:4.11.0', 'jellypass:4.10.0', 'Docker Compose 2.24', 'apiVersion']) {
+      assert.ok(flat.includes(text), `release notes include ${text}`);
+    }
+    assertNoServerDetails(notes);
+  });
+
   it('extracts 4.10.0 with upgrade and rollback guidance', () => {
     const notes = changelogSection(CHANGELOG, 'v4.10.0');
     assertSection(notes, {

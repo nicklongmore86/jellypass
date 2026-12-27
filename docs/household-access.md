@@ -162,8 +162,9 @@ The six results cover direct-origin bypass, Jellyfin's real Quick Connect settin
 
 ## Household sign-in
 
-Household sign-in is off for every household, and an upgrade leaves it off. While it is off, the household's address
-behaves exactly as before.
+Household sign-in is off for every household, and an upgrade leaves it off. While it is off, the
+household keeps signing in as before, on the same apps and TVs. A few request-handling changes in 4.11.0 apply to every
+household address, on or off; see "Changed" in the [4.11.0 notes](../CHANGELOG.md#4110---2026-12-27).
 
 Turned on, the household has one password. A browser that enters it on one of the household's addresses is signed in
 to the household (a *device session*), and its members then choose their profile as before: one tap for a profile
@@ -178,7 +179,7 @@ passphrase (any 12 to 256 characters also work). Save it, give it to the househo
 sign-in** and confirm.
 
 Turning it on signs out every device of the household. The phone app signs in to it from the version that adds the
-household password step (see the app's changelog, `mobile/CHANGELOG.md`); earlier app versions, TVs and third-party apps
+household password step, 1.7.0 (see the app's changelog, `mobile/CHANGELOG.md`); earlier app versions, TVs and third-party apps
 cannot sign in to that household yet (TVs and third-party apps come in later steps). The server side of
 [pairing a TV](#pairing-a-tv) with a code is in place, but no TV shows a code yet. While it is on, any later change of
 the household's members, its addresses or its password signs out all its devices.
@@ -422,8 +423,10 @@ without changing it. To roll back:
 1. At the reverse proxy, stop serving the addresses of every household that requires household sign-in (or point them
    at a maintenance page). The earlier release would serve them again without a household password.
 2. Stop JellyPass and back up the current state file.
-3. Restore `<state-file>.v9.bak` (or the backup the upgrade logged) to the state path, and start the earlier release.
-   Changes made after the upgrade are not in that backup.
+3. Restore `<state-file>.v9.bak` to the state path, and start the earlier release. If you upgraded, rolled back and
+   upgraded again, use the newest backup instead (the timestamped path the upgrade logged). Changes JellyPass saved after
+   the upgrade are not in that backup, but what it already wrote to Jellyfin stays: a title restricted since stays
+   restricted there, though the earlier release does not list it, until you set its access again in the admin site.
 4. Open the addresses again once you accept that they work without a household password.
 
 ## Household app and TV switches
