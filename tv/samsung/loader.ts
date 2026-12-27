@@ -1,16 +1,20 @@
 /**
  * The JellyPass loader in the Samsung (Tizen) app (docs/tv-addon.md, "The Samsung app"): the one addition the JellyPass
  * build makes to the Jellyfin web it bundles. That Jellyfin web is the app's own copy, so the household gateway can't
- * add the TV add-on to it; this loader does instead, from the household host the member signed in to. It waits for
- * Jellyfin web's `ApiClient` to name a server, and if that server is an HTTPS household host the build lists, asks it
- * for the add-on's current script name (`/jellypass/tv/manifest.json`, never stored), reads that script, checks that it
- * came from that host itself, and runs exactly the text it read.
+ * add the TV add-on to it; this loader does instead, from the household host the member chose. It waits for Jellyfin
+ * web to name a server: the one its login page is for while that page is shown (before anyone signs in there is no
+ * `ApiClient`, see loginServerAddress), else its `ApiClient`'s. If that server is an HTTPS household host the build
+ * lists, it asks it for the add-on's current script name (`/jellypass/tv/manifest.json`, never stored), reads that
+ * script, checks that it came from that host itself, and runs exactly the text it read.
  * So a JellyPass release reaches the TV with no resideload.
  *
  * It fails safe: any other server, an answer that isn't a script name, no network, a timeout or any surprise leaves
- * Jellyfin web exactly as it is. It sends no token and no cookie, logs nothing and stores nothing. Built by
+ * Jellyfin web exactly as it is. It sends no token and no cookie, logs nothing and stores nothing; the one thing it
+ * reads from storage is jellyfin-apiclient's list of servers, for their ids and addresses. Built by
  * tv/samsung/build-loader.mjs to ES2017, as the add-on is, for the 2019 set's Chromium 63.
  */
+
+import { CREDENTIALS_KEY, loginServerAddress } from '../src/jellyfin-web.js';
 
 /** The hosts the build trusts (exact names, or one `*` in the first label), written in by tv/samsung/build-loader.mjs. */
 declare const __JELLYPASS_TV_HOSTS__: string[];
@@ -33,6 +37,9 @@ const MOST_RETRY_MS = 30 * 60000;
 
 interface Scope {
   ApiClient?: unknown;
+  /** Jellyfin web's page address (its route is in the hash) and storage, for the login page's server. */
+  location?: { hash: string };
+  localStorage?: { getItem(key: string): string | null };
   __jellypassTvLoader?: boolean;
   fetch: (url: string, init: RequestInit) => Promise<Response>;
   setTimeout: (run: () => void, ms: number) => unknown;
@@ -59,7 +66,30 @@ export function hostListed(hostname: string, patterns: readonly string[]): boole
 export function householdOrigin(client: unknown, patterns: readonly string[]): string | undefined {
   const api = client as { serverAddress?: unknown } | undefined;
   if (!api || typeof api.serverAddress !== 'function') return undefined;
-  const address: unknown = api.serverAddress();
+  return listedOrigin(api.serverAddress(), patterns);
+}
+
+/**
+ * The origin of the server Jellyfin web names now, by householdOrigin's rules: while its login page is shown, the
+ * server that page is for (even when `ApiClient` names another, or none); otherwise `ApiClient`'s.
+ */
+export function serverOrigin(scope: Scope, patterns: readonly string[]): string | undefined {
+  let credentials: string | null = null;
+  const hash = scope.location && typeof scope.location.hash === 'string' ? scope.location.hash : '';
+  if (/^#!?\/login/i.test(hash)) {
+    try {
+      credentials = scope.localStorage ? scope.localStorage.getItem(CREDENTIALS_KEY) : null;
+    } catch {
+      credentials = null;
+    }
+    const address = loginServerAddress(hash, credentials);
+    if (address !== undefined) return listedOrigin(address, patterns);
+  }
+  return householdOrigin(scope.ApiClient, patterns);
+}
+
+/** `address`'s origin if it is a listed host over HTTPS on its default port with no credentials in it; otherwise undefined. */
+export function listedOrigin(address: unknown, patterns: readonly string[]): string | undefined {
   if (typeof address !== 'string' || !address) return undefined;
   let url: URL;
   try {
@@ -169,7 +199,7 @@ export function startLoader(scope: Scope, document: Document, patterns: readonly
       loaded = true;
       return;
     }
-    const origin = householdOrigin(scope.ApiClient, patterns);
+    const origin = serverOrigin(scope, patterns);
     if (!origin) return;
     if (origin !== host) {
       host = origin;
@@ -182,7 +212,7 @@ export function startLoader(scope: Scope, document: Document, patterns: readonly
       asking = false;
       try {
         // Only for the server Jellyfin web is still connected to: one it left while this was asked is not used.
-        if (script && (householdOrigin(scope.ApiClient, patterns) !== origin || document.querySelector(`script[${MARKER}]`))) return;
+        if (script && (serverOrigin(scope, patterns) !== origin || document.querySelector(`script[${MARKER}]`))) return;
         if (script && runInPage(document, script)) loaded = true;
         else backOff();
       } catch {

@@ -12,7 +12,7 @@ import { HiddenPage } from './hidden-page.js';
 import { SourcePage } from './discover-source.js';
 import { DiscoverPage } from './discover.js';
 import { HistoryTrail } from './history-trail.js';
-import { isSearchShown, withDeviceId } from './jellyfin-web.js';
+import { CREDENTIALS_KEY, isSearchShown, loginServerAddress, reenterLogin, withDeviceId } from './jellyfin-web.js';
 import { PageHost } from './page-host.js';
 import { RequestsPage } from './requests.js';
 import { REQUESTS_PATH } from './requests-model.js';
@@ -21,12 +21,16 @@ import { installSearchCap } from './search-cap.js';
 import { TitleCache } from './titles.js';
 import { SessionWatch } from './session-watch.js';
 import { TITLE_PATH, TitlePage, titleHash } from './title.js';
+import { TvPairing, withDevice, type PairingStorage } from './tv-pairing.js';
+import { TvPairingScreen } from './tv-pairing-screen.js';
 
 /**
  * The JellyPass TV add-on's entry (docs/tv-addon.md): one classic script that the household gateway adds to Jellyfin
  * web's page, built by scripts/build-tv.mjs to ES2017 for the TVs' Chromium 63. It adds a JellyPass row to Jellyfin web's
  * Search page when something is searched for, and nothing to Home; a card opens the JellyPass title page, a page of
  * Jellyfin web's own (page-host.ts); a compass button in Jellyfin's header opens the Discover page, which links to My requests. It handles no key. It calls only the household app API, on the origin this script was loaded from. On a TV it also lowers the limits of Jellyfin web's own search requests (search-cap.ts).
+ * In the Samsung app alone it also adds TV pairing's screen to Jellyfin web's login page, where the household requires it
+ * (startPairing): the one place it handles keys, and the one thing it stores.
  */
 
 /** The stylesheet's built (fingerprinted) name, next to this script; written in by scripts/build-tv.mjs. */
@@ -57,6 +61,9 @@ function start(): void {
   stylesheet.setAttribute('href', new URL(__JELLYPASS_TV_CSS__, base.href).href);
   stylesheet.setAttribute(MARKER, '');
   document.head.appendChild(stylesheet);
+  // TV pairing, only in the Samsung app: its page is a packaged `file:` one, so the household is another origin. Never in
+  // a browser or on LG, whose Jellyfin web is the household address's own page.
+  const pairing = location.protocol === 'file:' && base.protocol === 'https:' ? startPairing(base.origin) : undefined;
 
   const api = { get ApiClient() { return (window as unknown as { ApiClient?: unknown }).ApiClient; }, fetch: (url: string, init: RequestInit) => window.fetch(url, withDeviceId(window as unknown as { ApiClient?: unknown }, init)) };
   // What the member just asked for: in memory only, shared by the pages and the Search row.
@@ -139,6 +146,7 @@ function start(): void {
       safely(() => sources.update());
       safely(() => discoverEntry.update());
       safely(() => search.update());
+      if (pairing) safely(pairing);
     }, SETTLE_MS);
   };
   new MutationObserver(settle).observe(document.body ?? document.documentElement, { childList: true, subtree: true });
@@ -159,6 +167,7 @@ function start(): void {
   listen('pageshow', (event) => safely(() => host.pageShown(event)));
   // A hash change is seen at once, so Jellyfin web's "Page not found" is hidden before it is drawn.
   window.addEventListener('hashchange', () => {
+    if (pairing) safely(pairing);
     safely(trailSession);
     safely(() => trail.changed(location.hash));
     safely(() => host.update());
@@ -166,6 +175,57 @@ function start(): void {
   safely(() => host.update());
   safely(() => discoverEntry.update());
   search.update();
+}
+
+/**
+ * TV pairing on the Samsung app (tv-pairing.ts): its owner for `origin` (this add-on's household address), its screen,
+ * and the page's `fetch` wrapped so Jellyfin web's profile list and sign-in carry the device secret. Returns what to run
+ * whenever the page or its route changes: it tells the owner which server the login page is for, and redraws.
+ */
+function startPairing(origin: string): () => void {
+  const scope = window as unknown as Window;
+  const original = scope.fetch.bind(scope);
+  let storage: PairingStorage | undefined;
+  try {
+    storage = scope.localStorage;
+  } catch {
+    storage = undefined;
+  }
+  const pairing: TvPairing = new TvPairing({
+    origin,
+    scope: { fetch: original, setTimeout: (run, ms) => scope.setTimeout(run, ms), clearTimeout: (handle) => scope.clearTimeout(handle as number), storage },
+    changed: () => safely(() => screen.update()),
+    reenter: () => safely(() => { reenterLogin(location); }),
+  });
+  const screen = new TvPairingScreen(document, pairing);
+  scope.fetch = withDevice(original, pairing);
+  // The screen's keys, on `window` before Jellyfin web's own listener there: Back and the arrows while it is up.
+  scope.addEventListener('keydown', (event) => safely(() => screen.key(event)), true);
+  document.addEventListener('focusin', (event) => safely(() => screen.focusIn(event)), { capture: true, passive: true });
+  const update = () => {
+    safely(() => pairing.loginShown(loginOrigin()));
+    safely(() => screen.update());
+  };
+  update();
+  return update;
+}
+
+/** The origin of the server Jellyfin web's login page is for, while it is shown and is an HTTPS address with no path. */
+function loginOrigin(): string | undefined {
+  let credentials: string | null = null;
+  try {
+    credentials = /^#!?\/login/i.test(location.hash) ? window.localStorage.getItem(CREDENTIALS_KEY) : null;
+  } catch {
+    credentials = null;
+  }
+  const address = loginServerAddress(location.hash, credentials);
+  if (address === undefined) return undefined;
+  try {
+    const url = new URL(address);
+    return url.protocol === 'https:' && (url.pathname === '/' || url.pathname === '') && !url.username && !url.password ? url.origin : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Never lets the add-on break Jellyfin web: on any surprise it simply is not there. */

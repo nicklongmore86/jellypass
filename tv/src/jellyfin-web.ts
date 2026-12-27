@@ -197,3 +197,70 @@ export function listClasses(base: string, tv: boolean): string {
 export function detailsHash(itemId: string): string {
   return `#/details?id=${itemId}`;
 }
+
+/** Where jellyfin-apiclient keeps its servers (`Credentials`, in `localStorage`), read by `loginServerAddress`. */
+export const CREDENTIALS_KEY = 'jellyfin_credentials';
+
+/**
+ * The address of the server Jellyfin web's login page is for, while that page is shown; otherwise undefined. The
+ * login route is `#/login?serverid=<id>` (12.x; 10.x spelled it `#!/login.html`), and on the Samsung app, where no
+ * server is configured, Jellyfin web sets no `window.ApiClient` before someone signs in: the page asks a client made
+ * for that id (`ServerConnections.getOrCreateApiClient`). So the address is the server's, by that id, in
+ * jellyfin-apiclient's saved servers (`credentials`, the text kept under {@link CREDENTIALS_KEY}), chosen as its
+ * `getServerAddress` does by the way it last connected (0 local, 1 remote, 2 manual; else manual, local, remote).
+ * Only `Id` and the addresses are read. Anything missing or shaped otherwise reads as no server.
+ */
+export function loginServerAddress(hash: string, credentials: string | null): string | undefined {
+  const match = /^#!?\/login(?:\.html)?\?(.*)$/i.exec(hash);
+  if (!match || credentials === null) return undefined;
+  let serverId: string | null = null;
+  for (const pair of (match[1] as string).split('&')) {
+    const at = pair.indexOf('=');
+    if (at > 0 && pair.slice(0, at) === 'serverid') serverId = safeDecode(pair.slice(at + 1));
+  }
+  if (!serverId) return undefined;
+  let servers: unknown;
+  try {
+    const parsed = JSON.parse(credentials) as unknown;
+    servers = parsed && typeof parsed === 'object' ? (parsed as { Servers?: unknown }).Servers : undefined;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(servers)) return undefined;
+  const found = servers.filter((server) => server && typeof server === 'object' && (server as { Id?: unknown }).Id === serverId);
+  if (found.length !== 1) return undefined;
+  const server = found[0] as { LastConnectionMode?: unknown; LocalAddress?: unknown; RemoteAddress?: unknown; ManualAddress?: unknown };
+  const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined);
+  switch (server.LastConnectionMode) {
+    case 0: return text(server.LocalAddress);
+    case 1: return text(server.RemoteAddress);
+    case 2: return text(server.ManualAddress);
+    default: return text(server.ManualAddress) || text(server.LocalAddress) || text(server.RemoteAddress);
+  }
+}
+
+function safeDecode(value: string): string | null {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, ' '));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Has Jellyfin web enter its login view again, so the page lists the profiles afresh (its `viewshow` asks for them):
+ * the same route with one parameter of ours added or removed, `jellypass`, which the login page doesn't read. Jellyfin
+ * web's router (react-router) loads a view again when the route's query changes. Replaces the history entry, so Back
+ * is as it was. Does nothing unless the login route is shown.
+ */
+export function reenterLogin(location: { hash: string; href: string; replace(url: string): void }): boolean {
+  const hash = location.hash;
+  const match = /^(#!?\/login(?:\.html)?\?)(.*)$/i.exec(hash);
+  if (!match) return false;
+  const pairs = (match[2] as string).split('&').filter(Boolean);
+  const kept = pairs.filter((pair) => pair !== 'jellypass=1');
+  if (kept.length === pairs.length) kept.push('jellypass=1');
+  const at = location.href.indexOf('#');
+  location.replace(`${at < 0 ? location.href : location.href.slice(0, at)}${match[1]}${kept.join('&')}`);
+  return true;
+}

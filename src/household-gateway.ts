@@ -382,6 +382,11 @@ export class HouseholdGateway {
       await this.#householdLoginRoute(request, response, route as string, householdId, origin);
       return;
     }
+    // A paired Samsung TV lists the household's profiles and signs one in from its app's origin, with its device secret
+    // in X-JellyPass-Device: where pairing is available, those two routes answer that origin (see tv-cors.ts), the
+    // preflight here and every answer that follows, before anything is decided. Elsewhere they are as they were.
+    if ((route === PUBLIC_USERS_PATH || route === AUTHENTICATE_BY_NAME_PATH) && this.#pairing?.available(householdId, origin)
+      && applyPairingCors(request, response, route)) return;
     // Household sign-in decides before anything is awaited: on a household that requires it, nothing is listed, signed
     // in or relayed without a live device session or a recorded token. Every connection is registered as it is let in.
     const gate = this.#admit(request, requestUrl, route as string, decision, householdId, origin, false, (status, body, headers) => {
