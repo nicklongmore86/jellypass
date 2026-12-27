@@ -9,7 +9,8 @@ Nothing here is secret. The demo household's address and profile are **not** wri
 
 ## Before pressing Submit
 
-- [ ] A release with the **Request** wording and **Failed** filter wording (app 1.6.2) is on TestFlight. The screenshots below show it.
+- [ ] A release with the **Request** wording and **Failed** filter wording (app 1.7.0) is on TestFlight. The screenshots below show it.
+- [ ] **The demo household's household sign-in stays off** (no household password), so the reviewer's steps below, which go straight to the profile, hold. Turning it on would put a household password step in front of them.
 - [ ] The demo household's server is up and stays up until the app is approved, and the demo profile signs in.
 - [ ] **Request on the demo household asks for nothing real.** The reviewer will press it. The demo profile's Seerr
       user must have auto-approve off (or the demo household must not reach Seerr at all), so a reviewer's request never
@@ -18,7 +19,7 @@ Nothing here is secret. The demo household's address and profile are **not** wri
       public-domain classics (Nosferatu, His Girl Friday, Night of the Living Dead), so the reviewer and the screenshots
       see no copyrighted posters beyond the TMDB artwork on Discover rows.
 - [ ] jellypass.app's privacy and support pages use the new wording ("Request", not "Get this").
-- [ ] Screenshots from the `Mobile screenshots` workflow (iPhone 6.9" and iPad 13", nine each) for the 1.6.2 build.
+- [ ] Screenshots from the `Mobile screenshots` workflow (iPhone 6.9" and iPad 13", nine each) for the 1.7.0 build.
 
 ## App Information
 
@@ -38,7 +39,7 @@ Nothing here is secret. The demo household's address and profile are **not** wri
 Keep "Jellyfin", "Seerr", "Plex" and other product names out of the name, subtitle and keywords (App Review
 Guideline 2.3.7 and 5.2.1). The description may say the app works with Jellyfin, as a plain statement of compatibility.
 
-## Version page (1.6.2)
+## Version page (1.7.0)
 
 ### Promotional text (170)
 
@@ -69,8 +70,8 @@ MY REQUESTS
 
 PRIVATE BY DESIGN
 • No analytics, no tracking, no ads
-• Your sign-in stays in the iPhone Keychain, on this device only
-• Everything goes only to your own household's server; the developer receives nothing
+• Your sign-in and household key stay in the iPhone Keychain, on this device only
+• Sign-in and household requests go only to your own household's server; film images load from TMDB; the developer receives nothing
 
 Works with your household's self-hosted Jellyfin server: Play opens the title in your household's Jellyfin. JellyPass is an unofficial companion app and isn't affiliated with Jellyfin or Seerr.
 
@@ -87,7 +88,7 @@ media server,self-hosted,household,family,request,movies,tv shows,watchlist,libr
 
 | Field | Value |
 |---|---|
-| Build | The 1.6.2 build from TestFlight |
+| Build | The 1.7.0 build from TestFlight |
 | Version release | **Manually release this version** (release it when the site and the household server are ready) |
 | What's New | Not shown for a first App Store version |
 
@@ -119,7 +120,7 @@ What to try:
 
 About "Request": the app does not download, stream from, or link to any third-party source. A request is a note to the household's administrator, on the household's own server, asking them to add a title to the library they run. It works like a shared wishlist.
 
-The app collects no data: no analytics, tracking or advertising SDKs, and nothing is sent to the developer. Everything goes only to the server address the member enters. Posters are loaded from TMDB's image server under TMDB's API terms (credited in Account > About & credits).
+The app collects no data: no analytics, tracking or advertising SDKs, and nothing is sent to the developer. Sign-in and household requests go only to the server address the member enters. Film posters, backdrops and logos are loaded straight from TMDB's image server under TMDB's API terms (credited in Account > About & credits).
 
 JellyPass is not affiliated with Jellyfin or Seerr; the app says so in Account > About & credits.
 ```
@@ -133,9 +134,9 @@ or its partners can access it beyond servicing the request in real time):
 
 - The app has no analytics, crash reporting, advertising or tracking SDK (`__tests__/app-config.test.ts` fails if one is
   added), and `NSPrivacyTracking` is false.
-- Everything the app sends goes to the household server the member typed in, run by the household's administrator, not
+- Sign-in and household requests go to the household server the member typed in, run by the household's administrator, not
   by the developer. The developer has no access to it.
-- Posters load from `image.tmdb.org` as plain image requests, with no account data.
+- Posters, backdrops and logos load straight from `image.tmdb.org` (not through the household server) as plain image requests, with no account data. TMDB can see the phone's network address and which images it asked for, as any image host can.
 
 If this ever changes (a crash reporter, a developer-run server), this answer and the privacy policy must change first.
 
@@ -178,7 +179,7 @@ Nothing to answer: `ITSAppUsesNonExemptEncryption` is `false` (standard HTTPS on
 
 ## Screenshots
 
-From the `Mobile screenshots` workflow (Actions → Mobile screenshots → Run workflow on `main` after the 1.6.2 merge),
+From the `Mobile screenshots` workflow (Actions → Mobile screenshots → Run workflow on `main` after the 1.7.0 merge),
 artifact `screenshots`, in listing order:
 
 | # | File | Shows |
