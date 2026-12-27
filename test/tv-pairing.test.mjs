@@ -636,6 +636,13 @@ describe('TV pairing on the Samsung app: the screen', () => {
     p.document.getElementById('txtManualName').focus();
     p.screen.focusIn({ target: p.document.getElementById('txtManualName') });
     assert.equal(p.focused(p.root().querySelector('[tabindex]')), true, 'focus comes back');
+    // Jellyfin web focusing the screen's own box (a pointer over it), with a button on the screen: back to the button.
+    p.w.pairing.back();
+    p.screen.update();
+    const offerButton = p.root().querySelector('button');
+    p.root().querySelector('[tabindex]').focus();
+    p.screen.focusIn({ target: p.root().querySelector('[tabindex]') });
+    assert.equal(p.focused(offerButton), true, 'the box gives the focus back to the button');
     p.w.pairing.loginShown(undefined);
     p.screen.update();
     assert.equal(p.gone(), true);

@@ -59,17 +59,23 @@ export class TvPairingScreen {
     }
   }
 
-  /** Focus moved: while the screen is up, focus elsewhere comes back to it. */
+  /**
+   * Focus moved: while the screen is up, focus anywhere but its target comes back to it. That includes the screen's own
+   * box: Jellyfin web focuses whatever focusable element is under a mouse pointer (a Samsung remote can be one).
+   */
   public focusIn(event: Event): void {
     const root = this.#root;
-    const target = event.target as Node | null;
-    if (root && root.parentNode && !(target && root.contains(target))) this.#focus();
+    if (root && root.parentNode && event.target !== this.#target()) this.#focus();
+  }
+
+  /** What has the focus while the screen is up: its button, else its box. */
+  #target(): HTMLElement | null {
+    const root = this.#root;
+    return root ? (root.querySelector('button') || root.querySelector('[tabindex]')) as HTMLElement | null : null;
   }
 
   #focus(): void {
-    const root = this.#root;
-    if (!root) return;
-    const target = (root.querySelector('button') || root.querySelector('[tabindex]')) as HTMLElement | null;
+    const target = this.#target();
     if (target && this.#document.activeElement !== target) target.focus();
   }
 
