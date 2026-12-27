@@ -285,7 +285,7 @@ from either source: without `JELLYFIN_URL`, `JELLYFIN_API_KEY` and
 | `JELLYFIN_PUBLIC_URLS` | No | — | Comma-separated public Jellyfin URLs for the admin self-check's anonymous direct-origin probes. |
 | `SEERR_PUBLIC_URL` | No | — | Public Seerr URL for the admin self-check. Seerr must be admin-only. |
 | `HOUSEHOLD_APP_ENABLED` | No | `false` | Serves the [household app API](household-hosts.md#household-app-api) (titles, "Get this" and the household's requests) at `/jellypass/app/v1/*`, and the [app](household-hosts.md#household-app-pwa) at `/jellypass/app/`, on household addresses. Requires the household gateway, Seerr configuration and `TMDB_API_KEY`; startup stops if any is missing. While `false`, those paths answer `404` and are never proxied to Jellyfin. |
-| `TV_ADDON_ENABLED` | No | `false` | Adds the [TV add-on](tv-addon.md) (a Discover page behind a header button and a row on Jellyfin web's Search page; nothing on its Home) to Jellyfin web's page on household addresses whose TV switch is on (or that `TV_ADDON_HOUSEHOLDS` selects while it is set), and serves its files at `/jellypass/tv/` there. Requires `HOUSEHOLD_APP_ENABLED`. While `false`, nothing on any host changes. |
+| `TV_ADDON_ENABLED` | No | `false` | Adds the [TV add-on](tv-addon.md) (a Discover page behind a header button and a row on Jellyfin web's Search page; nothing on its Home) to Jellyfin web's page on household addresses whose TV switch is on (or that `TV_ADDON_HOUSEHOLDS` selects while it is set), and serves its files at `/jellypass/tv/` there. On those addresses, for a household that requires [household sign-in](household-access.md#household-sign-in), it also offers [TV pairing](household-access.md#pairing-a-tv) (no TV shows a code yet). Requires `HOUSEHOLD_APP_ENABLED`. While `false`, nothing on any host changes. |
 | `TV_ADDON_HOUSEHOLDS` | Deprecated | — | Comma-separated household IDs, or `*` for every household (ones created later included). While it is set and `TV_ADDON_ENABLED` is true it decides which households get the TV add-on, as in 4.0.0: it is read at every start, wins over the admin site's TV switches (which follow it and are shown locked) and must list valid IDs or startup stops. The v9 migration also seeds the switches from it. Remove it and restart to manage TV access with the switches; they keep what it last selected. Presence logs one warning per process. |
 | `GET_THIS_LIMIT_PER_USER` | No | `30` | Household app "Get this" calls one member may make in each `GET_THIS_WINDOW_SECONDS`, across all their devices. Cancelling a request counts too (it shares all three limits). A refused call answers `429` with `Retry-After` and `retryAfterSeconds` (the seconds until that limit starts again), and the apps show the wait. Whole number from `1` to `100000`; anything else stops startup. |
 | `GET_THIS_LIMIT_PER_IP` | No | `60` | The same, per client address (from `TRUSTED_PROXIES`), whoever signed in: a household's devices usually share one public address. Whole number from `1` to `100000`. |
@@ -1139,6 +1139,10 @@ same way until it succeeds, and an orderly stop (`SIGTERM`) writes it once more.
 A session or token the file holds with that mark is dropped when the file is
 loaded: one JellyPass never handed out, or one handed out just before a crash,
 ahead of that write (that device unlocks or signs in again).
+
+[TV pairing](household-access.md#pairing-a-tv) codes are never in the state file: they are kept in memory for 10
+minutes, and a restart drops them. A TV that was paired has an ordinary device session, saved and restored like any
+other.
 
 Signing a device or profile out of household sign-in stops new actions at once
 (its requests are refused and its connections close), but work it already

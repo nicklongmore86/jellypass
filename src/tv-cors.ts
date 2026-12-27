@@ -88,3 +88,55 @@ export function applyTvCors(request: IncomingMessage, response: ServerResponse, 
 }
 
 const headerName = (name: string) => name.replace(/(^|-)([a-z])/g, (_match, dash: string, letter: string) => `${dash}${letter.toUpperCase()}`);
+
+/**
+ * TV pairing's cross-origin routes (docs/household-access.md, "Pairing a TV"), by the route Jellyfin's reading gives
+ * (lower case): creating a pairing and claiming it (JSON `POST`s), and the household sign-in status, which the TV reads
+ * with its device secret in `X-JellyPass-Device`. Each answers the app's origins for exactly its own method. Looking a
+ * code up and approving it are the household's own page's, and never answer another origin.
+ */
+const PAIRING_ROUTES: Readonly<Record<string, { method: string; headers: readonly string[]; exposed: readonly string[] }>> = {
+  '/jellypass/household/v1/pairings': { method: 'POST', headers: ['content-type'], exposed: ['retry-after'] },
+  '/jellypass/household/v1/pairings/claim': { method: 'POST', headers: ['content-type'], exposed: ['retry-after'] },
+  '/jellypass/household/v1/status': { method: 'GET', headers: ['x-jellypass-device'], exposed: [] },
+};
+
+/** Whether `route` is one of TV pairing's cross-origin routes. */
+export function isPairingCorsRoute(route: string): boolean {
+  return Object.hasOwn(PAIRING_ROUTES, route);
+}
+
+/**
+ * applyTvCors for one of TV pairing's routes, where pairing is available: called before anything else is decided, so
+ * every answer that follows, a refusal included, carries it. Never with credentials (the routes read no cookie from
+ * another origin, and no `Access-Control-Allow-Credentials` is ever sent). Returns true when it answered a preflight.
+ */
+export function applyPairingCors(request: IncomingMessage, response: ServerResponse, route: string): boolean {
+  response.setHeader('Vary', 'Origin');
+  const rules = PAIRING_ROUTES[route];
+  const origin = request.headers.origin;
+  if (!rules || typeof origin !== 'string' || !TIZEN_APP_ORIGINS.has(origin)) return false;
+  if (request.method === 'OPTIONS') {
+    if (request.headers['access-control-request-method'] !== rules.method) return false;
+    const asked = (request.headers['access-control-request-headers'] ?? '')
+      .split(',')
+      .map((name) => name.trim().toLowerCase())
+      .filter(Boolean);
+    if (!asked.every((name) => rules.headers.includes(name))) return false;
+    response.writeHead(204, {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': rules.method,
+      'Access-Control-Allow-Headers': rules.headers.map(headerName).join(', '),
+      'Access-Control-Max-Age': PREFLIGHT_MAX_AGE,
+      Vary: 'Origin',
+      ...NEVER_STORE,
+      'Content-Length': 0,
+    });
+    response.end();
+    return true;
+  }
+  if (request.method !== rules.method) return false;
+  response.setHeader('Access-Control-Allow-Origin', origin);
+  if (rules.exposed.length) response.setHeader('Access-Control-Expose-Headers', rules.exposed.map(headerName).join(', '));
+  return false;
+}

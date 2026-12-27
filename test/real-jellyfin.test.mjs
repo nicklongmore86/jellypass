@@ -1407,6 +1407,71 @@ describe('real Jellyfin integration', { timeout: 150_000, skip: !baseUrl }, () =
     await fetch(`${baseUrl}/Sessions/Logout`, { method: 'POST', headers: { Authorization: WEB(direct.AccessToken) } });
   });
 
+  it('TV pairing: a code approved by a signed-in browser gives the TV a device session that lists and signs in the household\'s profile, until the administrator signs it out', async (t) => {
+    const originalBob = user(await client.getUsers(), fixture.bobId);
+    t.after(() => client.updatePolicy(fixture.bobId, originalBob.Policy));
+    await client.updatePolicy(fixture.bobId, { ...originalBob.Policy, IsHidden: false });
+    const householdStore = new GrantStore(path.join(await makeTempDir(t, 'jfa-real-pairing-'), 'grants.json'));
+    await householdStore.load();
+    await householdStore.upsertGroup({ id: 'pairhouse', name: 'Pair House', userIds: [fixture.bobId] });
+    await householdStore.setHouseholdFeatures('pairhouse', { appEnabled: true, tvAddonEnabled: true });
+    let now = Date.now();
+    const servers = makeServers(new AccessService(client, householdStore), { webhook: webhookToken, admin: 'real-admin-secret' }, undefined, {
+      householdGateway: { jellyfinUrl: baseUrl, domain: 'example.test', hostPrefix: 'media-', loginFailureDelayMs: 0, tvAddon: true },
+      householdLogin: { store: householdStore, scrypt: { N: 1024, r: 8, p: 1, keyLength: 32 }, pairingClock: () => now },
+    });
+    await servers.householdLogin.ready;
+    await Promise.all([servers.member, servers.admin].map((server) => new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))));
+    t.after(async () => {
+      servers.householdLogin.close();
+      await Promise.all([servers.member, servers.admin].map((server) => {
+        server.closeAllConnections();
+        return new Promise((resolve) => server.close(resolve));
+      }));
+    });
+    const port = servers.member.address().port;
+    const adminPort = servers.admin.address().port;
+    const HOST = 'media-pairhouse.example.test';
+    const TV = { Host: HOST, Origin: 'file://', 'User-Agent': 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.5) AppleWebKit/537.36 (KHTML, like Gecko) Version/5.5 TV Safari/537.36' };
+    const TIZEN = (token) => `MediaBrowser Client="Jellyfin Tizen", Device="Living room TV", DeviceId="jellypass-real-pairing", Version="${fixture.major >= 12 ? '12.4.0' : '10.11.11'}"${token ? `, Token="${token}"` : ''}`;
+    const admin = (method, pathname, body) => getWithHeaders(adminPort, pathname, {
+      Authorization: 'Bearer real-admin-secret',
+      ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(JSON.stringify(body)) } : {}),
+    }, { method, body: body ? JSON.stringify(body) : undefined });
+    assert.equal((await admin('PUT', '/v1/groups/pairhouse/household-login/password', { password: 'real household password' })).status, 200);
+    assert.equal((await admin('PUT', '/v1/groups/pairhouse/household-login', { required: true })).status, 200);
+
+    // The TV asks for a code, from the Samsung app's origin; a browser signed in to the household approves it.
+    const created = await postWithHeaders(port, '/jellypass/household/v1/pairings', TV, {});
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.headers['access-control-allow-origin'], 'file://');
+    const { pairing, code, address } = created.json();
+    assert.equal(address, `https://${HOST}`);
+    const unlocked = await postWithHeaders(port, '/jellypass/household/v1/unlock', { Host: HOST, 'Sec-Fetch-Site': 'same-origin' }, { password: 'real household password' });
+    assert.equal(unlocked.status, 200, unlocked.text);
+    const cookie = String(unlocked.headers['set-cookie']).split(';', 1)[0];
+    const page = { Host: HOST, 'Sec-Fetch-Site': 'same-origin', Cookie: cookie };
+    assert.equal((await postWithHeaders(port, '/jellypass/household/v1/pairings/look', page, { code })).json().label, 'Samsung TV');
+    assert.deepEqual((await postWithHeaders(port, '/jellypass/household/v1/pairings/approve', page, { code })).json(), { status: 'approved' });
+    now += 5000;
+    const claimed = await postWithHeaders(port, '/jellypass/household/v1/pairings/claim', TV, { pairing });
+    assert.equal(claimed.status, 200, claimed.text);
+    const device = { 'X-JellyPass-Device': claimed.json().deviceSecret };
+
+    // The paired TV lists the household's profile and signs it in through the household's check; Jellyfin takes the token.
+    assert.deepEqual((await getWithHeaders(port, '/Users/Public', { Host: HOST, ...device, Authorization: TIZEN() })).json().map((entry) => entry.Id), [fixture.bobId]);
+    const signedIn = await postWithHeaders(port, '/Users/AuthenticateByName', { Host: HOST, ...device, Authorization: TIZEN() }, { Username: 'Bob', Pw: '' });
+    assert.equal(signedIn.status, 200, signedIn.text);
+    const token = signedIn.json().AccessToken;
+    assert.equal((await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: TIZEN(token) })).json().Id, fixture.bobId);
+    // The administrator signs the TV out: its token is refused at once on the household address.
+    const tv = (await admin('GET', '/v1/groups/pairhouse/household-login')).json().devices.find((entry) => entry.label === 'Samsung TV');
+    assert.equal((await admin('DELETE', `/v1/groups/pairhouse/household-login/devices/${tv.id}`)).status, 200);
+    assert.equal((await getWithHeaders(port, '/Users/Me', { Host: HOST, Authorization: TIZEN(token) })).status, 401);
+    assert.equal((await getWithHeaders(port, '/jellypass/household/v1/status', { Host: HOST, ...device })).json().unlocked, false);
+    await fetch(`${baseUrl}/Sessions/Logout`, { method: 'POST', headers: { Authorization: TIZEN(token) } });
+  });
+
   it('finds a title\'s items by TMDB ID with JellyPass\'s key, the "Request" decision input for "Jellyfin already has it"', async () => {
     const original = await client.getItem(fixture.itemId);
     await client.updateItem({ ...original, ProviderIds: { ...original.ProviderIds, Tmdb: '424242' } });
