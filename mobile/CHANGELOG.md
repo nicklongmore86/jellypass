@@ -41,12 +41,11 @@ household that asks for the household password.
   one household address.
 - **Sign this phone out of the household.** On the profile picker (and on the
   sign-in by name step), this ends this phone's place in the household, so the
-  next sign-in asks for the household password again. It reports a failure only
-  when the household did not confirm the sign-out and the key could not be
-  deleted from the phone either; the app then says so and keeps the key rather
-  than showing the phone as signed out.
+  next sign-in asks for the household password again. The app reports a failure
+  if it can neither get confirmation from the household nor verify that the
+  saved key is gone; it then says so rather than showing the phone as signed out.
 - **Change household** tries to sign this phone out of the household you leave,
-  then moves on to the new address whether or not that worked.
+  then lets you enter another address whether or not that worked.
 
 ### Changed
 

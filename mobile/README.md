@@ -100,9 +100,10 @@ operation of a household that asks for its password, or a 429's hold, is running
 One operation runs at a time (an unlock, a device sign-out or a profile sign-in, each taking the one slot before its
 first await), and while one runs the screen's other actions, Change household included, wait. Setup links are offered
 at any time, as before. One function moves between households (a typed address, an accepted link, Change household):
-it stops accepting the old household's results, signs the profile out, reads the secret's credential item again if the
-start-up read failed, ends the device the secret belongs to unless that is the household the app is going to (bounded,
-best effort, then deletes exactly that item), and goes on. An unlock that succeeds after that, or after the provider has
+it stops accepting the old household's results, then attempts to sign the profile out, reads the secret's credential
+item again if the start-up read failed, and attempts to sign out the device the secret belongs to unless that is the
+household the app is going to (each bounded and best effort), then attempts to delete exactly those items, and goes on
+even if any of that cleanup fails. An unlock that succeeds after that, or after the provider has
 gone, is never kept: its own secret signs that device out. A profile sign-in answered after the provider has gone is
 revoked, not kept. Profile list checks are latest-wins: a cancelled or superseded one writes nothing. A status answer
 acts only on the secret that was sent with its request. A household without the marker behaves as before, except that
@@ -112,13 +113,15 @@ The secret is kept in its own `expo-secure-store` item (same options as the sess
 origin. It is sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a repeat
 unlock, the device sign-out and (only if the current profile list carried the marker) a profile sign-in; never in a URL
 and never on the app API or a profile's sign-out. Profile sign-out, a profile's 401, being offline, a 429, a 5xx or a
-malformed answer keep it. It is deleted by **Sign this phone out of the household** (on the picker), by leaving a
-household for another address (profile sign-out first, then a bounded device sign-out, at whichever household the kept
-secret belongs to, from any screen, including the start-up address step; typing the address of, or accepting a link to,
-that same household ends nothing), or when the household says this phone is not
+malformed answer keep it. It is removed by **Sign this phone out of the household** (on the picker or the sign-in-by-name screen), by leaving a
+household for another address (the app attempts a profile sign-out, then a bounded device sign-out, at whichever
+household the kept secret belongs to, from any screen, including the start-up address step, then attempts to delete the
+item and continues even if that fails; typing the address of, or accepting a link to, that same household ends
+nothing), or when the household says this phone is not
 unlocked while it requires sign-in. Signing the device out counts as done when the household confirmed it (`200` with `{"status":"signed_out"}`,
 `401 household_sign_in_required` or `503 not_saved`; anything else, a page from a proxy included, is not a confirmation)
-or the local delete worked; if neither did, the secret stays and the app says it did not work. A 409 "not set up" answer, or a status
+or the app verified the local delete (a read after the delete finds the item gone); if neither could be shown, the app says
+it did not work and does not show the phone as signed out, though the secret may or may not still be stored. A 409 "not set up" answer, or a status
 of `required: false`, looks at the profile list once more: with the marker gone, ordinary sign-in shows. It needs a
 JellyPass server release that includes household sign-in. The app shows no profile pictures, so none is fetched with the
 secret.
@@ -183,7 +186,7 @@ screen (and a setup link opened over the tabs leaves no second copy of them behi
   on iPad and wide windows, with the side margins clear of the safe areas.
 
 **Account** is the PWA's Account tab. **Account**: the member card ("name · household" from the `/me` the sign-in
-checked), **Sign out** (the session's sign-out) and **Change household** (signs out first, then the address step).
+checked), **Sign out** (the session's sign-out) and **Change household** (attempts to sign out, then the address step).
 **About & credits**, word for word as the PWA (`src/credits.ts`): what JellyPass is, the TMDB logo (the PWA's
 `tmdb-logo.svg`, drawn from the code in `src/TmdbLogo.tsx`, so nothing is loaded) linking to TMDB, TMDB's required
 notice, where titles and images come from, the JustWatch credit, the app's version and build
