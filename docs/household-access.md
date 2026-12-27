@@ -418,6 +418,11 @@ Known limits of TV pairing:
   unused, until it expires or is signed out in the admin site, and the TV needs a new code.
 - If JellyPass crashes just after a claim, before the write that removes the session's "not yet decided" mark, the
   session is gone after the restart and the TV needs a new code.
+- A TV signed out in the admin site while its app is open notices within about a minute: while signed in, the
+  Samsung app reads the status once a minute with its secret, and on `unlocked: false` deletes it and starts again at
+  the login page, where it offers a new code (see
+  [Pairing on the Samsung app](tv-addon.md#pairing-on-the-samsung-app)). Those status reads do not count as use: they
+  do not renew the device session's 90 days.
 - A household keeps at most 50 device sessions. Pairing a 51st device ends the least recently used one as the claim is
   recorded, even if the claim then fails.
 

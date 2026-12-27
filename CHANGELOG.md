@@ -38,7 +38,9 @@ listed at the top of the release notes.
   that requires household sign-in shows "Pair this TV" on Jellyfin's login
   page: the code, the address to open on a phone, and what to do there. After
   approval the TV lists the household's profiles and signs in as usual, and it
-  stays paired after a restart. Back stops a code. The gateway answers the
+  stays paired after a restart. Back stops a code. A TV signed out in the admin
+  site while its app is open goes back to the login page and a new code within
+  about a minute (it checks once a minute while signed in). The gateway answers the
   Samsung app's preflights for Jellyfin's profile list and sign-in on those
   households only. **The Samsung app must be rebuilt and reinstalled** for this
   (its loader now loads the add-on on the login page, before anyone signs in);

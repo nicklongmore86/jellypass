@@ -1025,16 +1025,28 @@ pairing not available, sees nothing new.
   sofa at 720p and up. No household sign-out button on the TV; profile pictures may be placeholders.
 - **Restart and revocation.** After a restart the stored secret is sent again and the profiles are listed. Once the
   administrator signs the TV out, the next start's status says `unlocked: false`, the secret is deleted, and the offer is
-  back. While the app keeps running after that sign-out, Jellyfin web's own calls are refused without CORS headers, so
-  it sees "no network" rather than a refused token and stays where it is until the app is restarted (see the PR's open
-  questions).
+  back.
+- **Signed out while in use.** Jellyfin web's own calls are then refused without CORS headers, so Jellyfin web sees
+  "no network" rather than a refused token. So while a secret is kept and Jellyfin web is signed in to that household
+  (any page but the login page, playback included), the owner reads the status about once a minute with the secret,
+  one read at a time. Only the definite answer above acts: the secret is deleted and the packaged page is loaded again
+  from its start (`index.html` without its route, as when the app starts; Jellyfin web's own connection error page
+  reloads the same way). Its token is refused, so Jellyfin web shows the login page, where the offer is. The TV
+  notices within about a minute of the sign-out (61 s in the headless run), then takes the few seconds of a start.
+  Any unclear answer (no network, `5xx`, `429`, `404`, unreadable) changes nothing and the next read is a minute on.
+  Without a secret, on another server or on the login page nothing is read there, so no restart can repeat; an answer
+  held across a server change, the login page or a new pairing does nothing. If storage refuses the deletion, nothing
+  is restarted (the next start would read the secret again): the app stays as it is until it is restarted. LG,
+  browsers and households without a paired TV send nothing new. A status read does not count as use: the device
+  session's 90 days are renewed by the TV's ordinary Jellyfin calls, as on any device.
 - **Tests.** `test/tv-pairing.test.mjs` (the owner with a fake clock and network: waiting, approval, expiry, `429`,
   lost network, Back, server change, late answers, storage failure, restart, deletion only on the definite answer,
-  never another origin; the fetch wrapper; the screen's keys and focus; the login page's server), and
+  never another origin, the once-a-minute read while signed in and its restart; the fetch wrapper; the screen's keys and focus; the login page's server), and
   `test/tv-pairing-gateway.test.mjs` (the preflights, the readable answers, unchanged households).
   `scripts/samsung-pairing-check.mjs` runs the app's real page from a `file://` origin in a headless Chromium (with a
   Tizen 5.5 User-Agent and stubs for Tizen's APIs) against a disposable JellyPass and a throwaway Jellyfin: pair,
-  profile list, sign in, restart, switch profile, admin sign-out, Back during a poll, a household with sign-in off, and
+  profile list, sign in, restart, switch profile, admin sign-out while Home is open (the login page and a new code
+  without a restart), Back during a poll, a household with sign-in off, and
   a browser on the household's address (no screen). It cannot show the real engines (Chromium 63 and 69), the real
   remote's key delivery and focus ring, the origin a set really sends, storage across a real power cycle, playback, or
   readability on a TV.
