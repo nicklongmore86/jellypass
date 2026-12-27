@@ -1320,9 +1320,11 @@ The phone and Samsung app changes require separate app releases. See the
 [4.10.0 notes](../CHANGELOG.md#4100---2026-12-22).
 
 4.11.0 adds [household sign-in](household-access.md#household-sign-in),
-off for every household; one that leaves it off is unchanged, and no setting has
-to change. TVs, third-party apps and phone app versions before 1.7.0 cannot sign
-in to a household that turns it on. The state file moves to schema 10, which
+off for every household. One that leaves it off keeps signing in as before, on
+the same apps and TVs, and no setting has to change. A few request-handling
+changes apply to every household address; the notes list them under "Changed".
+TVs, third-party apps and phone app versions before 1.7.0 cannot sign in to a
+household that turns it on. The state file moves to schema 10, which
 4.10.0 cannot read: back it up first. The upgrade also keeps the old file as
 `<state-file>.v9.bak`, which a rollback restores, losing changes made since. See
 the [4.11.0 notes](../CHANGELOG.md#4110---2026-12-27).

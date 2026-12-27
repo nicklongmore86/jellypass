@@ -24,11 +24,12 @@ listed at the top of the release notes.
 ## [4.11.0] - 2026-12-27
 
 This is a minor release. It adds household sign-in, one password for a whole
-household, which is **off for every household**. Upgrading changes nothing for
-a household that leaves it off: its members sign in as before, on the same
-apps and TVs. No setting has to change. What cannot go back to 4.10.0 unaided
-is the state file. Read these before upgrading, and before turning household
-sign-in on:
+household, which is **off for every household**. A household that leaves it off
+keeps signing in as before, on the same apps and TVs. No setting has to change.
+A few request-handling changes apply to every household address, with household
+sign-in on or off; they are listed under "Changed". What cannot go back to
+4.10.0 unaided is the state file. Read these before upgrading, and before
+turning household sign-in on:
 
 - **Who can use it now.** Browsers, including the web app. The phone app can
   from version 1.7.0, which adds the household password step and was not

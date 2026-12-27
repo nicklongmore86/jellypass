@@ -162,8 +162,9 @@ The six results cover direct-origin bypass, Jellyfin's real Quick Connect settin
 
 ## Household sign-in
 
-Household sign-in is off for every household, and an upgrade leaves it off. While it is off, the household's address
-behaves exactly as before.
+Household sign-in is off for every household, and an upgrade leaves it off. While it is off, the
+household keeps signing in as before, on the same apps and TVs. A few request-handling changes in 4.11.0 apply to every
+household address, on or off; see "Changed" in the [4.11.0 notes](../CHANGELOG.md#4110---2026-12-27).
 
 Turned on, the household has one password. A browser that enters it on one of the household's addresses is signed in
 to the household (a *device session*), and its members then choose their profile as before: one tap for a profile
