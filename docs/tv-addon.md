@@ -1035,9 +1035,9 @@ pairing not available, sees nothing new.
   notices within about a minute of the sign-out (61 s in the headless run), then takes the few seconds of a start.
   Any unclear answer (no network, `5xx`, `429`, `404`, unreadable) changes nothing and the next read is a minute on.
   Without a secret, on another server or on the login page nothing is read there, so no restart can repeat; an answer
-  held across a server change, the login page or a new pairing does nothing. If storage refuses the deletion, nothing
-  is restarted (the next start would read the secret again): the app stays as it is until it is restarted. LG,
-  browsers and households without a paired TV send nothing new. A status read does not count as use: the device
+  held across a server change, the login page or a new pairing does nothing. If storage refuses the deletion, or can't
+  be read back to confirm it, nothing is restarted (the next start could read the secret again): the app stays as it
+  is until it is restarted. LG, browsers and households without a paired TV send nothing new. A status read does not count as use: the device
   session's 90 days are renewed by the TV's ordinary Jellyfin calls, as on any device.
 - **Tests.** `test/tv-pairing.test.mjs` (the owner with a fake clock and network: waiting, approval, expiry, `429`,
   lost network, Back, server change, late answers, storage failure, restart, deletion only on the definite answer,

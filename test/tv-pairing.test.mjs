@@ -89,11 +89,17 @@ function world({ stored, storage: storageMode = 'ok' } = {}) {
   /** Every delay the owner asked for, in milliseconds. */
   const delays = [];
   const items = new Map(stored === undefined ? [] : [[KEY, stored]]);
+  let reads = 0;
   const storage = storageMode === 'missing' ? undefined : {
-    getItem(key) { if (storageMode === 'throws') throw new Error('storage refused'); return items.has(key) ? items.get(key) : null; },
+    getItem(key) {
+      if (storageMode === 'throws' || (storageMode.startsWith('flaky-') && reads > 0)) throw new Error('storage refused');
+      reads += 1;
+      return items.has(key) ? items.get(key) : null;
+    },
     setItem(key, value) { if (storageMode === 'throws' || storageMode === 'readonly') throw new Error('storage refused'); items.set(key, value); },
-    // 'keeps': storage that takes the deletion without an error and keeps the item all the same.
-    removeItem(key) { if (storageMode === 'throws' || storageMode === 'readonly') throw new Error('storage refused'); if (storageMode !== 'keeps') items.delete(key); },
+    // 'keeps': storage that takes the deletion without an error and keeps the item all the same. 'flaky-keeps' and
+    // 'flaky-throws': the first read works, the deletion has no effect or throws, and every read after it throws.
+    removeItem(key) { if (storageMode === 'throws' || storageMode === 'readonly' || storageMode === 'flaky-throws') throw new Error('storage refused'); if (storageMode !== 'keeps' && storageMode !== 'flaky-keeps') items.delete(key); },
   };
   const scope = {
     fetch(url, init) {
@@ -695,7 +701,8 @@ describe('TV pairing on the Samsung app: signed out in the admin site while in u
   });
 
   it('never restarts when storage refuses the deletion (the next start would read the secret again), and asks nothing more', async () => {
-    for (const mode of ['readonly', 'keeps']) {
+    // ('flaky-…': the deletion is not confirmed because the read back throws; after a start storage may read again.)
+    for (const mode of ['readonly', 'keeps', 'flaky-keeps', 'flaky-throws']) {
       const w = signedIn({ storage: mode });
       await w.advance(60_000);
       await w.answer('GET', STATUS, 200, LOCKED);

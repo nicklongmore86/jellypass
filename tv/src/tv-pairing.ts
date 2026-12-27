@@ -21,8 +21,9 @@
  * - **Signed out while in use.** While a secret is kept and Jellyfin web is signed in to this address (not on its login
  *   page), the status is read about once a minute with that secret, one read at a time. Only the definite answer above
  *   acts: the secret is deleted and Jellyfin web is started again (`restart`), which leads to the login page and a new
- *   code. If storage refuses the deletion, nothing is restarted (the next start would read the secret again): the app
- *   stays as it is until it is restarted. Any other answer changes nothing. Without a secret nothing is read there.
+ *   code. If storage refuses the deletion, or can't confirm it, nothing is restarted (the next start could read the
+ *   secret again): the app stays as it is until it is restarted. Any other answer changes nothing. Without a secret
+ *   nothing is read there.
  */
 
 /** Where the secret is kept: this prefix and the exact origin. */
@@ -358,7 +359,9 @@ export class TvPairing {
 
   /**
    * Deletes the secret, only if it is still `secret` (the one the answer was for). Returns whether it is gone for good:
-   * storage no longer holds it (or there is none, or it can't be read), so the next start won't read it again.
+   * there is no storage, or storage was read back and no longer holds it, so the next start won't read it again. A read
+   * back that throws confirms nothing (storage may read again after a start), so that is false: memory drops it all the
+   * same.
    */
   #forget(secret: string): boolean {
     if (this.#currentSecret() !== secret) return false;
@@ -374,7 +377,7 @@ export class TvPairing {
     try {
       return storage.getItem(key) !== secret;
     } catch {
-      return true;
+      return false;
     }
   }
 
