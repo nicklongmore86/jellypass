@@ -92,7 +92,8 @@ function world({ stored, storage: storageMode = 'ok' } = {}) {
   const storage = storageMode === 'missing' ? undefined : {
     getItem(key) { if (storageMode === 'throws') throw new Error('storage refused'); return items.has(key) ? items.get(key) : null; },
     setItem(key, value) { if (storageMode === 'throws' || storageMode === 'readonly') throw new Error('storage refused'); items.set(key, value); },
-    removeItem(key) { if (storageMode === 'throws' || storageMode === 'readonly') throw new Error('storage refused'); items.delete(key); },
+    // 'keeps': storage that takes the deletion without an error and keeps the item all the same.
+    removeItem(key) { if (storageMode === 'throws' || storageMode === 'readonly') throw new Error('storage refused'); if (storageMode !== 'keeps') items.delete(key); },
   };
   const scope = {
     fetch(url, init) {
@@ -103,10 +104,11 @@ function world({ stored, storage: storageMode = 'ok' } = {}) {
     storage,
   };
   const reentered = [];
+  const restarted = [];
   let changes = 0;
-  const pairing = new mod.TvPairing({ origin: ORIGIN, scope, changed: () => { changes += 1; }, reenter: () => reentered.push(now) });
+  const pairing = new mod.TvPairing({ origin: ORIGIN, scope, changed: () => { changes += 1; }, reenter: () => reentered.push(now), restart: () => restarted.push(now) });
   const w = {
-    pairing, calls, items, reentered, timers, delays,
+    pairing, calls, items, reentered, restarted, timers, delays,
     get changes() { return changes; },
     get now() { return now; },
     /** The calls the owner still waits for: not answered, and sent less than its 15 s request limit ago. */
@@ -522,6 +524,198 @@ describe('TV pairing on the Samsung app: the owner', () => {
       await w.advance(60_000);
       assert.equal(w.open().length, 0, why);
     }
+  });
+});
+
+describe('TV pairing on the Samsung app: signed out in the admin site while in use', () => {
+  const STATUS = '/jellypass/household/v1/status';
+  /** A world signed in to the household (Home), with a secret kept unless `stored` says otherwise. */
+  const signedIn = (options = {}) => {
+    const w = world({ stored: SECRET, ...options });
+    w.pairing.where(undefined, ORIGIN);
+    return w;
+  };
+  /** Answers the open status read as the server would for the secret it carries: unlocked only for `live`. */
+  const answerFor = (w, live) => {
+    const open = w.open();
+    assert.equal(open.length, 1);
+    return w.answer('GET', STATUS, 200, open[0].init.headers['X-JellyPass-Device'] === live ? UNLOCKED : LOCKED);
+  };
+
+  it('reads the status about once a minute with the secret, one read at a time, and goes on while the TV is unlocked', async () => {
+    const w = signedIn();
+    await w.advance(59_999);
+    assert.equal(w.calls.length, 0, 'nothing in the first minute');
+    await w.advance(1);
+    assert.equal(w.open().length, 1);
+    const call = await answerFor(w, SECRET);
+    assert.equal(call.init.headers['X-JellyPass-Device'], SECRET);
+    assert.equal(call.init.credentials, 'omit');
+    assert.equal(call.url.indexOf(SECRET), -1, 'never in a URL');
+    // A read that takes long is never joined by another; one with no answer is dropped after 15 s, and the next is a minute on.
+    await w.advance(60_000);
+    assert.equal(w.open().length, 1);
+    await w.advance(14_999);
+    assert.equal(w.calls.length, 2, 'one read at a time');
+    await w.advance(1 + 60_000);
+    assert.equal(w.calls.length, 3);
+    await answerFor(w, SECRET);
+    for (let minute = 0; minute < 10; minute += 1) {
+      await w.advance(60_000);
+      await answerFor(w, SECRET);
+    }
+    assert.equal(w.calls.length, 13);
+    const sent = w.calls.map((each) => each.sentAt);
+    for (let i = 1; i < sent.length; i += 1) assert.ok(sent[i] - sent[i - 1] >= 60_000, `reads ${sent[i - 1]} and ${sent[i]}`);
+    assert.ok(Math.min(...w.delays) >= 1000);
+    assert.equal(w.items.get(KEY), SECRET);
+    assert.equal(w.restarted.length, 0);
+    assert.deepEqual(w.view(), { kind: 'hidden' });
+  });
+
+  it('on the definite answer for the secret it sent, deletes it and starts Jellyfin web again once; then nothing more is asked', async () => {
+    const w = signedIn();
+    await w.advance(60_000);
+    await answerFor(w, SECRET_2);
+    assert.equal(w.items.has(KEY), false, 'deleted');
+    assert.equal(w.pairing.secretFor(ORIGIN), undefined);
+    assert.deepEqual(w.restarted, [60_000]);
+    await w.advance(30 * 60_000);
+    assert.equal(w.calls.length, 1, 'no secret: nothing is read');
+    // Still on Home (the restart has not happened yet, or did not work): no second restart.
+    w.pairing.where(undefined, OTHER);
+    w.pairing.where(undefined, ORIGIN);
+    await w.advance(30 * 60_000);
+    assert.equal(w.calls.length, 1);
+    assert.equal(w.restarted.length, 1);
+  });
+
+  it('changes nothing on any unclear answer, and reads again a minute later', async () => {
+    const unclear = [
+      ['no network', (w) => w.fail()],
+      ['a 500', (w) => w.answer('GET', STATUS, 500, { error: 'x' })],
+      ['a 503', (w) => w.answer('GET', STATUS, 503, { error: 'household_sign_in_unavailable' }, { 'Retry-After': '5' })],
+      ['a 429 saying 0', (w) => w.answer('GET', STATUS, 429, { error: 'too_many', retryAfterSeconds: 0 }, { 'Retry-After': '0' })],
+      ['a 404', (w) => w.answer('GET', STATUS, 404, { error: 'not_found' })],
+      ['a 401', (w) => w.answer('GET', STATUS, 401, { error: 'household_sign_in_required' })],
+      ['not JSON', (w) => w.answer('GET', STATUS, 200, undefined)],
+      ['no unlocked field', (w) => w.answer('GET', STATUS, 200, { required: true })],
+      ['a string for unlocked', (w) => w.answer('GET', STATUS, 200, { required: true, unlocked: 'false' })],
+      ['an array', (w) => w.answer('GET', STATUS, 200, [LOCKED])],
+      ['a timeout', (w) => w.advance(15_000)],
+    ];
+    for (const [why, act] of unclear) {
+      const w = signedIn();
+      await w.advance(60_000);
+      await act(w);
+      assert.equal(w.items.get(KEY), SECRET, why);
+      assert.equal(w.pairing.secretFor(ORIGIN), SECRET, why);
+      assert.equal(w.restarted.length, 0, why);
+      const reads = w.calls.length;
+      await w.advance(60_000);
+      assert.equal(w.calls.length, reads + 1, `${why}: read again a minute later`);
+      assert.ok(Math.min(...w.delays) >= 1000, why);
+    }
+  });
+
+  it('does nothing with an answer held across a server change, the login page or a new pairing', async () => {
+    // A server change.
+    const changed = signedIn();
+    await changed.advance(60_000);
+    changed.pairing.where(undefined, OTHER);
+    await changed.answer('GET', STATUS, 200, LOCKED);
+    assert.equal(changed.items.get(KEY), SECRET);
+    assert.equal(changed.restarted.length, 0);
+    await changed.advance(30 * 60_000);
+    assert.equal(changed.calls.length, 1, 'on another server nothing is asked');
+    // Back on this server: a new read a minute on, which may act.
+    changed.pairing.where(undefined, ORIGIN);
+    await changed.advance(60_000);
+    await changed.answer('GET', STATUS, 200, LOCKED);
+    assert.equal(changed.restarted.length, 1);
+
+    // The login page: its own status read decides there; the held one does nothing.
+    const login = signedIn();
+    await login.advance(60_000);
+    login.pairing.where(ORIGIN, undefined);
+    const [held, own] = login.calls;
+    held.answered = true;
+    held.resolve(response(200, LOCKED));
+    await flush();
+    assert.equal(login.items.get(KEY), SECRET);
+    assert.equal(login.restarted.length, 0);
+    own.answered = true;
+    own.resolve(response(200, LOCKED));
+    await flush();
+    assert.equal(login.items.has(KEY), false, 'the login page\'s own read deletes it');
+    assert.deepEqual(login.view(), { kind: 'offer' });
+    assert.equal(login.restarted.length, 0, 'never restarted from the login page');
+
+    // A new pairing while the read is held: the old answer touches neither the new secret nor the page.
+    const paired = signedIn();
+    await paired.advance(60_000);
+    const old = paired.calls[0];
+    paired.pairing.where(ORIGIN, undefined);
+    const loginRead = paired.calls[1];
+    loginRead.answered = true;
+    loginRead.resolve(response(200, LOCKED));
+    await flush();
+    // The old read is still held: mark it so the next calls are answered one by one.
+    old.answered = true;
+    paired.pairing.press();
+    await paired.answer('POST', '/jellypass/household/v1/pairings', 201, CREATED);
+    await paired.advance(5000);
+    await paired.answer('POST', claimPath, 200, { status: 'paired', deviceSecret: SECRET_2, device: UNLOCKED.device });
+    // Back on Home with the new secret: the old read's definite answer arrives now.
+    paired.pairing.where(undefined, ORIGIN);
+    old.resolve(response(200, LOCKED));
+    await flush();
+    assert.equal(paired.items.get(KEY), SECRET_2);
+    assert.equal(paired.restarted.length, 0);
+    await paired.advance(60_000);
+    const next = await answerFor(paired, SECRET_2);
+    assert.equal(next.init.headers['X-JellyPass-Device'], SECRET_2);
+    assert.equal(paired.restarted.length, 0);
+  });
+
+  it('asks nothing without a secret, on another server, signed in nowhere, or when storage cannot be read', async () => {
+    const cases = [
+      ['no secret', world(), [undefined, ORIGIN]],
+      ['another server', world({ stored: SECRET }), [undefined, OTHER]],
+      ['signed in nowhere', world({ stored: SECRET }), [undefined, undefined]],
+      ['another server\'s login page', world({ stored: SECRET }), [OTHER, ORIGIN]],
+      ['storage that throws', world({ stored: SECRET, storage: 'throws' }), [undefined, ORIGIN]],
+    ];
+    for (const [why, w, [login, connected]] of cases) {
+      w.pairing.where(login, connected);
+      await w.advance(60 * 60_000);
+      assert.equal(w.calls.length, 0, why);
+      assert.equal(w.restarted.length, 0, why);
+    }
+  });
+
+  it('never restarts when storage refuses the deletion (the next start would read the secret again), and asks nothing more', async () => {
+    for (const mode of ['readonly', 'keeps']) {
+      const w = signedIn({ storage: mode });
+      await w.advance(60_000);
+      await w.answer('GET', STATUS, 200, LOCKED);
+      assert.equal(w.pairing.secretFor(ORIGIN), undefined, `${mode}: gone from memory`);
+      assert.equal(w.restarted.length, 0, mode);
+      await w.advance(60 * 60_000);
+      assert.equal(w.calls.length, 1, mode);
+    }
+    // A secret kept in memory only (no storage) is gone for good: restarted.
+    const memory = world({ storage: 'missing' });
+    memory.pairing.loginShown(ORIGIN);
+    await memory.answer('GET', STATUS, 200, LOCKED);
+    memory.pairing.press();
+    await memory.answer('POST', '/jellypass/household/v1/pairings', 201, CREATED);
+    await memory.advance(5000);
+    await memory.answer('POST', claimPath, 200, { status: 'paired', deviceSecret: SECRET, device: UNLOCKED.device });
+    memory.pairing.where(undefined, ORIGIN);
+    await memory.advance(60_000);
+    await memory.answer('GET', STATUS, 200, LOCKED);
+    assert.equal(memory.restarted.length, 1);
   });
 });
 

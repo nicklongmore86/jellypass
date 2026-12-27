@@ -18,6 +18,11 @@
  *   `X-JellyPass-Device` header of the status read and the two calls of `withDevice`, never in a URL, a log or a text.
  * - **After a claim, or a status that says unlocked,** Jellyfin web's login view is entered again (`reenter`), so it
  *   lists the household's profiles, unless its profile list was already asked for with this secret.
+ * - **Signed out while in use.** While a secret is kept and Jellyfin web is signed in to this address (not on its login
+ *   page), the status is read about once a minute with that secret, one read at a time. Only the definite answer above
+ *   acts: the secret is deleted and Jellyfin web is started again (`restart`), which leads to the login page and a new
+ *   code. If storage refuses the deletion, nothing is restarted (the next start would read the secret again): the app
+ *   stays as it is until it is restarted. Any other answer changes nothing. Without a secret nothing is read there.
  */
 
 /** Where the secret is kept: this prefix and the exact origin. */
@@ -39,6 +44,8 @@ const MOST_RETRY_MS = 120000;
  * that cannot be read, a clock that jumps. No path asks sooner than this, so the set never spins or floods the server.
  */
 export const MIN_DELAY_MS = 1000;
+/** While signed in to this address with a secret, the status is read this often, in milliseconds. */
+export const WATCH_MS = 60000;
 /** The longest wait a 429 is believed for, in seconds (the server's are minutes at most). */
 const MOST_WAIT_SECONDS = 600;
 
@@ -81,7 +88,12 @@ export interface TvPairingOptions {
   changed(): void;
   /** Has Jellyfin web enter its login view again (jellyfin-web.ts, reenterLogin). */
   reenter(): void;
+  /** Starts Jellyfin web again (the packaged page reloaded), after the secret was deleted while signed in. */
+  restart(): void;
 }
+
+/** Where Jellyfin web is, for this address: its login page, signed in to it, or neither. */
+type Place = 'login' | 'watch' | 'idle';
 
 type Answer = { status: number; json: unknown; retryAfter: string | null } | undefined;
 
@@ -90,6 +102,8 @@ export class TvPairing {
   readonly #scope: PairingScope;
   readonly #changed: () => void;
   readonly #reenter: () => void;
+  readonly #restart: () => void;
+  #place: Place = 'idle';
   #view: PairingView = { kind: 'hidden' };
   /** The run every answer and timer is checked against; bumped by everything that makes earlier ones moot. */
   #run = 0;
@@ -109,6 +123,7 @@ export class TvPairing {
     this.#scope = options.scope;
     this.#changed = options.changed;
     this.#reenter = options.reenter;
+    this.#restart = options.restart;
   }
 
   public get view(): PairingView {
@@ -131,13 +146,24 @@ export class TvPairing {
    * stops and nothing is drawn.
    */
   public loginShown(origin: string | undefined): void {
-    const shown = origin === this.#origin;
-    if (shown === this.#shown) return;
-    this.#shown = shown;
-    this.#newRun();
+    this.where(origin, undefined);
+  }
+
+  /**
+   * Where Jellyfin web is now: `login`, the origin of the server its login page is for (undefined when that page is not
+   * shown); `connected`, the origin of the server it is signed in to (undefined when it is not, or on a login page).
+   * Each change of place (this address's login page, signed in to this address, or neither) is a new run.
+   */
+  public where(login: string | undefined, connected: string | undefined): void {
+    const place: Place = login === this.#origin ? 'login' : login === undefined && connected === this.#origin ? 'watch' : 'idle';
+    if (place === this.#place) return;
+    this.#place = place;
+    this.#shown = place === 'login';
+    const run = this.#newRun();
     this.#retryMs = FIRST_RETRY_MS;
     this.#show({ kind: 'hidden' });
-    if (shown) void this.#check();
+    if (place === 'login') void this.#check();
+    if (place === 'watch') this.#watch(run);
   }
 
   /** OK on the screen's button: a code (again). */
@@ -185,6 +211,28 @@ export class TvPairing {
       return;
     }
     this.#show({ kind: 'offer' });
+  }
+
+  /** While signed in to this address: the next status read in about a minute, if a secret is kept. */
+  #watch(run: number): void {
+    if (this.#currentSecret() === undefined) return;
+    this.#later(run, WATCH_MS, () => void this.#watchOnce(run));
+  }
+
+  async #watchOnce(run: number): Promise<void> {
+    const secret = this.#currentSecret();
+    if (secret === undefined) return;
+    const answer = await this.#ask('GET', STATUS_PATH, undefined, secret);
+    // Held across a server change, the login page or a new pairing: nothing.
+    if (run !== this.#run) return;
+    const status = answer && answer.status === 200 ? readStatus(answer.json) : undefined;
+    // Only the definite answer, for the very secret that was sent and is still kept: signed out.
+    if (status && !status.unlocked && this.#currentSecret() === secret) {
+      this.#newRun();
+      if (this.#forget(secret)) this.#restart();
+      return;
+    }
+    this.#watch(run);
   }
 
   async #create(): Promise<void> {
@@ -308,14 +356,25 @@ export class TvPairing {
     }
   }
 
-  /** Deletes the secret, only if it is still `secret` (the one the answer was for). */
-  #forget(secret: string): void {
-    if (this.#currentSecret() !== secret) return;
+  /**
+   * Deletes the secret, only if it is still `secret` (the one the answer was for). Returns whether it is gone for good:
+   * storage no longer holds it (or there is none, or it can't be read), so the next start won't read it again.
+   */
+  #forget(secret: string): boolean {
+    if (this.#currentSecret() !== secret) return false;
     this.#secret = null;
+    const storage = this.#scope.storage;
+    if (!storage) return true;
+    const key = SECRET_KEY_PREFIX + this.#origin;
     try {
-      if (this.#scope.storage) this.#scope.storage.removeItem(SECRET_KEY_PREFIX + this.#origin);
+      storage.removeItem(key);
     } catch {
       // Gone from memory; storage that refuses is read again only at the next start.
+    }
+    try {
+      return storage.getItem(key) !== secret;
+    } catch {
+      return true;
     }
   }
 

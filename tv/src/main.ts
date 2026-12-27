@@ -12,7 +12,7 @@ import { HiddenPage } from './hidden-page.js';
 import { SourcePage } from './discover-source.js';
 import { DiscoverPage } from './discover.js';
 import { HistoryTrail } from './history-trail.js';
-import { CREDENTIALS_KEY, isSearchShown, loginServerAddress, reenterLogin, withDeviceId } from './jellyfin-web.js';
+import { CREDENTIALS_KEY, currentSession, isSearchShown, loginServerAddress, reenterLogin, withDeviceId } from './jellyfin-web.js';
 import { PageHost } from './page-host.js';
 import { RequestsPage } from './requests.js';
 import { REQUESTS_PATH } from './requests-model.js';
@@ -180,7 +180,8 @@ function start(): void {
 /**
  * TV pairing on the Samsung app (tv-pairing.ts): its owner for `origin` (this add-on's household address), its screen,
  * and the page's `fetch` wrapped so Jellyfin web's profile list and sign-in carry the device secret. Returns what to run
- * whenever the page or its route changes: it tells the owner which server the login page is for, and redraws.
+ * whenever the page or its route changes: it tells the owner which server the login page is for, or which server
+ * Jellyfin web is signed in to, and redraws.
  */
 function startPairing(origin: string): () => void {
   const scope = window as unknown as Window;
@@ -196,6 +197,10 @@ function startPairing(origin: string): () => void {
     scope: { fetch: original, setTimeout: (run, ms) => scope.setTimeout(run, ms), clearTimeout: (handle) => scope.clearTimeout(handle as number), storage },
     changed: () => safely(() => screen.update()),
     reenter: () => safely(() => { reenterLogin(location); }),
+    // Signed out in the admin site while in use: the packaged page loaded again from its start, without its route, as
+    // when the app starts (Jellyfin web's own connection error page reloads the same way). Its token is refused, so it
+    // shows the login page, where the code is offered.
+    restart: () => safely(() => { location.replace(location.href.split('#')[0] as string); }),
   });
   const screen = new TvPairingScreen(document, pairing);
   scope.fetch = withDevice(original, pairing);
@@ -203,7 +208,11 @@ function startPairing(origin: string): () => void {
   scope.addEventListener('keydown', (event) => safely(() => screen.keyDown(event)), true);
   document.addEventListener('focusin', (event) => safely(() => screen.focusIn(event)), { capture: true, passive: true });
   const update = () => {
-    safely(() => pairing.loginShown(loginOrigin()));
+    safely(() => {
+      const login = loginOrigin();
+      const session = /^#!?\/login/i.test(location.hash) ? undefined : currentSession(window as unknown as { ApiClient?: unknown });
+      pairing.where(login, session ? session.origin : undefined);
+    });
     safely(() => screen.update());
   };
   update();

@@ -334,22 +334,21 @@ async function runImage(image) {
     await signInAs(tv.page, 'Bob');
     check('Bob signs in (switch profile)', true);
 
-    // 6. The administrator signs the TV out: it comes back to a new code.
+    // 6. The administrator signs the TV out while Home is open: without a restart, the TV reaches the login page and
+    // offers a new code (its status is read about once a minute while signed in).
     const listed = await jellypass.admin('GET', '/v1/groups/grove/household-login');
     const device = (listed.json?.devices ?? []).find((entry) => entry.label === 'Samsung TV' || entry.label === 'TV');
     check('the paired TV is listed in the admin site', Boolean(device), JSON.stringify((listed.json?.devices ?? []).map((entry) => entry.label)));
+    check('Home is open', /^#\/home/.test(await hash(tv.page)), await hash(tv.page));
     check('no uncaught page errors on the TV up to the sign-out', errors.length === 0, errors.join(', '));
     errors.length = 0;
+    const signedOutAt = Date.now();
     await jellypass.admin('DELETE', `/v1/groups/grove/household-login/devices/${device.id}`);
-    // While it runs, the next page it opens is refused; what Jellyfin web shows then is recorded, not required.
-    await tv.page.evaluate(() => { location.hash = '#/home'; });
-    await sleep(4000);
-    console.log(`INFO  while running, after the sign-out: ${await hash(tv.page)} (pairing screen: ${await screenKind(tv.page)}; Jellyfin web's uncaught errors: ${errors.join(', ') || 'none'})`);
+    await waitFor('the offer after the sign-out, without a restart', async () => (await screenKind(tv.page)) === 'offer', 100_000);
+    const noticed = Math.round((Date.now() - signedOutAt) / 1000);
+    check('signed out in the admin site while Home is open: the TV reaches the login page and offers pairing, without a restart', /^#\/login/.test(await hash(tv.page)), await hash(tv.page));
+    console.log(`INFO  the TV noticed the sign-out after ${noticed} s (Jellyfin web's uncaught errors before its new start: ${errors.join(', ') || 'none'})`);
     errors.length = 0;
-    await tv.context.close();
-    tv = await launchTv();
-    await waitFor('the offer after the sign-out', async () => (await screenKind(tv.page)) === 'offer', 60_000);
-    check('after the administrator\'s sign-out and a restart, the login page offers pairing again', true);
     check('the refused secret was deleted', !(await hasSecret(tv.page)));
     await tv.page.keyboard.press('Enter');
     await waitFor('a new code', async () => (await screenKind(tv.page)) === 'code');
@@ -392,7 +391,7 @@ async function runImage(image) {
     await waitFor('the browser\'s profile list', async () => (await phone.evaluate(() => document.querySelectorAll('#divUsers .card').length)) === 2, 60_000);
     const inBrowser = await phone.evaluate(() => ({ addon: Boolean(document.querySelector('script[data-jellypass-tv]')), screen: Boolean(document.querySelector('[data-jellypass-tv-pairing]')) }));
     check('in a browser (as on LG) the add-on is there and the pairing screen is not', inBrowser.addon && !inBrowser.screen, JSON.stringify(inBrowser));
-    check('no uncaught page errors on the TV after the restart', errors.length === 0, errors.join(', '));
+    check('no uncaught page errors on the TV after its new start', errors.length === 0, errors.join(', '));
     console.log(`INFO  requests the TV app tried to send to Jellyfin's own address (refused here): ${directAttempts}`);
   } catch (error) {
     failed += 1;
