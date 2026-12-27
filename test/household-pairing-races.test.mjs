@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 import { secretHash } from '../dist/household-login.js';
 import { HOST_A } from './support/household-app.mjs';
-import { SAME_ORIGIN, adminCall, appWorld, controlWrites, member, startApp, unlock, until } from './support/household-login.mjs';
+import { SAME_ORIGIN, adminCall, appWorld, controlWrites, member, savedPublished, startApp, unlock, until } from './support/household-login.mjs';
 import {
   ENDED, NOT_FOUND, PAIRINGS, TV, approve, approved, claim, devices, heldPost, look, newPairing, pairTv, pairingApp, watchArrivals,
 } from './support/household-pairing.mjs';
@@ -37,7 +37,9 @@ async function endHousehold(app) {
 /** A claim whose pending session's write is held: resolves once it is waiting on that write. */
 async function heldClaim(t, app, pairing) {
   const writes = controlWrites(t, app.stateFile);
-  writes.holdIf = holdsPending;
+  // Only the first: a later write (an administrator's change) may still serialize the pending record.
+  let held = false;
+  writes.holdIf = (contents) => !held && holdsPending(contents) && (held = true);
   const answer = claim(app, pairing.pairing);
   await until(() => writes.waiting.length > 0, 'the pending session\'s write');
   return { writes, answer };
@@ -221,6 +223,28 @@ describe('TV pairing races: the TV switch off and on again', { timeout: 60_000 }
   });
 });
 
+describe('TV pairing at startup', { timeout: 60_000 }, () => {
+  it('answers the household\'s temporary 503 on every pairing route until the ending found at startup is saved, then pairs', async (t) => {
+    const app = await pairingApp(t);
+    await unlock(app);
+    await savedPublished(app);
+    const saved = JSON.parse(await readFile(app.stateFile, 'utf8'));
+    saved.groups.grove.userIds = saved.groups.grove.userIds.slice(0, 1);
+    const writes = controlWrites(t, /grants\.json\.[^/]+\.tmp$/);
+    writes.mode = 'fail';
+    const restarted = await pairingApp(t, { stateFile: saved, households: [], tvHouseholds: null, jellyfin: app.jellyfin, on: false });
+    for (const [pathname, body] of [[PAIRINGS, {}], [`${PAIRINGS}/claim`, { pairing: `jpp_${'Q'.repeat(43)}` }]]) {
+      const answer = await member(restarted, 'POST', pathname, { headers: TV, body });
+      assert.deepEqual([answer.status, answer.json(), answer.headers['retry-after']], [503, { error: 'household_sign_in_unavailable' }, '5'], pathname);
+      assert.equal(answer.headers['access-control-allow-origin'], 'file://');
+    }
+    assert.equal((await status(restarted, {})).json().pairing, false);
+    writes.mode = 'pass';
+    await until(async () => (await member(restarted, 'POST', PAIRINGS, { headers: TV, body: {} })).status === 201, 'the retry', 10_000);
+    assert.equal((await status(restarted, {})).json().pairing, true);
+  });
+});
+
 describe('TV pairing races: saves', { timeout: 60_000 }, () => {
   it('a failed first save answers not_saved and ends the code; no session is kept, and a new code works', async (t) => {
     const app = await pairingApp(t);
@@ -243,7 +267,8 @@ describe('TV pairing races: saves', { timeout: 60_000 }, () => {
     const { cookie } = await unlock(app);
     const pairing = await approved(app, cookie);
     const writes = controlWrites(t, app.stateFile);
-    writes.holdIf = holdsPending;
+    let holding = false;
+    writes.holdIf = (contents) => !holding && holdsPending(contents) && (holding = true);
     let closed = false;
     app.server.prependOnceListener('request', (_request, response) => response.once('close', () => { closed = true; }));
     const held = heldPost(app, `${PAIRINGS}/claim`, { headers: TV, body: { pairing: pairing.pairing } });
