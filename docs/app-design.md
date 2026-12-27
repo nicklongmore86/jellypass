@@ -653,7 +653,8 @@ server by months still works.
   `204` preflight and `Access-Control-Allow-Origin` on every answer, never credentials, and every answer there says
   `Vary: Origin` (see `docs/tv-addon.md`, "The Samsung app").
 - **Storage.** The token is kept only in the platform's credential store, readable only on that device (on iOS the
-  Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), keyed by the address, never in plain files,
+  Keychain, `WHEN_UNLOCKED_THIS_DEVICE_ONLY`), as one fixed item whose value includes the household address (see
+  `mobile/src/session/store.ts`), never in plain files,
   backups, logs or analytics. API answers are `Cache-Control: no-store` and are not cached on disk (an ephemeral URL
   session, or the cache off). On a household that asks for the household password the phone app also keeps the household
   key it was handed, in its own credential-store item bound to that household's address; the password itself is never kept.

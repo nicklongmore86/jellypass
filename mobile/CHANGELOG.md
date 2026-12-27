@@ -22,8 +22,9 @@ turned on the **household password**. It still works with **JellyPass server
 3.2.0 or later** (app API `v1`), as 1.0.0 to 1.6.2 do, and a household that does
 not ask for a password signs in exactly as before. The household password step
 needs **JellyPass server 4.11.0 or later**; the other server requirements of
-each feature, Kids mode on this phone or tablet included (4.10.0 or later), are
-unchanged from 1.6.2. Members update by installing the new TestFlight build, or
+each feature are unchanged from 1.6.2: Kids mode on a phone or tablet needs
+4.7.0 or later, and a Kids profile's own library and requests, and the daily
+limit on Request, need 4.10.0 or later. Members update by installing the new TestFlight build, or
 the new APK over the old one. App versions before 1.7.0 cannot sign in to a
 household that asks for the household password.
 
@@ -32,24 +33,28 @@ household that asks for the household password.
 - **Household password.** Some households ask for one shared password before
   anyone can pick a profile. It appears only when the household's administrator
   has turned it on. If yours does, the app asks for it once on this phone, then
-  shows the profile picker as before. Choosing another profile, or signing a
-  profile out, does not ask for it again. The household password itself is never
+  shows the profile picker as before (a household with no visible profiles goes
+  to sign-in by name instead). Choosing another profile, or signing a profile
+  out, does not ask for it again. The household password itself is never
   stored; the app keeps only a key the household hands back, in the phone's
   secure storage (the iOS Keychain, or encrypted storage on Android), for that
   one household address.
-- **Sign this phone out of the household.** On the profile picker, this ends
-  this phone's place in the household, so the next sign-in asks for the household
-  password again. **Change household** does the same for the household you leave.
-  If signing the phone out cannot be completed, the app says so and keeps the key
-  rather than showing the phone as signed out.
+- **Sign this phone out of the household.** On the profile picker (and on the
+  sign-in by name step), this ends this phone's place in the household, so the
+  next sign-in asks for the household password again. It reports a failure only
+  when the household did not confirm the sign-out and the key could not be
+  deleted from the phone either; the app then says so and keeps the key rather
+  than showing the phone as signed out.
+- **Change household** tries to sign this phone out of the household you leave,
+  then moves on to the new address whether or not that worked.
 
 ### Changed
 
 - After too many sign-in attempts, the wait the household asks for still applies
   when a setup link is opened and cancelled meanwhile.
 - If the phone could not read its saved sign-in when the app opened, moving to
-  another household now still signs the old household's sign-in out, so it does
-  not come back later.
+  another household now tries again to read it, and to sign it out, instead of
+  leaving it behind.
 
 ## [1.6.2] - 2026-12-23
 
