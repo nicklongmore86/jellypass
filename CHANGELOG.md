@@ -21,46 +21,108 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+## [4.11.0] - 2026-12-27
+
+This is a minor release. It adds household sign-in, one password for a whole
+household, which is **off for every household**. Upgrading changes nothing for
+a household that leaves it off: its members sign in as before, on the same
+apps and TVs. No setting has to change. What cannot go back to 4.10.0 unaided
+is the state file. Read these before upgrading, and before turning household
+sign-in on:
+
+- **Who can use it now.** Browsers, including the web app. The phone app can
+  from version 1.7.0, which adds the household password step and was not
+  released yet when this server version was prepared. Earlier versions of the
+  phone app, TVs and third-party apps (Jellyfin's own apps among them)
+  **cannot sign in to a household that turns it on**. Leave it off for a
+  household that watches on those.
+- **Turning it on signs out all of that household's devices.** So does any
+  later change of its members, addresses or password, and turning it off.
+- **It does not protect Jellyfin's own address.** Anyone who can reach that
+  address can still sign in there directly to a profile without a password,
+  and a sign-in made before the switch was turned on can keep working there.
+  Keep Jellyfin's own address off the internet, or give those profiles a
+  password.
+- **The state file moves to schema 10 on the first start, and 4.10.0 refuses
+  to start on the result.** JellyPass first keeps the old file next to it as
+  `<state-file>.v9.bak`. See "Upgrade from 4.10.0" and "Rollback to 4.10.0".
+
+The household app API stays `v1`, `apiVersion` 7, and the TV add-on's files
+keep their names, so no CDN purge is needed. The phone app ships separately;
+its changes are in `mobile/CHANGELOG.md`.
+
+### Upgrade from 4.10.0
+
+1. Back up the state file and the setup files (`settings.json` and
+   `admin-token`, if you have them).
+2. Set `JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.11.0` in `.env`.
+3. Run `docker compose pull`, then `docker compose up -d`. The Compose files
+   need Docker Compose 2.24 or newer, as they have since 4.1.0.
+4. Check that `/health` answers on the admin port (`8788`), and that
+   `<state-file>.v9.bak` is next to the state file. Every household has
+   household sign-in off.
+
+### Rollback to 4.10.0
+
+4.10.0 cannot read a schema 10 state file: it stops at startup with
+`unsupported state schema version` (exit code 1) and does not change the file.
+To go back:
+
+1. If a household requires household sign-in, stop serving its addresses at the
+   reverse proxy first. 4.10.0 has no household sign-in and would serve them
+   without the household password.
+2. Stop JellyPass and keep a copy of the current state file.
+3. Copy `<state-file>.v9.bak` over the state file. If you have upgraded, rolled
+   back and upgraded again, use the newest backup, whose path the upgrade
+   logged.
+4. Set `JELLYPASS_IMAGE` to `ghcr.io/nicklongmore86/jellypass:4.10.0` and run
+   `docker compose up -d`. Open the addresses again once you accept that they
+   work without a household password.
+
+**What you lose:** every change JellyPass saved after the upgrade, such as
+households, members, addresses, switches, title access and request records, and
+all household sign-in passwords and devices. Restoring the file does not undo
+what was already written to Jellyfin: a title restricted after the upgrade
+stays restricted there although 4.10.0 no longer lists it, until you set its
+access again in the admin site. Upgrading again later starts with household
+sign-in off for every household.
+
 ### Added
 
-- Household sign-in, off for every household (an upgrade leaves it off, and a
-  household with it off works as before). Turned on, one household password
-  unlocks a browser on the household's address, and its members then choose
-  their profile with one tap. The admin site's **Household sign-in…** dialog
-  sets the password (a generated five-word passphrase by default), turns the
-  switch on and lists the signed-in devices. Turning it on signs out every
-  device of the household. The phone app signs in to it from the app version
-  that adds the household password step (see `mobile/CHANGELOG.md`); earlier app
-  versions, TVs and third-party apps cannot sign in to that household yet. While it is on, any change of its
-  members, addresses or password signs out all its devices, at once, with
-  their open connections. See
-  [Household sign-in](docs/household-access.md#household-sign-in) for the API,
-  the unlock limits and the known limits. On a household that requires it,
-  token credentials are read strictly: carriers that differ, or a malformed
-  one, are refused, while identical copies pass and Jellyfin is sent one.
-  Signing a device or profile out (or, with the switch off, turning the
-  switch on) stops new actions at once: hide, unhide, "Get this" and cancel
-  are refused from then on, and no answer still being read reaches it. A
-  request or cancellation already accepted still finishes, as before. A
-  device or profile handed its sign-in is kept across an orderly restart even
-  if saving it failed at first (the save is retried).
+- **Household sign-in.** One household password unlocks a browser on the
+  household's address, and its members then choose their profile with one tap
+  (a profile with its own password still asks for it). In the admin site, open
+  **Groups**, then **Household sign-in…** on the household. The dialog sets the
+  password (a generated five-word passphrase by default), turns the switch on
+  and lists the signed-in devices, which you can sign out one by one or all
+  together. A device stays signed in until 90 days after its last use, and 400
+  days at most. See
+  [Household sign-in](docs/household-access.md#household-sign-in) for the admin
+  API, the unlock limits and the known limits.
+- On a household that requires it, tokens are read strictly: a malformed one,
+  or two that differ in one request, are refused. Signing a device or profile
+  out stops its new actions at once; a request or cancellation already accepted
+  still finishes.
+- A standalone check of what an LG TV's Jellyfin app remembers between visits,
+  for people testing on one ([how to run it](docs/lg-session-check.md)). The
+  server does not use it.
 
 ### Changed
 
-- State schema 10. The upgrade keeps the schema 9 file as
-  `<state-file>.v9.bak`. Earlier releases refuse a schema 10 file; before
-  rolling back, stop serving the addresses of households that require
-  household sign-in at the reverse proxy (see
-  [Rollback](docs/household-access.md#rollback)). The pre-upgrade backup's log
-  line now reads `pre-upgrade state backup saved`.
-- Every household address refuses a request whose URL holds something shaped
-  like a household sign-in device secret (`400 device_secret_in_url`), and
-  `/jellypass/household/` is JellyPass's own on every household address.
+- State schema 10, as described above. The log line for a pre-upgrade backup
+  saved under a new name now reads `pre-upgrade state backup saved`.
+- Every household address, with household sign-in on or off, refuses a request
+  whose URL holds something shaped like a household sign-in device secret
+  (`400 device_secret_in_url`), and `/jellypass/household/` is JellyPass's own.
 - A request whose household address moved to another household (or to none)
   while it waited for the Jellyfin version check gets `421`.
-- The household app's web client sends its cookies with `/Users/Public` (same
-  origin only), which a household that requires sign-in needs to list its
-  profiles. Earlier releases sent none there.
+- The web app sends its cookies with `/Users/Public` (to its own address only),
+  which a household that requires sign-in needs to list its profiles.
+
+### Fixed
+
+- The admin site's deployment self-check keeps to its time limit when
+  the system clock changes, and starts no new probe once that limit has passed.
 
 ## [4.10.0] - 2026-12-22
 
@@ -4391,7 +4453,8 @@ This release has three breaking changes. Read
 
 First versioned release.
 
-[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.10.0...HEAD
+[Unreleased]: https://github.com/nicklongmore86/jellypass/compare/v4.11.0...HEAD
+[4.11.0]: https://github.com/nicklongmore86/jellypass/compare/v4.10.0...v4.11.0
 [4.10.0]: https://github.com/nicklongmore86/jellypass/compare/v4.9.0...v4.10.0
 [4.9.0]: https://github.com/nicklongmore86/jellypass/compare/v4.8.0...v4.9.0
 [4.8.0]: https://github.com/nicklongmore86/jellypass/compare/v4.7.0...v4.8.0
