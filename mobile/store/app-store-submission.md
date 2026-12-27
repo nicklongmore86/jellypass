@@ -9,7 +9,7 @@ Nothing here is secret. The demo household's address and profile are **not** wri
 
 ## Before pressing Submit
 
-- [ ] A release with the **Request** wording and **Failed** filter wording (app 1.6.2) is on TestFlight. The screenshots below show it.
+- [ ] A release with the **Request** wording and **Failed** filter wording (app 1.7.0) is on TestFlight. The screenshots below show it.
 - [ ] The demo household's server is up and stays up until the app is approved, and the demo profile signs in.
 - [ ] **Request on the demo household asks for nothing real.** The reviewer will press it. The demo profile's Seerr
       user must have auto-approve off (or the demo household must not reach Seerr at all), so a reviewer's request never
@@ -18,7 +18,7 @@ Nothing here is secret. The demo household's address and profile are **not** wri
       public-domain classics (Nosferatu, His Girl Friday, Night of the Living Dead), so the reviewer and the screenshots
       see no copyrighted posters beyond the TMDB artwork on Discover rows.
 - [ ] jellypass.app's privacy and support pages use the new wording ("Request", not "Get this").
-- [ ] Screenshots from the `Mobile screenshots` workflow (iPhone 6.9" and iPad 13", nine each) for the 1.6.2 build.
+- [ ] Screenshots from the `Mobile screenshots` workflow (iPhone 6.9" and iPad 13", nine each) for the 1.7.0 build.
 
 ## App Information
 
@@ -38,7 +38,7 @@ Nothing here is secret. The demo household's address and profile are **not** wri
 Keep "Jellyfin", "Seerr", "Plex" and other product names out of the name, subtitle and keywords (App Review
 Guideline 2.3.7 and 5.2.1). The description may say the app works with Jellyfin, as a plain statement of compatibility.
 
-## Version page (1.6.2)
+## Version page (1.7.0)
 
 ### Promotional text (170)
 
@@ -69,7 +69,7 @@ MY REQUESTS
 
 PRIVATE BY DESIGN
 • No analytics, no tracking, no ads
-• Your sign-in stays in the iPhone Keychain, on this device only
+• Your sign-in and household key stay in the iPhone Keychain, on this device only
 • Everything goes only to your own household's server; the developer receives nothing
 
 Works with your household's self-hosted Jellyfin server: Play opens the title in your household's Jellyfin. JellyPass is an unofficial companion app and isn't affiliated with Jellyfin or Seerr.
@@ -87,7 +87,7 @@ media server,self-hosted,household,family,request,movies,tv shows,watchlist,libr
 
 | Field | Value |
 |---|---|
-| Build | The 1.6.2 build from TestFlight |
+| Build | The 1.7.0 build from TestFlight |
 | Version release | **Manually release this version** (release it when the site and the household server are ready) |
 | What's New | Not shown for a first App Store version |
 
@@ -178,7 +178,7 @@ Nothing to answer: `ITSAppUsesNonExemptEncryption` is `false` (standard HTTPS on
 
 ## Screenshots
 
-From the `Mobile screenshots` workflow (Actions → Mobile screenshots → Run workflow on `main` after the 1.6.2 merge),
+From the `Mobile screenshots` workflow (Actions → Mobile screenshots → Run workflow on `main` after the 1.7.0 merge),
 artifact `screenshots`, in listing order:
 
 | # | File | Shows |

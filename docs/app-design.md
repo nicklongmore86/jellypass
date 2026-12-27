@@ -655,7 +655,9 @@ server by months still works.
 - **Storage.** The token is kept only in the platform's credential store, readable only on that device (on iOS the
   Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), keyed by the address, never in plain files,
   backups, logs or analytics. API answers are `Cache-Control: no-store` and are not cached on disk (an ephemeral URL
-  session, or the cache off). No third-party analytics, crash-reporting or advertising SDK: each is a new place a
+  session, or the cache off). On a household that asks for the household password the phone app also keeps the household
+  key it was handed, in its own credential-store item bound to that household's address; the password itself is never kept.
+  No third-party analytics, crash-reporting or advertising SDK: each is a new place a
   title or a household name could go.
 - **Sign-out** is `POST /Sessions/Logout` with the token through the household host (best effort, five seconds), then
   the token is deleted from the device. The gateway forgets the token at once (see "Identity chain").

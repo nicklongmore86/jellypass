@@ -73,7 +73,8 @@ The PWA's sign-in (`app/src/signin.ts`) with an address step in front, as `docs/
 5. **Storage** (`src/session/store.ts`) is `expo-secure-store` only: the iOS Keychain with
    `WHEN_UNLOCKED_THIS_DEVICE_ONLY` (never synced or moved to another device), and on Android values encrypted with a
    Keystore key, with Android backup off (`allowBackup: false`). One item holds the address, token, user ID and name,
-   nothing else; a second holds the random device ID, made once with `expo-crypto`. Nothing goes to AsyncStorage,
+   nothing else; a second holds the random device ID, made once with `expo-crypto`; a third, only on a household that asks for
+   its household password, holds the household key (below). Nothing goes to AsyncStorage,
    files or logs.
 6. **At start** a kept sign-in is checked with `GET /jellypass/app/v1/me`: a 401 deletes it and shows the picker
    ("Your sign-in has expired"); no answer, a 429 or a 502 keeps it and offers **Try again** or **Sign out**.
