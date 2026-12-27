@@ -240,3 +240,248 @@ export function serveLoginPage(request: IncomingMessage, response: ServerRespons
 export function loginPagePaths(): string[] {
   return Object.keys(FILES);
 }
+
+/**
+ * TV pairing's approval page (docs/household-access.md, "Pairing a TV"), at /jellypass/household/pair on a household
+ * address where pairing is available: a browser signed in to the household approves a code its TV shows. A browser not
+ * signed in enters the household password first, on this page, and the code stays where it was. A code can come in
+ * the link's fragment (`#BCDF-GHJK`), which no request carries; it is always shown, and approved only by a press.
+ */
+export const PAIR_PAGE_PATH = '/jellypass/household/pair';
+
+const PAIR_PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Pair a TV</title>
+<link rel="stylesheet" href="/jellypass/household/pair.css">
+<script defer src="/jellypass/household/pair.js"></script>
+</head>
+<body>
+<main class="card" aria-labelledby="title">
+  <h1 id="title">Pair a TV</h1>
+  <p id="status" class="status" role="status" aria-live="polite">Checking this device…</p>
+  <form id="unlock" class="unlock" hidden novalidate>
+    <p class="intro">First, enter your household's password to sign this browser in. Then you can approve your TV.</p>
+    <label for="password">Household password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="unlock-error" spellcheck="false">
+    <p id="unlock-error" class="error" role="alert" aria-live="assertive"></p>
+    <button id="unlock-submit" type="submit">Sign in</button>
+  </form>
+  <form id="enter" hidden novalidate>
+    <p class="intro warning">Approve only a code you can see on your own TV right now.</p>
+    <label for="code">Code on your TV</label>
+    <input id="code" name="code" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="12" placeholder="XXXX-XXXX" aria-describedby="code-hint code-error">
+    <p id="code-hint" class="hint">Eight letters, as your TV shows them. This page is at <strong id="here"></strong>; your TV shows the address to open.</p>
+    <p id="code-error" class="error" role="alert" aria-live="assertive"></p>
+    <button id="check" type="submit">Continue</button>
+  </form>
+  <section id="confirm" hidden aria-labelledby="confirm-title">
+    <h2 id="confirm-title" tabindex="-1">Is this code on your TV right now?</h2>
+    <p id="shown-code" class="code" aria-label=""></p>
+    <p id="pairing-info" class="device"></p>
+    <p class="warning">Approve only a code you can see on your own TV right now.</p>
+    <p id="approve-error" class="error" role="alert" aria-live="assertive"></p>
+    <button id="approve" type="button">Approve this TV</button>
+    <button id="cancel" type="button" class="secondary">Not this code</button>
+  </section>
+  <section id="done" hidden aria-labelledby="done-title">
+    <h2 id="done-title" tabindex="-1">TV approved</h2>
+    <p class="intro">Your TV signs in on its own within a few seconds. You can close this page.</p>
+  </section>
+  <section id="unavailable" hidden>
+    <p id="unavailable-text">Pairing a TV is not available on this address.</p>
+  </section>
+  <noscript><p class="error">This page needs JavaScript to pair a TV.</p></noscript>
+</main>
+</body>
+</html>
+`;
+
+const PAIR_STYLES = `${STYLES}.warning { color: var(--text); font-weight: 600; }
+.code { font: 700 2rem/1.2 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: 0.12em; text-align: center; margin: 0.5rem 0 1rem; padding: 0.75rem; border-radius: 12px; background: var(--surface-raised); border: 1px solid var(--hairline); }
+#code { font: 700 1.4rem/1.2 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: 0.1em; text-transform: uppercase; }
+h2:focus { outline: none; }
+`;
+
+/** The approval page's script (exported for tests). */
+export const PAIR_SCRIPT = `'use strict';
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var LETTERS = /^[BCDFGHJKLMNPQRSTVWXZ]{8}$/;
+  var clean = function (value) { return String(value || '').replace(/[\\s-]/g, '').toUpperCase(); };
+  var format = function (value) { var code = clean(value); return code.length > 4 ? code.slice(0, 4) + '-' + code.slice(4) : code; };
+  // A code in the link's fragment (#BCDF-GHJK or #code=BCDF-GHJK): no request carries it.
+  var linked = (function () {
+    var text = location.hash.replace(/^#/, '').replace(/^code=/i, '');
+    try { text = decodeURIComponent(text); } catch (error) { text = ''; }
+    return clean(text).slice(0, 12);
+  })();
+  var here = location.host;
+  var status = $('status');
+  var codeInput = $('code');
+  var password = $('password');
+  var current = '';
+  $('here').textContent = here;
+  var call = function (path, body) {
+    return fetch('/jellypass/household/v1/' + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+  };
+  var show = function (state, message) {
+    ['unlock', 'enter', 'confirm', 'done', 'unavailable'].forEach(function (id) { $(id).hidden = id !== state; });
+    status.textContent = message || '';
+  };
+  var unavailable = function (later) {
+    $('unavailable-text').textContent = later ? 'Pairing a TV is not available on this address right now. Try again shortly.' : 'Pairing a TV is not available on this address.';
+    show('unavailable');
+  };
+  var minutes = function (response, body) {
+    var seconds = Number(response.headers.get('Retry-After')) || (body && Number(body.retryAfterSeconds)) || 0;
+    return seconds > 90 ? Math.ceil(seconds / 60) + ' minutes' : seconds > 0 ? seconds + ' seconds' : 'a few minutes';
+  };
+  // What every refusal of a code says. Returns true when it was shown as an error on the code; otherwise the page moved on.
+  var refusal = function (response, body, target) {
+    if (response.status === 401) { load('This browser is no longer signed in to the household. Enter the household password, then approve the code.'); return false; }
+    if (response.status === 503 || (response.status === 404 && !(body && body.error === 'pairing_not_found'))) { unavailable(response.status === 503); return false; }
+    target.textContent = response.status === 404
+      ? 'That code is not waiting to be approved here. Check it against the code on your TV right now: a code lasts 10 minutes and works once, and your TV can show a new one. If your TV shows an address other than ' + here + ', open that address instead.'
+      : response.status === 429 ? 'Too many codes that did not work. Wait ' + minutes(response, body) + ', then try again.'
+      : 'That did not work just now. Try again shortly.';
+    return true;
+  };
+  var enter = function (message, error) {
+    show('enter', message);
+    codeInput.value = format(current);
+    $('code-error').textContent = error || '';
+    if (error) codeInput.setAttribute('aria-invalid', 'true');
+    codeInput.focus();
+  };
+  var look = function () {
+    var button = $('check');
+    button.disabled = true;
+    $('code-error').textContent = '';
+    return call('pairings/look', { code: current }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        if (response.ok) {
+          show('confirm');
+          $('shown-code').textContent = format(current);
+          $('shown-code').setAttribute('aria-label', 'Code ' + current.split('').join(' '));
+          var since = new Date(body.createdAt);
+          $('pairing-info').textContent = (body.label || 'TV') + (isNaN(since.getTime()) ? '' : ', showing this code since ' + since.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+          $('approve-error').textContent = '';
+          $('confirm-title').focus();
+          return;
+        }
+        if (refusal(response, body, $('code-error'))) enter('', $('code-error').textContent);
+      });
+    }, function () {
+      enter('', 'This address cannot be reached. Check the connection and try again.');
+    }).then(function () { button.disabled = false; });
+  };
+  var load = function (message) {
+    return call('status').then(function (response) { return response.ok ? response.json() : Promise.reject(response.status); }).then(function (state) {
+      if (state.pairing !== true) return unavailable(state.pairing === false);
+      if (!state.unlocked) {
+        show('unlock', message);
+        password.focus();
+        return;
+      }
+      if (LETTERS.test(current)) {
+        codeInput.value = format(current);
+        status.textContent = message || '';
+        return look();
+      }
+      enter(message);
+    }, function () {
+      unavailable(true);
+    });
+  };
+  $('unlock').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var error = $('unlock-error');
+    var submit = $('unlock-submit');
+    error.textContent = '';
+    if (!password.value) {
+      error.textContent = 'Enter the household password.';
+      password.setAttribute('aria-invalid', 'true');
+      password.focus();
+      return;
+    }
+    submit.disabled = true;
+    call('unlock', { password: password.value }).then(function (response) {
+      if (response.ok) {
+        password.value = '';
+        return load('This browser is signed in to the household.');
+      }
+      var wait = Number(response.headers.get('Retry-After'));
+      error.textContent = response.status === 401 ? 'That household password is not right. Check it and try again.'
+        : response.status === 429 ? 'Too many tries. Wait ' + (wait > 0 ? wait + ' seconds' : 'a moment') + ' and try again.'
+        : 'Signing in did not work just now. Try again shortly.';
+      password.setAttribute('aria-invalid', 'true');
+      password.focus();
+    }, function () {
+      error.textContent = 'This address cannot be reached. Check the connection and try again.';
+    }).then(function () { submit.disabled = false; });
+  });
+  password.addEventListener('input', function () { password.removeAttribute('aria-invalid'); });
+  codeInput.addEventListener('input', function () { codeInput.removeAttribute('aria-invalid'); });
+  $('enter').addEventListener('submit', function (event) {
+    event.preventDefault();
+    current = clean(codeInput.value);
+    if (!LETTERS.test(current)) return enter('', 'Enter the eight letters your TV shows, such as BCDF-GHJK.');
+    look();
+  });
+  $('cancel').addEventListener('click', function () { current = ''; enter(); });
+  $('approve').addEventListener('click', function () {
+    var button = $('approve');
+    button.disabled = true;
+    $('approve-error').textContent = '';
+    call('pairings/approve', { code: current }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        if (response.ok) {
+          // The code is used: a reload must not look it up again.
+          if (history.replaceState) history.replaceState(null, '', location.pathname);
+          show('done');
+          $('done-title').focus();
+          return;
+        }
+        if (refusal(response, body, $('approve-error'))) enter('', $('approve-error').textContent);
+      });
+    }, function () {
+      $('approve-error').textContent = 'This address cannot be reached. Check the connection and try again.';
+    }).then(function () { button.disabled = false; });
+  });
+  current = linked;
+  load();
+})();
+`;
+
+const PAIR_FILES: Record<string, { body: Buffer; type: string }> = {
+  [PAIR_PAGE_PATH]: { body: Buffer.from(PAIR_PAGE), type: 'text/html; charset=utf-8' },
+  [`${LOGIN_PAGE_PATH}pair.css`]: { body: Buffer.from(PAIR_STYLES), type: 'text/css; charset=utf-8' },
+  [`${LOGIN_PAGE_PATH}pair.js`]: { body: Buffer.from(PAIR_SCRIPT), type: 'text/javascript; charset=utf-8' },
+};
+
+/**
+ * Answers a GET or HEAD for the approval page or one of its files at its exact path and returns true; false for any
+ * other path. The caller serves it only where pairing is available. The household sign-in page's headers.
+ */
+export function servePairPage(request: IncomingMessage, response: ServerResponse, pathname: string): boolean {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+  const file = PAIR_FILES[pathname];
+  if (!file) return false;
+  writeWhole(request, response, 200, { 'Content-Type': file.type, ...NEVER_STORE, ...SECURITY_HEADERS }, file.body);
+  return true;
+}
+
+/** Every file the approval page has, for tests. */
+export function pairPagePaths(): string[] {
+  return Object.keys(PAIR_FILES);
+}

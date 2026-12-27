@@ -26,6 +26,8 @@ export const DEVICE_COOKIE = '__Host-jellypass_device';
 export const DEVICE_HEADER = 'x-jellypass-device';
 /** Every device secret looks like this, so one that ends up in a URL is recognised and refused. */
 export const DEVICE_SECRET_PATTERN = /jpd_[A-Za-z0-9_-]{43}/;
+/** Every TV pairing handle (household-pairing.ts) looks like this, and is refused in a URL alike. */
+export const PAIRING_HANDLE_PATTERN = /jpp_[A-Za-z0-9_-]{43}/;
 
 /** A household password's length in code points after NFC normalisation, at setup and at unlock alike. */
 export const MIN_PASSWORD_LENGTH = 12;
@@ -194,8 +196,10 @@ export function deviceSecrets(request: IncomingMessage): { cookies: string[]; he
 }
 
 /**
- * Whether a request target holds something shaped like a device secret, as sent or percent-decoded, each escape on its
- * own (so a malformed escape elsewhere hides nothing; a secret is ASCII, so only ASCII escapes matter).
+ * Whether a request target holds something shaped like a device secret or a TV pairing handle, as sent or
+ * percent-decoded, each escape on its own (so a malformed escape elsewhere hides nothing; a secret is ASCII, so only
+ * ASCII escapes matter). A pairing handle is refused on every household address, whatever its switches (the one
+ * exception to "a household with the switch off works as before").
  *
  * The bound: the target is checked as sent and after each of three decoding passes, so a secret encoded up to three
  * times over (`%25252541` for `A`) is found, and one encoded four or more times is not. Neither Jellyfin nor a browser
@@ -206,7 +210,7 @@ export function deviceSecrets(request: IncomingMessage): { cookies: string[]; he
 export function secretInTarget(target: string): boolean {
   let text = target;
   for (let round = 0; round <= 3; round += 1) {
-    if (DEVICE_SECRET_PATTERN.test(text)) return true;
+    if (DEVICE_SECRET_PATTERN.test(text) || PAIRING_HANDLE_PATTERN.test(text)) return true;
     const decoded = text.replace(/%([0-7][0-9A-Fa-f])/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
     if (decoded === text) return false;
     text = decoded;
@@ -477,6 +481,8 @@ export interface HouseholdLoginOptions {
   scrypt?: { N: number; r: number; p: number; keyLength: number };
   /** How often expired sessions are swept (default EXPIRY_SWEEP_MS). */
   expirySweepMs?: number;
+  /** TV pairing's clock (household-pairing.ts; tests move it on). */
+  pairingClock?: () => number;
 }
 
 /**

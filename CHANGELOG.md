@@ -21,6 +21,21 @@ listed at the top of the release notes.
 
 ## [Unreleased]
 
+### Added
+
+- TV pairing, part 1: the server side. A household that requires household
+  sign-in and has its TV add-on switch on can pair a TV with an eight-letter
+  code instead of the household password. Someone signed in to the household
+  approves the code on the household's address, at `/jellypass/household/pair`
+  (the page asks for the household password first on a browser that is not
+  signed in yet). The TV then gets an ordinary device session, which the admin
+  site lists and can sign out. A code lasts 10 minutes, works once and is kept
+  in memory only. No TV shows a code yet: the Samsung TV screen comes in a
+  later release. Households without household sign-in or without the TV add-on
+  work as before, except that a URL holding a pairing handle (`jpp_…`) is now
+  refused, like one holding a device secret. See
+  [Pairing a TV](docs/household-access.md#pairing-a-tv).
+
 ## [4.11.0] - 2026-12-27
 
 This is a minor release. It adds household sign-in, one password for a whole

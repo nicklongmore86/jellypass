@@ -20,10 +20,11 @@ import {
   browserLabel, deviceCookie, deviceSecrets, DEVICE_COOKIE, DEVICE_HEADER, expiredDeviceCookie, secretHash, secretInTarget, StateNotSavedError,
   tokenHash, unlockNetwork, type Admission, type HouseholdLogin, type LoginGrant,
 } from './household-login.js';
-import { LOGIN_PAGE_PATH, serveLoginPage } from './household-login-page.js';
+import { LOGIN_PAGE_PATH, serveLoginPage, servePairPage } from './household-login-page.js';
+import type { HouseholdPairing } from './household-pairing.js';
 import { AttemptCounter, KnownNetworks, WaitingPlaces } from './rate-limit.js';
 import type { TvAssets } from './tv-assets.js';
-import { applyTvCors, corsFamily } from './tv-cors.js';
+import { applyPairingCors, applyTvCors, corsFamily, isPairingCorsRoute } from './tv-cors.js';
 import type { JellyfinSession } from './types.js';
 import { errorMetadata } from './upstream-error.js';
 import { redirectRefusal } from './upstream-redirect.js';
@@ -104,6 +105,10 @@ const SIGN_IN_HEADER = 'X-JellyPass-Household-Sign-In';
 const TOKEN_PLACEHOLDERS = new Set(['null', 'undefined']);
 /** Largest household sign-in request body, in bytes. */
 const MAX_UNLOCK_BODY_BYTES = 4 * 1024;
+/** TV pairing's routes (see #pairingRoute), and their largest request body, in bytes. */
+const PAIRINGS_PATH = `${HOUSEHOLD_LOGIN_PATH}/v1/pairings`;
+const MAX_PAIRING_BODY_BYTES = 1024;
+const MAX_CODE_INPUT = 64;
 /** The TV add-on's files, on a household host it is on for (see docs/tv-addon.md). */
 const TV_PATH = '/jellypass/tv';
 /** The routes Jellyfin answers with Jellyfin web's page: `/web/` (the trailing slash is not part of a route) and `/web/index.html`. */
@@ -213,6 +218,12 @@ export interface HouseholdGatewayOptions {
    * /jellypass/household answers 404 and nothing is checked.
    */
   householdLogin?: HouseholdLogin;
+  /**
+   * TV pairing (household-pairing.ts), with household sign-in and the TV add-on: its routes under
+   * /jellypass/household/v1/pairings and its page at /jellypass/household/pair, where pairing is available. Everywhere
+   * else (and without it) they answer exactly as before pairing existed.
+   */
+  householdPairing?: HouseholdPairing;
 }
 
 /** What household sign-in let a request in on (see HouseholdGateway.#admit). */
@@ -281,6 +292,7 @@ export class HouseholdGateway {
   readonly #tvAddon: HouseholdGatewayOptions['tvAddon'];
   readonly #kids: HouseholdGatewayOptions['kids'];
   readonly #login: HouseholdLogin | undefined;
+  readonly #pairing: HouseholdPairing | undefined;
   /** What each request was let in on, so an ended one starts no upstream request (see #requestOptions). */
   readonly #admissions = new WeakMap<IncomingMessage, Admission>();
   /** What strictToken read of each request to a household that requires sign-in: identity and relay read it alone. */
@@ -322,6 +334,7 @@ export class HouseholdGateway {
     this.#tvAddon = options.tvAddon;
     this.#kids = options.kids;
     this.#login = options.householdLogin;
+    this.#pairing = options.householdLogin ? options.householdPairing : undefined;
   }
 
   /**
@@ -929,23 +942,43 @@ export class HouseholdGateway {
    * - `POST /jellypass/household/v1/sign-out`: signs this device out of the household and clears its cookie.
    *
    * Every POST must declare a JSON body; one whose authority is the cookie must come from the address's own pages.
+   *
+   * Where TV pairing is available (see #pairingRoute), its routes and page come first, and the status says `pairing`.
    */
   async #householdLoginRoute(request: IncomingMessage, response: ServerResponse, route: string, householdId: string, origin: string): Promise<void> {
     for (const [name, value] of Object.entries(NEVER_STORE)) response.setHeader(name, value);
     const login = this.#login;
     if (!login) return writeJson(response, 404, { error: 'not_found' });
-    if (serveLoginPage(request, response, (request.url ?? '/').split('?', 1)[0] as string)) return;
+    const pathname = (request.url ?? '/').split('?', 1)[0] as string;
+    // TV pairing only where it is available; everywhere else its routes and page answer as before it existed. Its
+    // cross-origin rules apply before anything is decided, so every answer that follows carries them.
+    const pairing = this.#pairing?.available(householdId, origin) ? this.#pairing : undefined;
+    if (pairing) {
+      if (isPairingCorsRoute(route) && applyPairingCors(request, response, route)) return;
+      if (servePairPage(request, response, pathname)) return;
+      if (route === PAIRINGS_PATH || route.startsWith(`${PAIRINGS_PATH}/`)) {
+        await this.#pairingRoute(request, response, route, pairing, householdId, origin);
+        return;
+      }
+    }
+    if (serveLoginPage(request, response, pathname)) return;
     const store = login.store;
     const secrets = deviceSecrets(request);
-    const distinct = [...new Set([...secrets.cookies, ...secrets.headers])];
+    const status = route === `${HOUSEHOLD_LOGIN_PATH}/v1/status` && (request.method === 'GET' || request.method === 'HEAD');
+    // Where pairing is available a TV reads the status from another origin: a request from another origin is answered on
+    // its device header alone, never on a cookie.
+    const crossOrigin = pairing !== undefined && status && (request.headers.origin !== undefined || request.headers['sec-fetch-site'] !== undefined) && !isSameOriginRequest(request);
+    const distinct = [...new Set([...(crossOrigin ? [] : secrets.cookies), ...secrets.headers])];
     const found = distinct.length === 1 ? store.loginSession(householdId, origin, secretHash(distinct[0] as string)) : undefined;
-    if (route === `${HOUSEHOLD_LOGIN_PATH}/v1/status` && (request.method === 'GET' || request.method === 'HEAD')) {
+    if (status) {
       const state = store.householdLogin(householdId);
       writeJson(response, 200, {
         required: state?.required ?? false,
         available: state?.required === true && state.password !== undefined,
         unlocked: found !== undefined,
         device: found ? { label: found.session.label, createdAt: found.session.createdAt, carrier: found.session.carrier } : null,
+        // Only where pairing is available, so every other household's status is as it was.
+        ...(pairing ? { pairing: !store.loginUnavailable(householdId) } : {}),
       });
       return;
     }
@@ -1026,6 +1059,94 @@ export class HouseholdGateway {
         return writeJson(response, 503, { error: 'busy' }, { 'Retry-After': '1' });
       case 'left':
         return;
+    }
+  }
+
+  /**
+   * TV pairing (household-pairing.ts; docs/household-access.md, "Pairing a TV"), where it is available. Every answer is
+   * `no-store`; create and claim carry the Samsung app's CORS headers (see applyPairingCors), and read no cookie.
+   *
+   * - `POST /jellypass/household/v1/pairings` `{}`: a TV's new pairing, `201 {pairing, code, address, expiresIn, interval}`.
+   * - `POST /jellypass/household/v1/pairings/claim` `{pairing}`: `{status: 'waiting'}`, or once approved
+   *   `{status: 'paired', deviceSecret, device}`, once; `410 pairing_ended` for anything else.
+   * - `POST /jellypass/household/v1/pairings/look` and `/approve` `{code}`: the household's own page, from a browser
+   *   signed in to the household on this address; `404 pairing_not_found` for every code that cannot be approved.
+   */
+  async #pairingRoute(request: IncomingMessage, response: ServerResponse, route: string, pairing: HouseholdPairing, householdId: string, origin: string): Promise<void> {
+    const action = route === PAIRINGS_PATH ? 'create' : route.slice(PAIRINGS_PATH.length + 1);
+    if (request.method !== 'POST' || !['create', 'claim', 'look', 'approve'].includes(action)) return writeJson(response, 404, { error: 'not_found' });
+    const store = (this.#login as HouseholdLogin).store;
+    // Until an ending found at startup is saved, as every other request of the household.
+    if (store.loginUnavailable(householdId)) return writeJson(response, 503, { error: 'household_sign_in_unavailable' }, { 'Retry-After': '5' });
+    if (!/^application\/json\s*(?:;|$)/i.test(request.headers['content-type'] ?? '')) return writeJson(response, 415, { error: 'unsupported_media_type' });
+    // Looking a code up and approving it act on the browser's cookie: the address's own pages only.
+    if ((action === 'look' || action === 'approve') && !isSameOriginRequest(request)) return writeJson(response, 403, { error: 'cross_origin_request_refused' });
+    // What a new pairing is bound to, captured before its body is read and checked again before it is inserted.
+    const start = action === 'create' ? pairing.begin(householdId, origin) : undefined;
+    let body: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse((await readLimitedBody(request, MAX_PAIRING_BODY_BYTES)).toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+      body = parsed as Record<string, unknown>;
+    } catch {
+      if (!response.destroyed) writeJson(response, 400, { error: 'invalid_request' });
+      return;
+    }
+    if (response.destroyed) return;
+    const field = action === 'create' ? undefined : action === 'claim' ? 'pairing' : 'code';
+    const value = field === undefined ? undefined : body[field];
+    if (Object.keys(body).some((key) => key !== field) || (field !== undefined && (typeof value !== 'string' || value.length > MAX_CODE_INPUT))) {
+      return writeJson(response, 400, { error: 'invalid_request' });
+    }
+    const limited = (error: string, retryAfterSeconds: number) => writeJson(response, 429, { error, retryAfterSeconds }, { 'Retry-After': String(retryAfterSeconds) });
+    const NOT_FOUND = { error: 'not_found' };
+    switch (action) {
+      case 'create': {
+        const created = start ? pairing.create(start, { network: unlockNetwork(this.#clientAddress(request)), userAgent: request.headers['user-agent'] }) : { status: 'changed' as const };
+        if (created.status === 'limited') return limited('too_many_pairings', created.retryAfterSeconds);
+        if (created.status === 'changed') return pairing.available(householdId, origin) ? writeJson(response, 409, { error: 'household_sign_in_changed' }) : writeJson(response, 404, NOT_FOUND);
+        const { status: _, ...answer } = created;
+        return writeJson(response, 201, answer);
+      }
+      case 'look':
+      case 'approve': {
+        // The decision (P5) is approve's, made here with nothing awaited since the body: the browser's session as it is now.
+        const input = { householdId, origin, cookies: deviceSecrets(request).cookies, code: value as string };
+        const result = action === 'look' ? pairing.look(input) : pairing.approve(input);
+        switch (result.status) {
+          case 'found':
+            return writeJson(response, 200, { label: result.label, createdAt: result.createdAt });
+          case 'approved':
+            return writeJson(response, 200, { status: 'approved' });
+          case 'missing':
+            return writeJson(response, 404, { error: 'pairing_not_found' });
+          case 'signed_out':
+            return writeJson(response, 401, SIGN_IN_REQUIRED);
+          case 'limited':
+            return limited('too_many_tries', result.retryAfterSeconds);
+          case 'unavailable':
+            return writeJson(response, 404, NOT_FOUND);
+        }
+        return;
+      }
+      default: {
+        const claimed = pairing.claim({ householdId, origin, handle: value as string });
+        if (claimed.status === 'waiting') return writeJson(response, 200, { status: 'waiting' });
+        if (claimed.status === 'too_fast') return limited('too_fast', claimed.retryAfterSeconds);
+        if (claimed.status === 'ended') return writeJson(response, 410, { error: 'pairing_ended' });
+        // Out of both indexes now, so it is claimed once whatever follows. Its session is recorded pending, saved once,
+        // then checked again and published synchronously as the answer is written (see LoginGrant).
+        const { ticket } = claimed;
+        const paired = await pairing.pair(ticket);
+        if (response.destroyed) {
+          if (paired.status === 'paired') paired.grant.abandon();
+          return;
+        }
+        if (paired.status !== 'paired') return paired.status === 'not_saved' ? writeJson(response, 503, { error: 'not_saved', code: 'not_saved' }) : writeJson(response, 410, { error: 'pairing_ended' });
+        if (!paired.grant.publish(() => !response.destroyed && pairing.ticketLive(ticket))) return writeJson(response, 410, { error: 'pairing_ended' });
+        const device = { label: paired.device.label, createdAt: paired.device.createdAt, carrier: paired.device.carrier };
+        return writeJson(response, 200, { status: 'paired', deviceSecret: paired.secret, device });
+      }
     }
   }
 

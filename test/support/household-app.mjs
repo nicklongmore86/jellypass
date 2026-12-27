@@ -1253,6 +1253,8 @@ export async function startApp(t, state = world(), options = {}) {
     kids,
     /** Household sign-in. */
     householdLogin: servers.householdLogin,
+    /** TV pairing, with household sign-in and `tvAddon`. */
+    householdPairing: servers.householdPairing,
     /** GET `pathname` on `host` as `user` (a Jellyfin ID, or null for no credentials, or a header object). */
     get: (pathname, { host = HOST_A, user = ALICE, headers } = {}) => get(portFor(host), pathname, {
       Host: host,

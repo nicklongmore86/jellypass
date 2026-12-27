@@ -180,8 +180,9 @@ sign-in** and confirm.
 
 Turning it on signs out every device of the household. The phone app signs in to it from the version that adds the
 household password step, 1.7.0 (see the app's changelog, `mobile/CHANGELOG.md`); earlier app versions, TVs and third-party apps
-cannot sign in to that household yet (TVs and third-party apps come in later steps). While it is on, any later change of the household's members, its
-addresses or its password signs out all its devices.
+cannot sign in to that household yet (TVs and third-party apps come in later steps). The server side of
+[pairing a TV](#pairing-a-tv) with a code is in place, but no TV shows a code yet. While it is on, any later change of
+the household's members, its addresses or its password signs out all its devices.
 
 The admin API is on the admin listener:
 
@@ -208,7 +209,9 @@ upgrade whose target holds something shaped like one (`jpd_` and 43 URL-safe bas
 percent-decoded up to three times (a malformed escape elsewhere in it hides nothing), is refused (`400`) before anything
 else, on every household. A secret encoded four or more times over is not found; neither Jellyfin nor a browser decodes
 a target more than twice, and a secret in a URL never unlocks anything (only the cookie and the header do), so this check
-only keeps secrets out of logs. `GET /jellypass/household/v1/status` says `{required, available, unlocked, device}`, and
+only keeps secrets out of logs. A TV pairing handle (`jpp_` and 43 such characters) is refused in a URL the same way
+(see [Pairing a TV](#pairing-a-tv)). `GET /jellypass/household/v1/status` says `{required, available, unlocked, device}`
+(and `pairing` where TV pairing is available), and
 `POST /jellypass/household/v1/sign-out` signs the device out and clears its cookie (from the address's own pages when it
 carries the cookie). Every answer here is `no-store`, and neither the cookie nor the header is relayed to Jellyfin.
 
@@ -331,6 +334,85 @@ Known limits of this step:
 - Heavy distributed demand can make new unlocks get `503` retry answers. Signed-in devices do not use that queue.
 - Text an administrator puts in Jellyfin's branding (the login disclaimer) is shown to everyone, signed in or not.
 - Any member, address, password or switch change makes every device of that household enter the password again.
+
+### Pairing a TV
+
+A TV cannot easily type the household password, so a household that requires household sign-in can pair a TV with a
+short code instead. No TV shows a code yet: the Samsung TV screen comes in a later release. This section describes the
+server side it will use.
+
+Pairing exists only while the household requires household sign-in and its **TV add-on injection** switch is on (with
+`TV_ADDON_ENABLED`), and only on the household's HTTPS addresses. Anywhere else its routes answer `404` and the status
+has no `pairing` field, exactly as before. The one change on every household is that a URL holding a pairing handle is
+refused, like one holding a device secret.
+
+How it goes:
+
+1. The TV asks for a code: `POST /jellypass/household/v1/pairings` with `{}`. The answer (`201`) is
+   `{pairing, code, address, expiresIn: 600, interval: 5}`. `code` is eight letters, shown `XXXX-XXXX`, from
+   `BCDFGHJKLMNPQRSTVWXZ` (no vowels, no digits). `address` is the exact address the TV used. `pairing` is the TV's own
+   handle (`jpp_` and 43 characters): it goes only in request bodies, and the TV never shows it.
+2. Someone in the household opens `<address>/jellypass/household/pair` on a phone or computer. A link may carry the code
+   after `#`, as in `/jellypass/household/pair#BCDF-GHJK`; that part of a link is never sent to the server. A browser
+   that is not signed in to the household enters the household password on that page first, and the code stays on the
+   page. The page shows the code and which TV asked (its label and when), and pairs only when **Approve this TV** is
+   pressed, also when the code came from a link. It says: approve only a code you can see on your own TV right now.
+3. The TV asks again every 5 seconds: `POST /jellypass/household/v1/pairings/claim` with `{"pairing": "jpp_…"}`.
+   Before approval the answer is `{"status": "waiting"}`. After it, once, the answer is
+   `{"status": "paired", "deviceSecret": "jpd_…", "device": {label, createdAt, carrier}}`. From then on the TV sends the
+   device secret in `X-JellyPass-Device`, like any device without cookies.
+
+What the TV gets is an ordinary device session, labelled "Samsung TV" or "LG TV" when the server recognises the TV from
+its User-Agent, and "TV" otherwise. Its members choose a profile as on any signed-in device, with the same membership
+and Kids mode checks. It is listed in the admin site's **Household sign-in…** dialog, where it can be signed out.
+
+The rules:
+
+- The page's own calls are `POST /jellypass/household/v1/pairings/look` and `…/pairings/approve`, each with
+  `{"code": "…"}` (upper or lower case, with or without the hyphen). They must come from the household's own page (same
+  origin), from a browser signed in to the household on that address. Looking a code up decides nothing. Approving is
+  the decision, made with nothing awaited between reading the request and approving: the browser's device session must
+  be live, and the code still waiting on this address. The first approval wins. It stays approved if the approving
+  browser signs out afterwards; only the end of the household's access undoes it.
+- Every code that cannot be approved gets the same `404` (`pairing_not_found`): unknown, expired, already used, another
+  household's, or made on another address of this household. The page then tells the person which address it is on, so
+  someone on the wrong address knows to open the address the TV shows.
+- A claim less than 4 seconds after the TV's last one (or after the code was made) gets `429`, with `Retry-After` and
+  `retryAfterSeconds` in the JSON; the code stays valid. Anything that cannot be claimed (an unknown, expired, already
+  claimed or ended code, or another address's) gets `410` (`pairing_ended`), so a second claim after `paired` gets it
+  too. A claim whose state file write fails gets `503` (`not_saved`) and also ends the code. Nothing is replayed: the
+  TV asks for a new code.
+- A claim records the session as an unlock does. The approved code leaves memory first, so it is claimed once whatever
+  follows. The session is written marked as not yet decided, and everything is checked again as the answer is written:
+  both switches, the household's access, the code's 10 minutes, the TV still connected. Only then is it handed out (see
+  [When access ends](#when-access-ends)).
+- Codes are kept in memory only, never in the state file, and last 10 minutes. A restart drops them. Anything that ends
+  the household's access (see [When access ends](#when-access-ends)) drops them in the same step, and so does turning
+  its TV switch off; turning it on again brings none back. A claim being saved at that moment is ended too. Until a
+  household's startup write is saved, these routes answer `503` like the rest of the household.
+- Creating a code, claiming it, and `GET /jellypass/household/v1/status` answer the Samsung app's origins (`file://`
+  and `null`), for their own method only, error answers included. They carry `Vary: Origin` and `no-store`, and never
+  allow credentials. A request from another origin is answered on its `X-JellyPass-Device` header
+  alone, never on a cookie. Looking a code up and approving it answer the household's own page only. Where pairing is
+  available the status also says `pairing: true`, or `pairing: false` while the household waits for its startup write.
+- A pairing handle never goes in a URL: a request or WebSocket upgrade whose target holds one is refused (`400`), as
+  for a device secret, on every household address whatever its switches.
+- Neither handles nor codes are logged. A handle is kept only as a SHA-256 hash.
+
+Limits, separate from the unlock limits and with the same client network (an IPv4 address or an IPv6 /56, after the
+`TRUSTED_PROXIES` handling): a network makes at most 10 codes in 5 minutes and holds at most 5 live ones. A household
+holds at most 20, and the server 200. Expired codes are dropped first, and a live one is never pushed out for a new one:
+the answer is `429` with `Retry-After`. Looking codes up and approving them share one count per signed-in browser:
+10 codes that did not work in 5 minutes, then `429` with `Retry-After`.
+
+Known limits of TV pairing:
+
+- The server cannot know the TV received its device secret. If the answer is lost on the way, the session stays,
+  unused, until it expires or is signed out in the admin site, and the TV needs a new code.
+- If JellyPass crashes just after a claim, before the write that removes the session's "not yet decided" mark, the
+  session is gone after the restart and the TV needs a new code.
+- A household keeps at most 50 device sessions. Pairing a 51st device ends the least recently used one as the claim is
+  recorded, even if the claim then fails.
 
 ### Rollback
 

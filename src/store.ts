@@ -109,6 +109,7 @@ export class GrantStore {
   /** Household sign-in (see configureLogin and "Household sign-in" below). */
   #loginConfig: { legacy?: LegacyAddressRule | undefined; routes: boolean; backend: string } = { routes: false, backend: '' };
   #onLoginEnded: (ending: LoginEnding) => void = () => undefined;
+  #onTvAddonOff: (householdId: string) => void = () => undefined;
   /** Each household's generation: process-local, new at startup and at every household-wide ending. */
   readonly #generations = new Map<string, string>();
   /** How many times each household's switch was turned on in this process (see loginAdmissionLive). */
@@ -307,9 +308,26 @@ export class GrantStore {
     if (features.tvAddonEnabled !== undefined && this.#tvAddonHouseholds !== undefined && features.tvAddonEnabled !== group.tvAddonEnabled) {
       throw new Error(TV_ADDON_LOCKED);
     }
+    const tvWasOn = group.tvAddonEnabled === true;
     Object.assign(group, features, { updatedAt: new Date().toISOString() });
+    // Synchronously, before the write is awaited: what the TV switch let in ends with it (see onTvAddonOff).
+    if (tvWasOn && group.tvAddonEnabled !== true) {
+      try {
+        this.#onTvAddonOff(normalizeId(groupId));
+      } catch (error) {
+        console.error(JSON.stringify({ level: 'error', message: 'TV switch listener failed', error: error instanceof Error ? error.message : String(error) }));
+      }
+    }
     await this.#save();
     return clone(group);
+  }
+
+  /**
+   * Called synchronously when a household's TV switch is turned off, in the same step as the change and before its write
+   * is awaited: TV pairing drops the household's pairings (see HouseholdPairing.end). One listener.
+   */
+  public onTvAddonOff(listener: (householdId: string) => void): void {
+    this.#onTvAddonOff = listener;
   }
 
   public countGroups(): number {

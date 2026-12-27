@@ -14,6 +14,7 @@ import type { LogLevel } from './config.js';
 import { HouseholdAddresses, HouseholdAddressError, normalizeEntry } from './household-addresses.js';
 import { HouseholdGateway } from './household-gateway.js';
 import { HouseholdLogin, HouseholdLoginError, StateNotSavedError, type HouseholdLoginOptions } from './household-login.js';
+import { HouseholdPairing } from './household-pairing.js';
 import type { GrantStore } from './store.js';
 import type { HouseholdRequests } from './household-requests.js';
 import { writeWhole } from './html-response.js';
@@ -153,6 +154,8 @@ export interface JellyPassServers {
   member?: JellyPassServer;
   /** Household sign-in, when configured: `ready` settles once startup's endings were saved or tried. */
   householdLogin?: HouseholdLogin;
+  /** TV pairing, with household sign-in and the TV add-on (household-pairing.ts). */
+  householdPairing?: HouseholdPairing;
 }
 
 export function makeServers(
@@ -164,6 +167,14 @@ export function makeServers(
   const background = options?.background ?? new BackgroundTasks();
   const { tvAddon: tvOption, domain, hostPrefix, ...gatewayOptions } = options?.householdGateway ?? {};
   const householdLogin = options?.householdLogin ? new HouseholdLogin(options.householdLogin.store, options.householdLogin) : undefined;
+  // TV pairing (household-pairing.ts): with household sign-in and the TV add-on only, on a household whose TV switch is on.
+  const householdPairing = householdLogin && options?.householdGateway && tvOption
+    ? new HouseholdPairing({
+        store: householdLogin.store,
+        tvOn: (householdId) => service.getHouseholdFeatures(householdId).tvAddonEnabled,
+        ...(options.householdLogin?.pairingClock ? { now: options.householdLogin.pairingClock } : {}),
+      })
+    : undefined;
   const householdGateway = options?.householdGateway
     ? new HouseholdGateway({
         ...gatewayOptions,
@@ -182,6 +193,7 @@ export function makeServers(
         protectMember: (user) => service.protectMember(user),
         ...(options.kids ? { kids: options.kids } : {}),
         ...(householdLogin ? { householdLogin } : {}),
+        ...(householdPairing ? { householdPairing } : {}),
         ...(options.householdApp ? {
           appAssets: AppAssets.load(),
           app: new HouseholdApp({
@@ -219,8 +231,14 @@ export function makeServers(
       legacy: householdGateway ? legacyRule : undefined,
       routes: householdGateway !== undefined,
       backend: options?.householdGateway?.jellyfinUrl ?? '',
-      onEnded: (ending) => householdLogin.connections.close(ending),
+      onEnded: (ending) => {
+        householdLogin.connections.close(ending);
+        // A household-wide ending drops the household's TV pairings in the same step, one whose claim is being saved too.
+        householdPairing?.end(ending.households);
+      },
     });
+    // So does its TV switch going off: turned on again, it revives none.
+    if (householdPairing) householdLogin.store.onTvAddonOff((householdId) => householdPairing.end([householdId]));
     householdLogin.start();
   }
   const addresses = (): HouseholdAddresses => {
@@ -751,6 +769,7 @@ export function makeServers(
     admin: Object.assign(admin, { closeWebSockets: async () => 0 }),
     member: Object.assign(member, { closeWebSockets: () => householdGateway.closeWebSockets() }),
     ...(householdLogin ? { householdLogin } : {}),
+    ...(householdPairing ? { householdPairing } : {}),
   };
 }
 
