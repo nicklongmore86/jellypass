@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 import { secretHash } from '../dist/household-login.js';
 import { HOST_A } from './support/household-app.mjs';
-import { SAME_ORIGIN, adminCall, appWorld, controlWrites, member, savedPublished, startApp, unlock, until } from './support/household-login.mjs';
+import { PASSWORD, SAME_ORIGIN, adminCall, appWorld, controlWrites, member, savedPublished, startApp, unlock, until } from './support/household-login.mjs';
 import {
   ENDED, NOT_FOUND, PAIRINGS, TV, approve, approved, claim, devices, heldPost, look, newPairing, pairTv, pairingApp, watchArrivals,
 } from './support/household-pairing.mjs';
@@ -158,6 +158,31 @@ describe('TV pairing races: a household ending', { timeout: 60_000 }, () => {
     assert.equal((await adminCall(app, 'PUT', '/v1/groups/grove/household-login', { required: true })).status, 200);
     ({ cookie } = await unlock(app));
     assert.deepEqual((await look(app, cookie, second.code)).json(), NOT_FOUND);
+  });
+
+  it('keeps nothing for households created, switched and deleted, and nothing for one deleted after pairing (P8)', async (t) => {
+    const app = await pairingApp(t);
+    const tokens = () => app.householdPairing.tokens;
+    for (let index = 0; index < 5; index += 1) {
+      const id = `passing${index}`;
+      assert.equal((await adminCall(app, 'PUT', `/v1/groups/${id}`, { name: `Passing ${index}`, userIds: [] })).status, 200);
+      assert.equal((await adminCall(app, 'PUT', `/v1/groups/${id}/household-login/password`, { password: `${PASSWORD} ${index}` })).status, 200);
+      assert.equal((await adminCall(app, 'PUT', `/v1/groups/${id}/household-login`, { required: true })).status, 200);
+      assert.equal((await adminCall(app, 'PUT', `/v1/groups/${id}/household-login`, { required: false })).status, 200);
+      assert.equal((await adminCall(app, 'DELETE', `/v1/groups/${id}`)).status, 200);
+    }
+    // grove ended repeatedly before any pairing: its sign-in off and on, and its devices signed out.
+    for (let index = 0; index < 3; index += 1) {
+      assert.equal((await adminCall(app, 'PUT', '/v1/groups/grove/household-login', { required: false })).status, 200);
+      assert.equal((await adminCall(app, 'PUT', '/v1/groups/grove/household-login', { required: true })).status, 200);
+      assert.equal((await adminCall(app, 'DELETE', '/v1/groups/grove/household-login/devices')).status, 200);
+    }
+    assert.equal(tokens(), 0, 'endings without pairing leave nothing');
+    await pairTv(app, (await unlock(app)).cookie);
+    await newPairing(app);
+    assert.equal(tokens(), 1);
+    assert.equal((await adminCall(app, 'DELETE', '/v1/groups/grove')).status, 200);
+    assert.deepEqual([tokens(), app.householdPairing.size], [0, 0], 'a deleted household leaves nothing');
   });
 });
 

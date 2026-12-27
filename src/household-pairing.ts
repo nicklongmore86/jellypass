@@ -5,9 +5,9 @@
  * and only on an HTTPS address.
  *
  * Every pairing is in memory only and bound to one household, one exact address (origin), the household's generation,
- * its password and this module's epoch for the household, all captured when the pairing is created. Any household-wide
- * ending (GrantStore's), the TV switch going off and a restart drop the household's pairings in the same synchronous
- * step, a claim being saved included (its epoch no longer matches), and nothing brings them back.
+ * its password and this module's token for the household, all captured when the pairing is created. Any household-wide
+ * ending (GrantStore's), the TV switch going off and a restart drop the household's pairings and its token in the same
+ * synchronous step, a claim being saved included (its token is gone), and nothing brings them back.
  *
  * Every operation here is synchronous: create, look, approve, claim (which takes an approved pairing out of both indexes
  * before its session is saved) and end. The gateway parses requests, calls these and writes the answers; the claim's
@@ -48,7 +48,7 @@ interface Pairing {
   readonly origin: string;
   readonly generation: string;
   readonly passwordHash: string;
-  readonly epoch: number;
+  readonly token: object;
   readonly createdAt: number;
   readonly label: string;
   readonly network: string;
@@ -62,7 +62,7 @@ export interface PairingStart {
   readonly origin: string;
   readonly generation: string;
   readonly passwordHash: string;
-  readonly epoch: number;
+  readonly token: object;
 }
 
 /** An approved pairing taken out of both indexes by its claim (see HouseholdPairing.claim), and valid until `expiresAt`. */
@@ -131,8 +131,12 @@ export class HouseholdPairing {
   readonly #now: () => number;
   readonly #byHandle = new Map<string, Pairing>();
   readonly #byCode = new Map<string, Pairing>();
-  /** Each household's epoch: renewed whenever its pairings are dropped (see end), so a claim being saved sees it. */
-  readonly #epochs = new Map<string, number>();
+  /**
+   * Each household's token, an identity that every start, pairing and ticket is bound to. Made by the first begin after
+   * the household's last ending and deleted by end, so whatever was bound before can never hold again (a token is
+   * never made twice), and only households that used pairing since their last ending have one.
+   */
+  readonly #tokens = new Map<string, object>();
   readonly #creates: AttemptCounter;
   readonly #misses: AttemptCounter;
 
@@ -157,7 +161,7 @@ export class HouseholdPairing {
   public begin(householdId: string, origin: string): PairingStart | undefined {
     const password = this.#store.householdLogin(householdId)?.password;
     if (!this.available(householdId, origin) || !password) return undefined;
-    return { householdId, origin, generation: this.#store.loginGeneration(householdId), passwordHash: password.hash, epoch: this.#epoch(householdId) };
+    return { householdId, origin, generation: this.#store.loginGeneration(householdId), passwordHash: password.hash, token: this.#token(householdId) };
   }
 
   /** Creates a pairing if nothing it was begun under changed and the limits allow it (P3, P8). */
@@ -234,8 +238,8 @@ export class HouseholdPairing {
     pairing.lastPoll = now;
     if (!pairing.approved) return { status: 'waiting' };
     this.#remove(pairing);
-    const { householdId, origin, generation, passwordHash, epoch, label } = pairing;
-    return { status: 'approved', ticket: { householdId, origin, generation, passwordHash, epoch, label, expiresAt: pairing.createdAt + PAIRING_LIFETIME_MS } };
+    const { householdId, origin, generation, passwordHash, token, label } = pairing;
+    return { status: 'approved', ticket: { householdId, origin, generation, passwordHash, token, label, expiresAt: pairing.createdAt + PAIRING_LIFETIME_MS } };
   }
 
   /**
@@ -259,15 +263,18 @@ export class HouseholdPairing {
     return { status: 'paired', secret, device: deviceView(added.id, added.session), grant: added };
   }
 
-  /** The claim's final check, just before its session is published: the gates, generation, epoch and expiry. */
+  /** The claim's final check, just before its session is published: the gates, generation, token and expiry. */
   public ticketLive(ticket: ClaimTicket): boolean {
     return this.#holds(ticket) && this.#now() < ticket.expiresAt;
   }
 
-  /** Drops every pairing of these households, a claim being saved included, in the caller's synchronous step. */
+  /**
+   * Drops every pairing of these households and their tokens, a claim being saved included, in the caller's synchronous
+   * step.
+   */
   public end(householdIds: Iterable<string>): void {
     for (const householdId of householdIds) {
-      this.#epochs.set(householdId, this.#epoch(householdId) + 1);
+      this.#tokens.delete(householdId);
       for (const pairing of [...this.#byHandle.values()]) if (pairing.householdId === householdId) this.#remove(pairing);
     }
   }
@@ -275,6 +282,11 @@ export class HouseholdPairing {
   /** How many pairings are held now, expired ones not yet purged included (for tests). */
   public get size(): number {
     return this.#byHandle.size;
+  }
+
+  /** How many households have a token now (for tests). */
+  public get tokens(): number {
+    return this.#tokens.size;
   }
 
   /** The approving session and the pairing a code names, or why there is none; a miss is counted. */
@@ -302,11 +314,14 @@ export class HouseholdPairing {
     return this.available(bound.householdId, bound.origin) && !this.#store.loginUnavailable(bound.householdId)
       && this.#store.loginGeneration(bound.householdId) === bound.generation
       && this.#store.householdLogin(bound.householdId)?.password?.hash === bound.passwordHash
-      && this.#epoch(bound.householdId) === bound.epoch;
+      && this.#tokens.get(bound.householdId) === bound.token;
   }
 
-  #epoch(householdId: string): number {
-    return this.#epochs.get(householdId) ?? 0;
+  /** The household's token, made if it has none (begin only: a check never makes one). */
+  #token(householdId: string): object {
+    let token = this.#tokens.get(householdId);
+    if (!token) this.#tokens.set(householdId, token = {});
+    return token;
   }
 
   /** Drops expired pairings, and any whose household changed (they could never be used again). */

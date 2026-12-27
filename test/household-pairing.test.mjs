@@ -156,6 +156,32 @@ describe('TV pairing: its parts', () => {
     pairing.end(['grove']);
     assert.equal(pairing.ticketLive(taken.ticket), false, 'an ending reaches a claim being saved');
   });
+
+  it('holds a token only for a household that used pairing since its last ending, and never revives what was bound to an ended one', () => {
+    const store = fakeStore(['grove', 'mill']);
+    const { pairing, clock } = pairingOn(store);
+    for (let index = 0; index < 1000; index += 1) pairing.end([`house${index}`, 'grove', 'mill']);
+    assert.equal(pairing.tokens, 0, 'endings without pairing leave nothing');
+    assert.equal(pairing.claim({ householdId: 'grove', origin: ORIGIN_A, handle: HANDLE_LIKE }).status, 'ended');
+    assert.equal(pairing.tokens, 0, 'a check never makes a token');
+    const held = start(pairing, 'grove');
+    const created = pairing.create(start(pairing, 'grove'), { network: 'net', userAgent: TIZEN_AGENT });
+    store.addSession('grove', ORIGIN_A, 'secret-one', 'session-one');
+    assert.equal(pairing.approve({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code: created.code }).status, 'approved');
+    clock.advance(5000);
+    const { ticket } = pairing.claim({ householdId: 'grove', origin: ORIGIN_A, handle: created.pairing });
+    assert.equal(pairing.tokens, 1, 'one per household, however many starts');
+    // Off and on again: what was bound before the ending never holds again, though a new start makes a new token.
+    pairing.end(['grove']);
+    assert.equal(pairing.tokens, 0);
+    const fresh = start(pairing, 'grove');
+    assert.equal(pairing.tokens, 1);
+    assert.equal(pairing.ticketLive(ticket), false, 'a ticket of the ended token');
+    assert.deepEqual(pairing.create(held, { network: 'net', userAgent: TIZEN_AGENT }), { status: 'changed' }, 'a start of the ended token');
+    assert.equal(pairing.create(fresh, { network: 'net', userAgent: TIZEN_AGENT }).status, 'created');
+    pairing.end(['grove']);
+    assert.deepEqual([pairing.tokens, pairing.size], [0, 0]);
+  });
 });
 
 describe('TV pairing: on a household address', { timeout: 60_000 }, () => {

@@ -154,6 +154,8 @@ export interface JellyPassServers {
   member?: JellyPassServer;
   /** Household sign-in, when configured: `ready` settles once startup's endings were saved or tried. */
   householdLogin?: HouseholdLogin;
+  /** TV pairing, with household sign-in and the TV add-on (household-pairing.ts). */
+  householdPairing?: HouseholdPairing;
 }
 
 export function makeServers(
@@ -767,6 +769,7 @@ export function makeServers(
     admin: Object.assign(admin, { closeWebSockets: async () => 0 }),
     member: Object.assign(member, { closeWebSockets: () => householdGateway.closeWebSockets() }),
     ...(householdLogin ? { householdLogin } : {}),
+    ...(householdPairing ? { householdPairing } : {}),
   };
 }
 
