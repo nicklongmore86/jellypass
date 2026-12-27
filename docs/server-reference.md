@@ -124,8 +124,8 @@ requester's household can see the title; members of other households cannot.
 - Seerr with webhook support and Jellyfin-linked users. See
   [Configure Seerr](#configure-seerr).
 - A Jellyfin administrator API key.
-- Docker with Compose v2 for the recommended installation, or Node.js 22+ and
-  pnpm for a source installation.
+- Docker with Docker Compose 2.24 or newer for the recommended installation, or
+  Node.js 22+ and pnpm for a source installation.
 - A persistent, private location for `grants.json`.
 
 Seerr lookup is optional only if every webhook includes the Jellyfin media and
@@ -229,11 +229,11 @@ as semantic-version tags. For predictable production upgrades, set
 `JELLYPASS_IMAGE` in `.env` to a versioned image such as:
 
 ```dotenv
-JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.10.0
+JELLYPASS_IMAGE=ghcr.io/nicklongmore86/jellypass:4.11.0
 ```
 
-Each release is published as a semantic-version image tag, such as `4.10.0`,
-plus floating `4.10` and `4` tags that move to the newest release in that minor
+Each release is published as a semantic-version image tag, such as `4.11.0`,
+plus floating `4.11` and `4` tags that move to the newest release in that minor
 or major line; see [CHANGELOG.md](../CHANGELOG.md) for what each one contains. `latest` is rebuilt on
 every push to `main` and may include unreleased changes, so use it, or build
 from source, only to test ahead of a release.
@@ -1318,6 +1318,16 @@ Review the rollback guidance if you use **Forget a person** and plan to
 return to 4.9.0. The server serves the updated web app and TV add-on.
 The phone and Samsung app changes require separate app releases. See the
 [4.10.0 notes](../CHANGELOG.md#4100---2026-12-22).
+
+4.11.0 adds [household sign-in](household-access.md#household-sign-in),
+off for every household. One that leaves it off keeps signing in as before, on
+the same apps and TVs, and no setting has to change. A few request-handling
+changes apply to every household address; the notes list them under "Changed".
+TVs, third-party apps and phone app versions before 1.7.0 cannot sign in to a
+household that turns it on. The state file moves to schema 10, which
+4.10.0 cannot read: back it up first. The upgrade also keeps the old file as
+`<state-file>.v9.bak`, which a rollback restores, losing changes made since. See
+the [4.11.0 notes](../CHANGELOG.md#4110---2026-12-27).
 
 Request cancelling keeps the state file at schema v7, adding `appWithdrawals`
 and a `withdrawn` mark on cancelled records. Before rolling back to 3.4.0 or
