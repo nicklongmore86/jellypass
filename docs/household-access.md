@@ -179,10 +179,10 @@ passphrase (any 12 to 256 characters also work). Save it, give it to the househo
 sign-in** and confirm.
 
 Turning it on signs out every device of the household. The phone app signs in to it from the version that adds the
-household password step, 1.7.0 (see the app's changelog, `mobile/CHANGELOG.md`); earlier app versions, TVs and third-party apps
-cannot sign in to that household yet (TVs and third-party apps come in later steps). The server side of
-[pairing a TV](#pairing-a-tv) with a code is in place, but no TV shows a code yet. While it is on, any later change of
-the household's members, its addresses or its password signs out all its devices.
+household password step, 1.7.0 (see the app's changelog, `mobile/CHANGELOG.md`). The Samsung TV app
+[pairs with a code](#pairing-a-tv) shown on the TV, once its loader is from this release; this is not yet proven on a
+real TV. Earlier app versions, LG TVs and third-party apps cannot sign in to that household yet. While it is on, any
+later change of the household's members, its addresses or its password signs out all its devices.
 
 The admin API is on the admin listener:
 
@@ -338,8 +338,11 @@ Known limits of this step:
 ### Pairing a TV
 
 A TV cannot easily type the household password, so a household that requires household sign-in can pair a TV with a
-short code instead. No TV shows a code yet: the Samsung TV screen comes in a later release. This section describes the
-server side it will use.
+short code instead. The Samsung TV app shows the code (see
+[Pairing on the Samsung app](tv-addon.md#pairing-on-the-samsung-app)); that screen is tested in a headless browser
+only, and is not yet proven on a real TV. LG TVs cannot pair: their add-on runs in Jellyfin web on the household's own
+address, which has no place to show a code before sign-in, so the screen is never drawn there. This section describes
+the server side.
 
 Pairing exists only while the household requires household sign-in and its **TV add-on injection** switch is on (with
 `TV_ADDON_ENABLED`), and only on the household's HTTPS addresses. Anywhere else its routes answer `404` and the status
@@ -391,7 +394,11 @@ The rules:
   its TV switch off; turning it on again brings none back. A claim being saved at that moment is ended too. Until a
   household's startup write is saved, these routes answer `503` like the rest of the household.
 - Creating a code, claiming it, and `GET /jellypass/household/v1/status` answer the Samsung app's origins (`file://`
-  and `null`), for their own method only, error answers included. They carry `Vary: Origin` and `no-store`, and never
+  and `null`), for their own method only, error answers included. So do the preflights of Jellyfin's
+  `GET /Users/Public` and `POST /Users/AuthenticateByName`, with `X-JellyPass-Device` allowed, so the paired app can
+  list the household's profiles and sign one in: JellyPass answers those two preflights itself, only where pairing is
+  available, and every other request and household is answered as before. The answers themselves are readable from the
+  app (Jellyfin's own CORS headers, or JellyPass's on a refusal). They carry `Vary: Origin` and `no-store`, and never
   allow credentials. A request from another origin is answered on its `X-JellyPass-Device` header
   alone, never on a cookie. Looking a code up and approving it answer the household's own page only. Where pairing is
   available the status also says `pairing: true`, or `pairing: false` while the household waits for its startup write.

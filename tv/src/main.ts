@@ -200,7 +200,7 @@ function startPairing(origin: string): () => void {
   const screen = new TvPairingScreen(document, pairing);
   scope.fetch = withDevice(original, pairing);
   // The screen's keys, on `window` before Jellyfin web's own listener there: Back and the arrows while it is up.
-  scope.addEventListener('keydown', (event) => safely(() => screen.key(event)), true);
+  scope.addEventListener('keydown', (event) => safely(() => screen.keyDown(event)), true);
   document.addEventListener('focusin', (event) => safely(() => screen.focusIn(event)), { capture: true, passive: true });
   const update = () => {
     safely(() => pairing.loginShown(loginOrigin()));

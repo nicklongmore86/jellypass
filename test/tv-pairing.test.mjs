@@ -629,6 +629,10 @@ describe('TV pairing on the Samsung app: the screen', () => {
     const text = p.root().textContent;
     assert.ok(text.includes('BCDF-GHJK'));
     assert.ok(text.includes(`${ORIGIN}/jellypass/household/pair`));
+    // It may wrap after the path's slashes only (strings and counts compared, never nodes).
+    const address = p.root().querySelector('.jellypass-tv-pairing-address');
+    assert.equal(address.textContent, `${ORIGIN}/jellypass/household/pair`);
+    assert.equal(address.querySelectorAll('wbr').length, 2);
     assert.ok(text.includes('Waiting for approval'));
     assert.equal(text.indexOf(HANDLE), -1, 'the handle is never shown');
     assert.equal(p.focused(p.root().querySelector('[tabindex]')), true, 'focus stays on the screen');
@@ -656,22 +660,22 @@ describe('TV pairing on the Samsung app: the screen', () => {
     await p.w.answer('POST', '/jellypass/household/v1/pairings', 201, CREATED);
     p.screen.update();
     const arrow = key(p.window, 40);
-    p.screen.key(arrow);
+    p.screen.keyDown(arrow);
     assert.equal(arrow.defaultPrevented, true);
     const enter = key(p.window, 13);
-    p.screen.key(enter);
+    p.screen.keyDown(enter);
     assert.equal(enter.defaultPrevented, false, 'OK is the button\'s own click');
     const back = key(p.window, 10009);
-    p.screen.key(back);
+    p.screen.keyDown(back);
     assert.equal(back.defaultPrevented, true);
     assert.deepEqual(p.w.view(), { kind: 'offer' });
     p.screen.update();
-    p.screen.key(key(p.window, 27));
+    p.screen.keyDown(key(p.window, 27));
     assert.deepEqual(p.w.view(), { kind: 'hidden' });
     p.screen.update();
     assert.equal(p.gone(), true);
     const after = key(p.window, 10009);
-    p.screen.key(after);
+    p.screen.keyDown(after);
     assert.equal(after.defaultPrevented, false, 'Back is Jellyfin web\'s again');
   });
 

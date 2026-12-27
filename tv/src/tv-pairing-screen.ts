@@ -46,7 +46,7 @@ export class TvPairingScreen {
   }
 
   /** A key, from the page's `window`, before Jellyfin web sees it. */
-  public key(event: KeyboardEvent): void {
+  public keyDown(event: KeyboardEvent): void {
     if (!this.#root || !this.#root.parentNode) return;
     const code = event.keyCode;
     if (BACK_KEYS.indexOf(code) >= 0) {
@@ -109,7 +109,13 @@ export class TvPairingScreen {
         code.setAttribute('aria-label', `Code ${view.code.split('').join(' ')}`);
         box.appendChild(code);
         text('On a phone or computer, open');
-        text(view.address, 'jellypass-tv-pairing-address');
+        // The address may wrap after a slash (a <wbr> after each), never inside a word.
+        const address = this.#el('p', 'jellypass-tv-pairing-address');
+        view.address.split('/').forEach((part, index, parts) => {
+          address.appendChild(this.#document.createTextNode(index < parts.length - 1 ? `${part}/` : part));
+          if (index > 2 && index < parts.length - 1) address.appendChild(this.#document.createElement('wbr'));
+        });
+        box.appendChild(address);
         text('Enter the code there and choose Approve.');
         text(view.trouble ? 'Can\u2019t reach the server. Still trying\u2026' : 'Waiting for approval\u2026', 'jellypass-tv-pairing-status');
         text(`The code works for ${view.minutes} minutes. Press Back to stop.`, 'jellypass-tv-pairing-hint');

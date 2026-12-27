@@ -135,7 +135,8 @@ unchanged, untested against that version's page.
     `structuredClone`, `.flat()`, `.at()`, `focus({preventScroll})`, …). None is polyfilled, because none is used. The one
     exception is `AbortController` (Chromium 66), which the Search row uses to cancel a stale call only where
     `typeof AbortController` says it exists; the test counts that every use is behind that check;
-  - it uses no `console`, storage, cookies or HTML parsing;
+  - it uses no `console`, cookies or HTML parsing, and no storage except the Samsung app's pairing (its device secret,
+    and a read of Jellyfin web's server list: see "Pairing on the Samsung app"; counted in the test);
   - the stylesheet uses no flex or grid `gap` (it measures 0 px on M63, which caused JellyQuest's skipping bug), no
     `:focus-visible` (the whole rule would be dropped), `aspect-ratio`, `inset`, logical properties, `:has()` or
     `min()`/`max()`/`clamp()`. Spacing is margins, a poster is a `padding-top: 150%` box, and focus is `:focus`.
@@ -178,7 +179,8 @@ unchanged, untested against that version's page.
   moves between focusable elements (any `<button>`) by their place on the screen within the nearest focus container.
   A row's list is a `focuscontainer-x`, so Left and Right stay in the row and Up and Down leave it, as in Jellyfin's own
   rows. Jellyfin web's scroll manager scrolls the focused card into view (it listens to `focusin` on a TV). The
-  add-on handles no keys: it has no layer of its own, so Back is Jellyfin web's. The focus ring and zoom are Jellyfin
+  add-on handles no keys: it has no layer of its own, so Back is Jellyfin web's. (The one exception is the Samsung app's
+  pairing screen, only while it is drawn over the login page: see "Pairing on the Samsung app".) The focus ring and zoom are Jellyfin
   web's own (`.card:focus`, with `show-focus show-animation` added when the page is in TV layout, as `cardBuilder` does),
   and so are the card widths, in TV and desktop layout alike. A row adds only its scrolling strip, the poster inside
   Jellyfin's image box, in Jellyfin web's own look (nothing of its own palette).
@@ -898,7 +900,9 @@ flowchart LR
   `/jellypass/app/v1/*` (the app API) and `/jellypass/tv/*` (the add-on's files and manifest). The household app's own
   pages (`/jellypass/app/` and its files), every other path, every other household and the administrator host answer
   exactly as before, and so does any other origin (every web page has an `https://` origin) apart from `Vary: Origin`
-  on those two paths (see "Caches"; `src/tv-cors.ts`, tested).
+  on those two paths (see "Caches"; `src/tv-cors.ts`, tested). Where TV pairing is available, its status, create and
+  claim routes and the preflights of Jellyfin's profile list and sign-in answer those origins too (see "Pairing on the
+  Samsung app").
 - **Preflight.** An `OPTIONS` from that origin asking for an allowed method and allowed headers is answered `204` at
   once, before any token is looked at, with `Access-Control-Allow-Origin: <that origin>`, `-Allow-Methods` (`GET, POST,
   DELETE` for the API, `DELETE` since 4.0.0 for unhiding; `GET, HEAD` for the files), `-Allow-Headers: Authorization, Content-Type` (the API only; the files need
@@ -929,7 +933,11 @@ web's page for anyone anyway). Only at that exact path; another spelling or meth
 `tv/samsung/loader.ts`, built by `tv/samsung/build-loader.mjs` to ES2017 (as the add-on) into
 `www/jellypass-loader.js`, added to Jellyfin web's page as one `<script defer>` before `</head>`.
 
-- **Which host.** Once a second it reads `ApiClient.serverAddress()` (no call is made). It acts only when that is
+- **Which host.** Once a second it reads the server Jellyfin web is on (no call is made). On the login page
+  (`#/login?serverid=<id>`, before anyone has signed in, when the app has no `ApiClient`) that is the address of the
+  page's server in jellyfin-apiclient's own server list (`localStorage` `jellyfin_credentials`, read only, chosen as
+  jellyfin-apiclient does by the server's last connection mode); anywhere else, `ApiClient.serverAddress()`. So the
+  add-on, and with it the pairing screen, is there on the login page of a listed household. It acts only when that is
   **HTTPS on the default port, with no user name, on a host the build lists** (`JELLYPASS_TV_HOSTS`, exact names or one
   `*` for letters, digits and hyphens in the first label; for example `media.example.com` or `*.example.org`). So a server
   named by its LAN address, the main host or any other server is left alone, and the loader never runs code from a host
@@ -970,9 +978,72 @@ web's page for anyone anyway). Only at that exact path; another spelling or meth
   and shows nothing. Switching to another server after the add-on has loaded leaves the add-on idle (it is the first
   host's); restarting the app loads the new host's.
 - **Tests** (`test/tv-samsung.test.mjs`): the built loader parses as ES2017, uses no API Chromium 63 lacks and no
-  console, storage, HTML parsing or token; it is run with a fake clock and page for each host case, each failure, a
+  console, HTML parsing or token, and no storage but one read of the server list; it loads the add-on on the login
+  page from that page's server, not another; it is run with a fake clock and page for each host case, each failure, a
   script that is gone (a deploy race) or doesn't run, a page that allows no inline script, the backoff and a server change; and against the gateway with a browser-like `fetch` that refuses an answer without the
   right `Access-Control-Allow-Origin`.
+
+### Pairing on the Samsung app
+
+On a household that requires household sign-in (see `docs/household-access.md`, "Pairing a TV"), the Samsung app
+shows a code on Jellyfin web's login page; after someone approves it on a phone, the app lists the household's profiles
+and signs in as usual. **Not yet proven on a real TV**: it is tested in a headless Chromium only (below). LG TVs cannot
+pair: there the add-on runs in Jellyfin web on the household's own `https://` address, and the screen is only ever drawn
+in the Samsung app (a `file:` page with an `https://` household host). A household with household sign-in off, or
+pairing not available, sees nothing new.
+
+- **One owner.** `tv/src/tv-pairing.ts` (`TvPairing`) holds the whole state; `tv/src/tv-pairing-screen.ts` only draws
+  it. Each run (a login page reached, Back, a new code, a server change) has a number, and an answer or timer from an
+  older run does nothing. On reaching a listed household's login page, it reads
+  `GET /jellypass/household/v1/status` (with the stored secret, if any). `required` with `pairing: true` and not
+  `unlocked` draws the offer: "Pair this TV", **Show a code**. OK asks for a code; the screen shows it (`XXXX-XXXX`, in
+  large letters), the address to open on a phone, and "Waiting for approval…". The claim is asked again at the
+  server's `interval`, one at a time. `429` keeps the code and waits as long as the answer says; an expired code,
+  `410` or a failed save shows **New code**; a lost network keeps the code and says "Can't reach the server. Still
+  trying…". On `paired` the secret is kept and Jellyfin web's login view is opened again (the login address with
+  `jellypass=1` added or removed), so it asks for the profiles once more. Every wait is at least a second, whatever an
+  answer says.
+- **Back.** Back (`10009`, `461`, Escape or Backspace) while a code is shown returns to the offer and ends that code's
+  polling; a late `paired` answer then does nothing (the server keeps that unused session until it expires or is
+  signed out). Back on the offer puts the screen away, leaving Jellyfin web's own login page; the next visit to the
+  login page shows it again. Leaving the login page or changing server ends the run too.
+- **The secret.** Kept in `localStorage` under `jellypass-device:<origin>`, for that exact origin only, or in memory for
+  this run if storage fails. Only a definite answer deletes it: a readable status of that same address, for that same
+  secret, saying `unlocked: false`. No network, a timeout, `5xx`, `401`, an answer that is not the status's JSON, or one
+  for another address is "unknown": the status is read again after 15 seconds, then 30, 60, at most every 2 minutes,
+  and nothing is deleted. (A household without pairing answers its status without CORS headers, so from the app it is
+  unreadable and read again on that schedule while the login page is up; nothing is drawn.)
+- **Where the secret goes.** Only in `X-JellyPass-Device`, only to its own origin, and only on the status, the claim,
+  `GET /Users/Public` and `POST /Users/AuthenticateByName` (a narrow wrapper of `window.fetch` adds it to exactly those
+  two Jellyfin calls, with `credentials: 'omit'` and no redirects). Never in a URL, a log or an error.
+- **The gateway.** Where pairing is available, JellyPass answers the preflights of those two Jellyfin calls from the
+  app's origins (`file://`, `null`) itself, allowing `Authorization`, `Content-Type` (sign-in) and
+  `X-JellyPass-Device`, never credentials; the answers themselves carry Jellyfin's own `Access-Control-Allow-Origin`
+  (`*`), or JellyPass's on a refusal. Everything else, and every household without pairing, is as before.
+- **Remote and look.** The screen covers the login page; its button has the focus (Jellyfin web's own
+  `emby-button raised button-submit` look and focus ring), arrows keep it there, OK presses it. Text sizes are for a
+  sofa at 720p and up. No household sign-out button on the TV; profile pictures may be placeholders.
+- **Restart and revocation.** After a restart the stored secret is sent again and the profiles are listed. Once the
+  administrator signs the TV out, the next start's status says `unlocked: false`, the secret is deleted, and the offer is
+  back. While the app keeps running after that sign-out, Jellyfin web's own calls are refused without CORS headers, so
+  it sees "no network" rather than a refused token and stays where it is until the app is restarted (see the PR's open
+  questions).
+- **Tests.** `test/tv-pairing.test.mjs` (the owner with a fake clock and network: waiting, approval, expiry, `429`,
+  lost network, Back, server change, late answers, storage failure, restart, deletion only on the definite answer,
+  never another origin; the fetch wrapper; the screen's keys and focus; the login page's server), and
+  `test/tv-pairing-gateway.test.mjs` (the preflights, the readable answers, unchanged households).
+  `scripts/samsung-pairing-check.mjs` runs the app's real page from a `file://` origin in a headless Chromium (with a
+  Tizen 5.5 User-Agent and stubs for Tizen's APIs) against a disposable JellyPass and a throwaway Jellyfin: pair,
+  profile list, sign in, restart, switch profile, admin sign-out, Back during a poll, a household with sign-in off, and
+  a browser on the household's address (no screen). It cannot show the real engines (Chromium 63 and 69), the real
+  remote's key delivery and focus ring, the origin a set really sends, storage across a real power cycle, playback, or
+  readability on a TV.
+
+```sh
+pnpm build
+PLAYWRIGHT_CORE=<playwright-core dir> CHROME=<chrome> JELLYFIN_WEB_DIST=<jellyfin-web v12.3 dist> \
+JELLYFIN_TIZEN=<jellyfin-tizen checkout> SHOTS=<dir> node scripts/samsung-pairing-check.mjs jellyfin/jellyfin:10.11.11
+```
 
 ### The build
 
@@ -1001,7 +1072,9 @@ JELLYPASS_TV_HOSTS='media.example.com' tv/samsung/build-wgt.sh   # a few minutes
 A **new Jellyfin web** (a server upgrade) means changing the pin, checking the add-on's coupling on it (see "Jellyfin
 web coupling"), rebuilding and reinstalling. A **JellyPass release** needs nothing on the TV,
 unless it changes the loader itself (`tv/samsung/loader.ts`), which is part of the installed app: then rebuild and
-reinstall. An older loader keeps working with a newer server, and a newer loader with an older one.
+reinstall. An older loader keeps working with a newer server, and a newer loader with an older one. TV pairing is
+such a change: an older loader never loads the add-on on the login page, so it shows no code, and the TV needs this
+release's build to pair (everything else works as before with the older loader).
 
 ### Install runbook
 
