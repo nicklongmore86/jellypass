@@ -104,8 +104,8 @@ it stops accepting the old household's results, then attempts to sign the profil
 item again if the start-up read failed, and attempts to sign out the device the secret belongs to unless that is the
 household the app is going to (each bounded and best effort), then attempts to delete exactly those items, and goes on
 even if any of that cleanup fails. An unlock that succeeds after that, or after the provider has
-gone, is never kept: its own secret signs that device out. A profile sign-in answered after the provider has gone is
-revoked, not kept. Profile list checks are latest-wins: a cancelled or superseded one writes nothing. A status answer
+gone, is not kept: the app asks the household to sign that device out (best effort). A profile sign-in answered after
+the provider has gone is not kept either: the app attempts to revoke it. Profile list checks are latest-wins: a cancelled or superseded one writes nothing. A status answer
 acts only on the secret that was sent with its request. A household without the marker behaves as before, except that
 a 429's hold now outlasts the screen.
 
@@ -113,15 +113,16 @@ The secret is kept in its own `expo-secure-store` item (same options as the sess
 origin. It is sent as `X-JellyPass-Device` only to that origin and only on the profile list, the status call, a repeat
 unlock, the device sign-out and (only if the current profile list carried the marker) a profile sign-in; never in a URL
 and never on the app API or a profile's sign-out. Profile sign-out, a profile's 401, being offline, a 429, a 5xx or a
-malformed answer keep it. It is removed by **Sign this phone out of the household** (on the picker or the sign-in-by-name screen), by leaving a
-household for another address (the app attempts a profile sign-out, then a bounded device sign-out, at whichever
-household the kept secret belongs to, from any screen, including the start-up address step, then attempts to delete the
-item and continues even if that fails; typing the address of, or accepting a link to, that same household ends
-nothing), or when the household says this phone is not
-unlocked while it requires sign-in. Signing the device out counts as done when the household confirmed it (`200` with `{"status":"signed_out"}`,
-`401 household_sign_in_required` or `503 not_saved`; anything else, a page from a proxy included, is not a confirmation)
-or the app verified the local delete (a read after the delete finds the item gone); if neither could be shown, the app says
-it did not work and does not show the phone as signed out, though the secret may or may not still be stored. A 409 "not set up" answer, or a status
+malformed answer keep it. The app attempts to remove it when you choose **Sign this phone out of the household** (on the picker or the
+sign-in-by-name screen), when you leave for another address (it attempts a profile sign-out, then a bounded device
+sign-out, at whichever household the kept secret belongs to, from any screen, including the start-up address step, then
+attempts to delete the item and continues even if that fails; typing the address of, or accepting a link to, that same
+household ends nothing), and when the household says this phone is not unlocked while it requires sign-in. Each is an
+attempt: the delete can fail, or its check can fail, with the item still stored. Signing the device out counts as done
+when the household confirmed it (`200` with `{"status":"signed_out"}`, `401 household_sign_in_required` or
+`503 not_saved`; anything else, a page from a proxy included, is not a confirmation) or the app verified that the saved key is
+gone; if neither could be shown, the app says it did not work and does not show the phone as signed out, though the
+secret may or may not still be stored. A 409 "not set up" answer, or a status
 of `required: false`, looks at the profile list once more: with the marker gone, ordinary sign-in shows. It needs a
 JellyPass server release that includes household sign-in. The app shows no profile pictures, so none is fetched with the
 secret.
