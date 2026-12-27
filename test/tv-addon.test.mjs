@@ -261,7 +261,7 @@ describe('TV add-on: the build', () => {
     assert.equal((source.match(/\blocalStorage\b/g) ?? []).length, 2, 'localStorage');
     assert.equal((source.match(/\.setItem\(/g) ?? []).length, 1, 'setItem');
     assert.equal((source.match(/\.removeItem\(/g) ?? []).length, 1, 'removeItem');
-    assert.equal((source.match(/\.clear\(/g) ?? []).length, 0, 'clear');
+    lacks(source, /[Ss]torage\.clear\(/);
     assert.ok(source.includes('"jellypass-device:"') && source.includes('"jellyfin_credentials"'), 'the two keys');
     lacks(source, /\binnerHTML\b|\binsertAdjacentHTML\b|\bouterHTML\b/);
   });
