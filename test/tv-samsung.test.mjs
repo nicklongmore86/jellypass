@@ -332,15 +332,20 @@ const scriptResponse = (url, body = SOURCE, status = 200) => Object.defineProper
 const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 describe('Samsung app: the loader as built', () => {
-  it('parses as an ES2017 classic script for Chromium 63, and uses no later browser API, console, storage or HTML parsing', async () => {
+  it('parses as an ES2017 classic script for Chromium 63, and uses no later browser API, console, HTML parsing or storage beyond reading the server list', async () => {
     const source = await loaderScript();
     assert.doesNotThrow(() => parse(source, { ecmaVersion: 2017, sourceType: 'script' }));
     for (const api of [/\breplaceChildren\b/, /\bAbortController\b/, /\bqueueMicrotask\b/, /\bstructuredClone\b/, /\bglobalThis\b/, /\.finally\(/, /\.at\(/, /\bfromEntries\b/, /\.flat\(/, /\.replaceAll\(/]) {
       assert.ok(!api.test(source), `the loader uses ${api}`);
     }
-    for (const banned of [/\bconsole\./, /\b(?:localStorage|sessionStorage|indexedDB|document\.cookie)\b/, /\binnerHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b/, /\beval\(|\bnew Function\b/, /accessToken|Authorization/]) {
+    for (const banned of [/\bconsole\./, /\b(?:sessionStorage|indexedDB|document\.cookie)\b/, /\b(?:setItem|removeItem)\b|\.clear\(/, /\binnerHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b/, /\beval\(|\bnew Function\b/, /accessToken|Authorization/]) {
       assert.ok(!banned.test(source), `the loader uses ${banned}`);
     }
+    // Storage is only read, and only for jellyfin-apiclient's server list (the login page's server, before a sign-in).
+    const reads = source.match(/localStorage\.getItem\([^)]*\)/g) ?? [];
+    assert.deepEqual(reads.length, 1, 'one storage read');
+    assert.ok(source.includes('"jellyfin_credentials"'), 'of the server list');
+    assert.equal((source.match(/\blocalStorage\b/g) ?? []).length, (source.match(/\blocalStorage\b(?=\s*[?.])/g) ?? []).length, 'storage only checked and read');
     assert.ok(source.includes(JSON.stringify(HOSTS[0])), 'the hosts are written in');
   });
 
@@ -363,6 +368,22 @@ describe('Samsung app: the loader as built', () => {
     await box.run();
     await box.advance(5000);
     assert.deepEqual([box.calls.length, box.scripts().length], [1, 1]);
+  });
+
+  it('on the login page, before anyone signs in (no ApiClient), loads from the server that page is for', async () => {
+    const box = await runLoader();
+    const servers = JSON.stringify({ Servers: [{ Id: 'srv1', ManualAddress: `https://${HOST_A}`, LastConnectionMode: 2 }, { Id: 'srv2', ManualAddress: 'https://evil.example', LastConnectionMode: 2 }] });
+    box.context.localStorage = { getItem: (key) => (key === 'jellyfin_credentials' ? servers : null) };
+    box.context.location = { hash: '#/selectserver' };
+    await box.advance(5000);
+    assert.equal(box.calls.length, 0, 'nothing on another page');
+    box.context.location.hash = '#/login?serverid=srv2';
+    await box.advance(5000);
+    assert.equal(box.calls.length, 0, 'an unlisted server is left alone');
+    box.context.location.hash = '#/login?serverid=srv1&url=%2Fhome';
+    await box.advance(1000);
+    assert.deepEqual(box.calls.map((call) => call.url), [`https://${HOST_A}${MANIFEST}`]);
+    assert.deepEqual(box.scripts(), [`https://${HOST_A}/jellypass/tv/${NAME}`]);
   });
 
   it('uses the origin of the address, with a path, a trailing slash or upper case', async () => {

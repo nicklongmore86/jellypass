@@ -964,3 +964,66 @@ html.jellypass-tv-hosting #fallbackPage[data-role="page"].page:not(.hide) > :not
 .jellypass-tv-collection-row .jellypass-tv-title-film-note { display: block; white-space: normal; font-size: 80%; }
 
 .jellypass-tv-collection-row .jellypass-tv-title-film-date { white-space: nowrap; }
+
+/*
+ * TV pairing's screen on the Samsung app (tv/src/tv-pairing-screen.ts), over Jellyfin web's login page. Every class of
+ * its own is `jellypass-tv-pairing*`; its button is Jellyfin web's own, with the title page's focus ring. Sizes are read
+ * from a sofa: in em of the TV layout's own type. Spacing is margins (no `gap`), the cover is top/left/right/bottom (no
+ * `inset`), focus is `:focus`.
+ */
+.jellypass-tv-pairing {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--jf-palette-background-default, #101010);
+  color: var(--jf-palette-text-primary, #fff);
+}
+.jellypass-tv-pairing-box {
+  max-width: 40em;
+  padding: 1em 2em;
+  text-align: center;
+  outline: none;
+}
+.jellypass-tv-pairing-heading {
+  margin: 0 0 0.6em 0;
+  font-size: 2.4em;
+  font-weight: 600;
+}
+.jellypass-tv-pairing-text {
+  margin: 0 0 0.5em 0;
+  font-size: 1.5em;
+  line-height: 1.35;
+}
+.jellypass-tv-pairing-code {
+  margin: 0.2em 0 0.5em 0;
+  font-size: 4.5em;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  font-family: Consolas, 'DejaVu Sans Mono', monospace;
+}
+.jellypass-tv-pairing-address {
+  margin: 0 0 0.8em 0;
+  font-size: 1.6em;
+  font-weight: 700;
+  word-wrap: break-word;
+}
+.jellypass-tv-pairing-status {
+  margin: 1em 0 0.4em 0;
+  font-size: 1.4em;
+  font-weight: 600;
+}
+.jellypass-tv-pairing-hint {
+  margin: 0;
+  font-size: 1.2em;
+  opacity: 0.8;
+}
+.jellypass-tv-pairing-button {
+  margin: 1em 0 0 0;
+  font-size: 1.3em;
+}

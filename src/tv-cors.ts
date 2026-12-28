@@ -94,14 +94,21 @@ const headerName = (name: string) => name.replace(/(^|-)([a-z])/g, (_match, dash
  * (lower case): creating a pairing and claiming it (JSON `POST`s), and the household sign-in status, which the TV reads
  * with its device secret in `X-JellyPass-Device`. Each answers the app's origins for exactly its own method. Looking a
  * code up and approving it are the household's own page's, and never answer another origin.
+ *
+ * Also Jellyfin's two sign-in routes, as a paired TV calls them: its login page's profile list and a profile's sign-in,
+ * with Jellyfin web's own `Authorization` (its client and device, no token yet), the sign-in's JSON `Content-Type`, and
+ * the device secret. Jellyfin answers every origin itself (`*`); here the household host answers those preflights, and
+ * lets the app read its own refusals, only where pairing is available.
  */
 const PAIRING_ROUTES: Readonly<Record<string, { method: string; headers: readonly string[]; exposed: readonly string[] }>> = {
   '/jellypass/household/v1/pairings': { method: 'POST', headers: ['content-type'], exposed: ['retry-after'] },
   '/jellypass/household/v1/pairings/claim': { method: 'POST', headers: ['content-type'], exposed: ['retry-after'] },
   '/jellypass/household/v1/status': { method: 'GET', headers: ['x-jellypass-device'], exposed: [] },
+  '/users/public': { method: 'GET', headers: ['authorization', 'x-jellypass-device'], exposed: [] },
+  '/users/authenticatebyname': { method: 'POST', headers: ['authorization', 'content-type', 'x-jellypass-device'], exposed: [] },
 };
 
-/** Whether `route` is one of TV pairing's cross-origin routes. */
+/** Whether `route` is one of TV pairing's cross-origin routes (Jellyfin's two sign-in routes included). */
 export function isPairingCorsRoute(route: string): boolean {
   return Object.hasOwn(PAIRING_ROUTES, route);
 }

@@ -159,7 +159,13 @@ function unguardedAbortControllers(source) {
 function assertPreviewKeyBoundary(source) {
   const banned = /\bpreventDefault\b|\bstopPropagation\b|\bstopImmediatePropagation\b|\bkeyCode\b|\.key\b/;
   const directory = path.join(import.meta.dirname, '..', 'tv', 'src');
-  for (const file of readdirSync(directory).filter((name) => name.endsWith('.ts'))) {
+  // The one other place keys are handled: the Samsung app's pairing screen, and only while it is drawn
+  // (test/tv-pairing.test.mjs). Its uses are counted into the bundle's below.
+  const pairingScreen = readFileSync(path.join(directory, 'tv-pairing-screen.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  const inPairingScreen = (name) => (pairingScreen.match(new RegExp(`\\b${name}\\b`, 'g')) ?? []).length;
+  assert.deepEqual(['preventDefault', 'stopPropagation', 'keyCode'].map(inPairingScreen), [2, 1, 1], 'the pairing screen\'s key handling');
+  lacks(pairingScreen, /\bstopImmediatePropagation\b|\.key\b/);
+  for (const file of readdirSync(directory).filter((name) => name.endsWith('.ts') && name !== 'tv-pairing-screen.ts')) {
     let text = readFileSync(path.join(directory, file), 'utf8');
     if (file === 'title.ts') {
       const blocks = [...text.matchAll(/\/\* collection-preview-keys:start \*\/([\s\S]*?)\/\* collection-preview-keys:end \*\//g)];
@@ -169,7 +175,7 @@ function assertPreviewKeyBoundary(source) {
     }
     lacks(text, banned, `${file}: key handling outside collection handlers`);
   }
-  for (const name of ['preventDefault', 'stopPropagation', 'keyCode']) assert.equal((source.match(new RegExp(`\\b${name}\\b`, 'g')) ?? []).length, 4, name);
+  for (const name of ['preventDefault', 'stopPropagation', 'keyCode']) assert.equal((source.match(new RegExp(`\\b${name}\\b`, 'g')) ?? []).length, 4 + inPairingScreen(name), name);
   lacks(source, /\bstopImmediatePropagation\b|\.key\b/);
 }
 
@@ -247,9 +253,16 @@ describe('TV add-on: the build', () => {
       ['var AC = window.AbortController; var c = new AC();', 'a name bound from window'],
       ["var c = typeof window.AbortController === 'function' ? new window.AbortController() : 0;", 'a member check is not a bare-name check'],
     ]) assert.ok(unguardedAbortControllers(rejected).length > 0, `${why}: ${rejected}`);
-    // Nothing is logged, and nothing is kept in storage.
+    // Nothing is logged, and nothing is kept in storage but the Samsung app's pairing secret: the one write and the one
+    // delete are the pairing's (tv/src/tv-pairing.ts, under its own key), and the one other read is Jellyfin web's list
+    // of servers (the login page's server). A browser page stores nothing (`stored`, in the page tests).
     lacks(source, /\bconsole\./);
-    lacks(source, /\b(?:localStorage|sessionStorage|indexedDB|document\.cookie)\b/);
+    lacks(source, /\b(?:sessionStorage|indexedDB|document\.cookie)\b/);
+    assert.equal((source.match(/\blocalStorage\b/g) ?? []).length, 2, 'localStorage');
+    assert.equal((source.match(/\.setItem\(/g) ?? []).length, 1, 'setItem');
+    assert.equal((source.match(/\.removeItem\(/g) ?? []).length, 1, 'removeItem');
+    lacks(source, /[Ss]torage\.clear\(/);
+    assert.ok(source.includes('"jellypass-device:"') && source.includes('"jellyfin_credentials"'), 'the two keys');
     lacks(source, /\binnerHTML\b|\binsertAdjacentHTML\b|\bouterHTML\b/);
   });
 
@@ -1348,6 +1361,8 @@ describe('TV add-on: the title page and "Request"', { timeout: 120_000 }, () => 
     const isRequests = (name) => /^jellypass-tv-(?:requests?|hidden|views?)(?:-|$)/.test(name);
     // The service and studio pages (tv/src/discover-source.ts) are the Discover page's family: they share its classes.
     const isDiscover = (name) => /^jellypass-tv-(?:discover|source)(?:-|$)/.test(name);
+    // The Samsung app's pairing screen (tv/src/tv-pairing-screen.ts): drawn over Jellyfin web's login page only.
+    const isPairing = (name) => /^jellypass-tv-pairing(?:-|$)/.test(name);
     assert.ok(rowClasses.includes('jellypass-tv-card-title'));
     assert.deepEqual(ours(rowClasses).filter((name) => !isRow(name) && !isDiscover(name)), [], 'the Discover page\'s classes outside jellypass-tv-discover-*, jellypass-tv-row-* and jellypass-tv-card-*');
     // A movie's page, and a series' with its seasons, toggles and Select all.
@@ -1371,7 +1386,8 @@ describe('TV add-on: the title page and "Request"', { timeout: 120_000 }, () => 
       assert.deepEqual(rules.filter(({ selector }) => matching(selector, viewElements) && matching(selector, rowElements)).map(({ selector }) => selector), [], `rules that match both (${tmdbId})`);
       assert.deepEqual(rules.filter(({ selector, body }) => /position:\s*fixed/.test(body) && matching(selector, rowElements)).map(({ selector }) => selector), [], 'fixed rules that match the Discover page');
       // The one fixed box on the page is its backdrop, behind everything: nothing of the page's content is fixed.
-      assert.deepEqual(rules.filter(({ selector, body }) => /position:\s*fixed/.test(body)).map(({ selector }) => selector), ['.jellypass-tv-title-backdrop']);
+      // (The Samsung app's pairing screen, `jellypass-tv-pairing*`, is fixed too, and never on a title page.)
+      assert.deepEqual(rules.filter(({ selector, body }) => /position:\s*fixed/.test(body) && !isPairing(selector.slice(1))).map(({ selector }) => selector), ['.jellypass-tv-title-backdrop']);
       await home(page);
     }
     // Every selector in the built stylesheet names classes of one of the three only (the page host's are `jellypass-tv-hosting` and its Back button's `jellypass-tv-back*`).
@@ -1379,12 +1395,13 @@ describe('TV add-on: the title page and "Request"', { timeout: 120_000 }, () => 
     const mixed = rules.map(({ selector }) => selector).filter((selector) => {
       const names = (selector.match(/\.jellypass-tv[a-z0-9_-]*/g) ?? []).map((name) => name.slice(1));
       assert.ok(names.length > 0, selector);
-      return !(names.every(isRow) || names.every(isView) || names.every(isRequests) || names.every(isDiscover) || names.every(isHost));
+      return !(names.every(isRow) || names.every(isView) || names.every(isRequests) || names.every(isDiscover) || names.every(isHost) || names.every(isPairing));
     });
     assert.deepEqual(mixed, [], 'selectors outside, or across, the row, the pages and the page host');
     // The old overlay is gone: no stacking rules, no overlay box, and nothing keyed on Jellyfin's backdrop setting.
-    // The one stacking rule is the desktop Back button's bar, which must sit above the title page's fixed backdrop.
-    assert.deepEqual(rules.filter(({ body }) => /z-index/.test(body)).map(({ selector }) => selector), ['.jellypass-tv-back-bar'], 'stacking rules');
+    // The one stacking rule of the pages is the desktop Back button's bar, which must sit above the title page's fixed
+    // backdrop; the other is the Samsung app's pairing screen, over Jellyfin web's login page.
+    assert.deepEqual(rules.filter(({ body }) => /z-index/.test(body)).map(({ selector }) => selector), ['.jellypass-tv-back-bar', '.jellypass-tv-pairing'], 'stacking rules');
     lacks(css, /jellypass-tv-title-view|jellypass-tv-title-scroller/, 'the overlay\'s classes');
   });
 
@@ -4838,8 +4855,9 @@ describe('TV add-on: the Discover page', { timeout: 480_000 }, () => {
       page.goTo('#/home.html');
       await goTo(page);
       assert.equal(hideChip(page).getAttribute('aria-pressed'), 'true');
-      // Nothing of it is stored.
-      lacks(readFileSync(path.join(DIST_TV, SCRIPT), 'utf8'), /localStorage|sessionStorage|indexedDB/);
+      // Nothing of it is stored (the bundle's only storage is the Samsung app's pairing: see "the build").
+      assert.deepEqual(page.stored, []);
+      lacks(readFileSync(path.join(DIST_TV, SCRIPT), 'utf8'), /sessionStorage|indexedDB/);
     });
   });
 

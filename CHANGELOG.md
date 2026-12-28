@@ -30,11 +30,23 @@ listed at the top of the release notes.
   (the page asks for the household password first on a browser that is not
   signed in yet). The TV then gets an ordinary device session, which the admin
   site lists and can sign out. A code lasts 10 minutes, works once and is kept
-  in memory only. No TV shows a code yet: the Samsung TV screen comes in a
-  later release. Households without household sign-in or without the TV add-on
-  work as before, except that a URL holding a pairing handle (`jpp_…`) is now
-  refused, like one holding a device secret. See
+  in memory only. Households without household sign-in or without the TV
+  add-on work as before, except that a URL holding a pairing handle (`jpp_…`)
+  is now refused, like one holding a device secret. See
   [Pairing a TV](docs/household-access.md#pairing-a-tv).
+- TV pairing, part 2: the Samsung TV screen. In the Samsung app, a household
+  that requires household sign-in shows "Pair this TV" on Jellyfin's login
+  page: the code, the address to open on a phone, and what to do there. After
+  approval the TV lists the household's profiles and signs in as usual, and it
+  stays paired after a restart. Back stops a code. A TV signed out in the admin
+  site while its app is open goes back to the login page and a new code within
+  about a minute (it checks once a minute while signed in). The gateway answers the
+  Samsung app's preflights for Jellyfin's profile list and sign-in on those
+  households only. **The Samsung app must be rebuilt and reinstalled** for this
+  (its loader now loads the add-on on the login page, before anyone signs in);
+  updating the server alone shows no code. Not yet proven on a real TV. LG TVs
+  cannot pair. See
+  [Pairing on the Samsung app](docs/tv-addon.md#pairing-on-the-samsung-app).
 
 ## [4.11.0] - 2026-12-27
 
