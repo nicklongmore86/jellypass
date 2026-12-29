@@ -986,17 +986,23 @@ web's page for anyone anyway). Only at that exact path; another spelling or meth
   (`location.reload()`, which keeps the route, so the app comes back to that server's login page and loads that
   household's add-on, which draws the offer). Anything else (not required, no network, unreadable, the page left
   meanwhile, any other page, playback, the same household, an unlisted host) changes nothing; restarting the app still
-  loads the new host's. Before reloading it stores one note in `localStorage` (`jellypass-loader-reload`:
-  `{to, count, since}`, the household origin and a count, no secret) and reloads only if storage accepts it and reads it
-  back. So it never reloads twice in a row for the same household, at most 3 times in 10 minutes, and not at all if
-  storage refuses (a malformed note is removed). Nothing of one household is used for another: the new add-on starts with
-  that household's own stored secret, if any.
+  loads the new host's. A reload cannot lead to another by itself: after it the add-on is that login page's own
+  household's, and only another household's login page, which takes a person choosing another server, is acted on. As
+  a backstop it stores one note in `localStorage` (`jellypass-loader-reload`: `{count, since}`, no address and no
+  secret) and reloads only if storage accepts it and reads it back: at most 3 reloads in 10 minutes, and none at all if
+  storage refuses (a malformed note is removed). Storage that kept the note only until the reload could not loop it
+  either: the server list the login page comes from is in the same storage. Past the limit (a fourth household chosen
+  within 10 minutes), the person sees Jellyfin's own username and password page, as before this fix, until the app is
+  restarted (which loads that household's add-on at its start, and so the offer) or the 10 minutes are over. Nothing of
+  one household is used for another: the new add-on starts with that household's own stored secret, if any.
 - **Tests** (`test/tv-samsung.test.mjs`): the built loader parses as ES2017, uses no API Chromium 63 lacks and no
   console, HTML parsing or token, and no storage but one read of the server list and its one note; it loads the add-on
   on the login page from that page's server, not another; it reloads once for another household's login page that
   requires sign-in, and never for one that doesn't or can't be read, for its own household, an unlisted host, another
-  page, an answer that comes after the page was left, rapid switching, more than 3 in 10 minutes or twice in a row, a
-  clock moved back, refused or broken storage, or a malformed note; it is run with a fake clock and page for each host case, each failure, a
+  page, an answer that comes after the page was left, rapid switching, more than 3 in 10 minutes, a clock moved back,
+  refused or broken storage, or a malformed note; a person switching back and forth (A with sign-in off, then B, back to
+  A, the app restarted, B again within 10 minutes) gets the offer each time; storage that loses the note at each reload
+  gives one reload per server chosen and none by itself; it is run with a fake clock and page for each host case, each failure, a
   script that is gone (a deploy race) or doesn't run, a page that allows no inline script, the backoff and a server change; and against the gateway with a browser-like `fetch` that refuses an answer without the
   right `Access-Control-Allow-Origin`.
 
@@ -1033,8 +1039,10 @@ pairing not available, sees nothing new.
   Back, a new code, expiry, an ended code and a server change remove it, and it never shows an older code.
 - **After approval.** The TV must claim an approved code within 30 seconds, or the server ends it (see
   `docs/household-access.md`, "Pairing a TV"). Its rhythm fits: a claim every 5 seconds, a `429` waits at most a few
-  seconds, and a request gives up after 15, so even a claim lost on the way is followed by another well within 30
-  seconds (about 25 at worst). The phone that approved says whether the TV paired.
+  seconds, and a request gives up after 15, so even a claim lost on the way is followed by another within 30 seconds
+  (about 25 at worst). That margin is narrow: a TV whose network loses two claims in a row after approval misses the
+  window, and the phone then says it didn't connect, so a new code is needed. The phone that approved says whether the
+  TV paired.
 - **Back.** Back (`10009`, `461`, Escape or Backspace) while a code is shown returns to the offer and ends that code's
   polling; a late `paired` answer then does nothing (the server keeps that unused session until it expires or is
   signed out). Back on the offer puts the screen away, leaving Jellyfin web's own login page; the next visit to the

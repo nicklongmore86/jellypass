@@ -65,8 +65,8 @@ listed at the top of the release notes.
   app runs went to Jellyfin's username and password page; the pairing screen
   only appeared after a restart. The loader now reloads the page once on
   another household's login page when that household requires sign-in, so the
-  offer appears; it is bounded (never twice in a row, at most 3 in 10 minutes,
-  never without storage). **Needs the Samsung app rebuilt and reinstalled.**
+  offer appears; it is bounded (at most 3 in 10 minutes, never without
+  storage). **Needs the Samsung app rebuilt and reinstalled.**
 
 ## [4.11.0] - 2026-12-27
 

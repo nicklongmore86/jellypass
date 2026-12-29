@@ -371,8 +371,11 @@ How it goes:
    - "Your TV is paired. Choose your profile on the TV." once the TV holds its session;
    - "Your TV didn't connect, so it isn't paired. Show a new code on the TV and enter it here." when it didn't, with
      the code field ready at once (no household password again);
-   - "This couldn't be confirmed. Look at the TV…" when the server has no answer for it (a restart, or a page that asks
-     for too long or loses five answers in a row), never paired or failed. It stops after two minutes of waiting.
+   - "This couldn't be confirmed. Look at the TV…" when the server has no answer for it (a restart, or a browser no
+     longer signed in), never paired or failed. So does a wait that doesn't end: each request is given up after 10
+     seconds (the next follows 3 seconds later), five lost or given up in a row end it, and two minutes after Approve
+     it ends by its own timer, even with a request still out. A phone that slept past those two minutes shows it as
+     soon as the page is shown again.
 3. The TV asks again every 5 seconds: `POST /jellypass/household/v1/pairings/claim` with `{"pairing": "jpp_…"}`.
    Before approval the answer is `{"status": "waiting"}`. After it, once, the answer is
    `{"status": "paired", "deviceSecret": "jpd_…", "device": {label, createdAt, carrier}}`. From then on the TV sends the
@@ -392,14 +395,22 @@ The rules:
   browser signs out afterwards; only the end of the household's access undoes it.
 - An approved code must be claimed within **30 seconds of its approval** (never past its own 10 minutes). After that it
   is ended as an expired one: the TV's next claim gets `410`, and nothing is paired. So a code approved after Back was
-  pressed on the TV, or with the TV off, ends quickly and the page says so.
+  pressed on the TV, or with the TV off, ends quickly and the page says so. The margin is narrow: the TV
+  claims every 5 seconds and gives a request up after 15, so it claims in time unless two claims in a row are lost (see
+  [Pairing on the Samsung app](tv-addon.md#pairing-on-the-samsung-app)).
 - `POST /jellypass/household/v1/pairings/outcome` with `{"code": "…"}` is how the page learns what came of the code it
   approved: `200 {"outcome": "waiting" | "paired" | "failed"}`. It answers only the household's own page (same origin,
   else `403`), and only the one device session that approved that code, on that address; anyone and anything else
   (another browser of the household, another household, another address, no cookie, an unknown or unapproved code, a
   restart) gets the same `404` (`pairing_not_found`) as look and approve. `paired` is set in the same step as the
   claim's session is published, never before; a failed save, the TV leaving before publish, an ending of the
-  household's access, the TV switch turned off, or the 30 seconds passing is `failed`. It decides and changes nothing,
+  household's access, the TV switch turned off, or the 30 seconds passing is `failed`. Once the TV switch is off,
+  pairing is gone from the address, but the approving browser is still signed in (the switch ends no session), so it
+  is still told its outcome: `failed`, or `paired` if the TV paired before. Everyone else then gets that address's
+  ordinary answer for an unknown route (`404`, `not_found`), as on a household without pairing, which is what every
+  household without a kept outcome answers too. Anything that ends household access (turning household sign-in off
+  included) ends the approving browser's session, so it gets that `404` as well and the page says it couldn't confirm.
+  It decides and changes nothing,
   and holds no secret. Outcomes are kept in memory only, for 15 minutes after approval, at most 1000 (the oldest
   forgotten first); a code is not given out again while its outcome is kept.
 - Every code that cannot be approved gets the same `404` (`pairing_not_found`): unknown, expired, already used, another
