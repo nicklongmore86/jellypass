@@ -341,13 +341,14 @@ export const PAIR_SCRIPT = `'use strict';
   var password = $('password');
   var current = '';
   $('here').textContent = here;
-  var call = function (path, body) {
+  var call = function (path, body, signal) {
     return fetch('/jellypass/household/v1/' + path, {
       method: body === undefined ? 'GET' : 'POST',
       credentials: 'same-origin',
       cache: 'no-store',
       headers: body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body)
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: signal
     });
   };
   var show = function (state, message) {
@@ -356,23 +357,32 @@ export const PAIR_SCRIPT = `'use strict';
     status.textContent = message || '';
   };
   // After Approve: what came of the code, asked every POLL_MS, one request at a time, and at once when the page is shown
-  // again (a phone that slept). Waiting goes on while the server says so, for at most WAIT_MOST_MS; anything the server
-  // can't answer for (no such outcome, signed out, a restart) is "couldn't confirm", as are repeated failures to reach it.
+  // again (a phone that slept). A request not answered within ASK_TIMEOUT_MS counts as a failure and is no longer waited
+  // for (its late answer is dropped); MOST_FAILURES in a row, or WAIT_MOST_MS after Approve, is "couldn't confirm", by a
+  // deadline timer of its own (checked again before every request and when the page is shown, as a sleeping phone
+  // delays timers). Anything the server can't answer for (no such outcome, signed out, a restart) is "couldn't confirm".
   var POLL_MS = 3000;
+  var ASK_TIMEOUT_MS = 10000;
   var WAIT_MOST_MS = 120000;
   var MOST_FAILURES = 5;
   var watching = null;
   var stopWatching = function () {
-    if (watching) clearTimeout(watching.timer);
+    var run = watching;
     watching = null;
+    if (!run) return;
+    clearTimeout(run.timer);
+    clearTimeout(run.limit);
+    clearTimeout(run.deadline);
+    if (run.abort) run.abort();
   };
   var watch = function (code) {
     stopWatching();
-    var run = { timer: 0, started: Date.now(), failures: 0, asking: false };
+    var run = { timer: 0, limit: 0, deadline: 0, started: Date.now(), failures: 0, request: null, abort: null };
     watching = run;
+    run.late = function () { return Date.now() - run.started >= WAIT_MOST_MS; };
     var next = function () {
       if (watching !== run) return;
-      if (Date.now() - run.started >= WAIT_MOST_MS) return finish('unknown');
+      if (run.late()) return finish('unknown');
       run.timer = setTimeout(run.ask, POLL_MS);
     };
     var failure = function () {
@@ -380,25 +390,42 @@ export const PAIR_SCRIPT = `'use strict';
       if (run.failures >= MOST_FAILURES) return finish('unknown');
       next();
     };
+    // Whether this request is the one asked now, still before its time limit; if so it is over.
+    var settled = function (request) {
+      if (watching !== run || run.request !== request) return false;
+      clearTimeout(run.limit);
+      run.request = null;
+      run.abort = null;
+      return true;
+    };
     run.ask = function () {
-      if (watching !== run || run.asking) return;
+      if (watching !== run || run.request) return;
+      if (run.late()) return finish('unknown');
       clearTimeout(run.timer);
-      run.asking = true;
-      call('pairings/outcome', { code: code }).then(function (response) {
+      var request = {};
+      var controller = typeof AbortController === 'function' ? new AbortController() : null;
+      run.request = request;
+      run.abort = controller ? function () { try { controller.abort(); } catch (error) { /* already over */ } } : null;
+      run.limit = setTimeout(function () {
+        var abort = run.abort;
+        if (!settled(request)) return;
+        if (abort) abort();
+        failure();
+      }, ASK_TIMEOUT_MS);
+      call('pairings/outcome', { code: code }, controller ? controller.signal : undefined).then(function (response) {
         return response.json().catch(function () { return {}; }).then(function (body) {
-          run.asking = false;
-          if (watching !== run) return;
+          if (!settled(request)) return;
           var outcome = response.ok && body ? body.outcome : undefined;
           if (outcome === 'paired' || outcome === 'failed') return finish(outcome);
           if (outcome === 'waiting') { run.failures = 0; return next(); }
           if (response.status === 404 || response.status === 401 || response.status === 403) return finish('unknown');
           failure();
         });
-      }, function () {
-        run.asking = false;
-        if (watching === run) failure();
+      }).catch(function () {
+        if (settled(request)) failure();
       });
     };
+    run.deadline = setTimeout(function () { if (watching === run) finish('unknown'); }, WAIT_MOST_MS);
     run.timer = setTimeout(run.ask, POLL_MS);
   };
   var finish = function (outcome) {
@@ -414,7 +441,12 @@ export const PAIR_SCRIPT = `'use strict';
       $('unknown-title').focus();
     }
   };
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && watching) watching.ask(); });
+  // Shown again (a phone that woke): past the deadline that is "couldn't confirm" at once, else ask now.
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden || !watching) return;
+    if (watching.late()) finish('unknown');
+    else watching.ask();
+  });
   window.addEventListener('pagehide', function () { stopWatching(); });
   var unavailable = function (later) {
     $('unavailable-text').textContent = later ? 'Pairing a TV is not available on this address right now. Try again shortly.' : 'Pairing a TV is not available on this address.';

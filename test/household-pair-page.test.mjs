@@ -57,7 +57,7 @@ const flush = async () => {
  * The approval page at `hash`, its script run once. Every fetch waits until the test answers it (`reply`), and timers
  * run only when the clock is moved (`advance`).
  */
-async function openPage({ hash = '' } = {}) {
+async function openPage({ hash = '', abortable = true } = {}) {
   const { document, window } = parseHTML(PAIR_PAGE);
   let now = 0;
   let nextId = 1;
@@ -75,6 +75,7 @@ async function openPage({ hash = '' } = {}) {
     clearTimeout: (id) => { timers.delete(id); },
     // The real Date (the page shows when a code was made), with the fake clock's now.
     Date: Object.assign(class extends Date {}, { now: () => now }),
+    ...(abortable ? { AbortController } : {}),
   });
   vm.runInContext(PAIR_SCRIPT, context);
   const $ = (id) => document.getElementById(id);
@@ -85,6 +86,7 @@ async function openPage({ hash = '' } = {}) {
     shown: () => ['unlock', 'enter', 'confirm', 'waiting', 'done', 'unknown', 'unavailable'].filter((id) => !$(id).hidden).join(','),
     focusedId: () => document.activeElement?.id ?? '',
     open: () => calls.filter((call) => !call.answered),
+    asked: () => calls.filter((call) => call.url.endsWith('/pairings/outcome')),
     /** Answers the one open call, which must be to `path`. */
     async reply(path, status, json, headers) {
       const open = p.open();
@@ -102,6 +104,8 @@ async function openPage({ hash = '' } = {}) {
       open[0].reject(new TypeError('Failed to fetch'));
       await flush();
     },
+    /** Time passing with no timer run (a phone asleep). */
+    sleep(ms) { now += ms; },
     async advance(ms) {
       const until = now + ms;
       for (let runs = 0; ; runs += 1) {
@@ -173,8 +177,8 @@ async function atCodeField(options) {
 }
 
 /** A page that has just approved BCDF-GHJK: waiting for the TV. */
-async function approvedPage() {
-  const p = await openPage({ hash: '#BCDF-GHJK' });
+async function approvedPage(options) {
+  const p = await openPage({ hash: '#BCDF-GHJK', ...options });
   await p.reply('status', 200, UNLOCKED);
   await p.reply('pairings/look', 200, LOOKED);
   assert.equal(p.shown(), 'confirm');
@@ -196,8 +200,8 @@ describe('TV pairing\'s approval page: after Approve', () => {
     await p.advance(1);
     const asked = p.open();
     assert.deepEqual([asked.length, asked[0].url, JSON.stringify(asked[0].body), asked[0].init.method, asked[0].init.credentials], [1, '/jellypass/household/v1/pairings/outcome', '{"code":"BCDFGHJK"}', 'POST', 'same-origin']);
-    await p.advance(30_000);
-    assert.equal(p.open().length, 1, 'never a second request while one is open');
+    await p.advance(9_999);
+    assert.equal(p.open().length, 1, 'never a second request while one is open (within its 10 s)');
     await p.reply('pairings/outcome', 200, { outcome: 'waiting' });
     assert.equal(p.shown(), 'waiting');
     await p.advance(3000);
@@ -295,6 +299,79 @@ describe('TV pairing\'s approval page: after Approve', () => {
     p.windowEvent('pagehide');
     await p.advance(60_000);
     assert.deepEqual([p.open().length, p.timers.size], [0, 0], 'closed: nothing more');
+  });
+
+  it('gives up on a request not answered within 10 s, asks again, and drops the late answer', async () => {
+    for (const abortable of [true, false]) {
+      const p = await approvedPage({ abortable });
+      await p.advance(3000);
+      const first = p.open()[0];
+      await p.advance(9999);
+      assert.equal(p.open().length, 1, `${abortable}: still waiting for it`);
+      await p.advance(1);
+      if (abortable) assert.equal(first.init.signal.aborted, true, 'aborted');
+      else assert.equal(first.init.signal, undefined, 'no AbortController: just dropped');
+      first.answered = true;
+      assert.equal(p.asked().length, 1, 'the next one 3 s later');
+      await p.advance(3000);
+      assert.equal(p.asked().length, 2);
+      first.resolve(answer(200, { outcome: 'paired' }));
+      await flush();
+      assert.equal(p.shown(), 'waiting', 'the given-up request\'s answer is dropped');
+      await p.reply('pairings/outcome', 200, { outcome: 'failed' });
+      assert.equal(p.shown(), 'enter');
+    }
+  });
+
+  it('could not confirm when no request is ever answered: five given up in a row', async () => {
+    const p = await approvedPage();
+    for (let i = 0; i < 4; i += 1) await p.advance(13_000);
+    assert.equal(p.shown(), 'waiting');
+    await p.advance(13_000);
+    assert.equal(p.shown(), 'unknown');
+    assert.deepEqual([p.timers.size, p.asked().length], [0, 5]);
+    assert.ok(p.asked().every((call) => call.init.signal.aborted), 'every one aborted');
+  });
+
+  it('the two-minute deadline ends the wait by itself, also with a request still out', async () => {
+    const p = await approvedPage();
+    for (let waited = 3000; waited < 117_000; waited += 3000) {
+      await p.advance(3000);
+      await p.reply('pairings/outcome', 200, { outcome: 'waiting' });
+    }
+    await p.advance(3000);
+    assert.equal(p.open().length, 1, 'one asked at 117 s, not answered');
+    await p.advance(2999);
+    assert.equal(p.shown(), 'waiting');
+    await p.advance(1);
+    assert.equal(p.shown(), 'unknown', 'at 120 s, its own 10 s not yet over');
+    assert.equal(p.open()[0].init.signal.aborted, true);
+    assert.equal(p.timers.size, 0);
+    await p.reply('pairings/outcome', 200, { outcome: 'paired' });
+    assert.equal(p.shown(), 'unknown', 'its late answer is dropped');
+  });
+
+  it('a phone that slept past the deadline: could not confirm as soon as it is shown again, with no request', async () => {
+    const p = await approvedPage();
+    await p.advance(3000);
+    await p.reply('pairings/outcome', 200, { outcome: 'waiting' });
+    p.document.hidden = true;
+    p.event(p.document, 'visibilitychange');
+    p.sleep(5 * 60_000);
+    p.document.hidden = false;
+    p.event(p.document, 'visibilitychange');
+    await flush();
+    assert.deepEqual([p.shown(), p.asked().length, p.timers.size], ['unknown', 1, 0]);
+    // Woken before the deadline: it asks at once.
+    const q = await approvedPage();
+    await q.advance(3000);
+    await q.reply('pairings/outcome', 200, { outcome: 'waiting' });
+    q.sleep(60_000);
+    q.event(q.document, 'visibilitychange');
+    await flush();
+    assert.equal(q.open().length, 1);
+    await q.reply('pairings/outcome', 200, { outcome: 'paired' });
+    assert.equal(q.shown(), 'done');
   });
 
   it('drops a late outcome once the person has moved on', async () => {
