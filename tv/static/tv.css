@@ -1027,3 +1027,43 @@ html.jellypass-tv-hosting #fallbackPage[data-role="page"].page:not(.hide) > :not
   margin: 1em 0 0 0;
   font-size: 1.3em;
 }
+/*
+ * The code with its QR code: the QR code on the left (its size, in whole screen pixels per module, set by the screen;
+ * white with its quiet zone, so it reads on the dark page), the code and the address on the right. Flex with margins,
+ * for Chromium 63. A long address is drawn smaller so the longest still fits.
+ */
+.jellypass-tv-pairing-with-qr .jellypass-tv-pairing-box {
+  box-sizing: border-box;
+  max-width: 94vw;
+}
+.jellypass-tv-pairing-columns {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.jellypass-tv-pairing-qr {
+  flex: 0 0 auto;
+  margin: 0 2.5em 0 0;
+  text-align: center;
+}
+.jellypass-tv-pairing-qr-image {
+  display: block;
+}
+.jellypass-tv-pairing-qr-caption {
+  margin: 0.6em 0 0 0;
+  font-size: 1.2em;
+}
+.jellypass-tv-pairing-details {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.jellypass-tv-pairing-with-qr .jellypass-tv-pairing-details {
+  text-align: left;
+}
+.jellypass-tv-pairing-with-qr .jellypass-tv-pairing-code {
+  font-size: 3.6em;
+}
+.jellypass-tv-pairing-address-long {
+  font-size: 1.1em;
+  word-break: break-all;
+}
