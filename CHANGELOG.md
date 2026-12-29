@@ -44,9 +44,29 @@ listed at the top of the release notes.
   Samsung app's preflights for Jellyfin's profile list and sign-in on those
   households only. **The Samsung app must be rebuilt and reinstalled** for this
   (its loader now loads the add-on on the login page, before anyone signs in);
-  updating the server alone shows no code. Not yet proven on a real TV. LG TVs
-  cannot pair. See
+  updating the server alone shows no code. Pairing was shown to start on a
+  real 2020 set. LG TVs cannot pair. See
   [Pairing on the Samsung app](docs/tv-addon.md#pairing-on-the-samsung-app).
+- TV pairing: a QR code beside the code on the TV opens the approval
+  page with the code filled in (the code after `#` only; made on the TV, no
+  outside service). Server update only.
+- TV pairing: after Approve, the phone says "Waiting for your TV…" and then
+  what really happened: the TV paired; it didn't connect (with the code field
+  ready for a new code, no password again); or it couldn't be confirmed. The
+  TV must now claim an approved code within 30 seconds, or the code ends. The
+  new `POST /jellypass/household/v1/pairings/outcome` answers only the browser
+  that approved the code. Server update only.
+- TV pairing: the approval page's code field shows `XXXX-XXXX` while empty and
+  adds the hyphen and capitals as the code is typed. Server update only.
+
+### Fixed
+
+- TV pairing: adding a second household of the same JellyPass while the Samsung
+  app runs went to Jellyfin's username and password page; the pairing screen
+  only appeared after a restart. The loader now reloads the page once on
+  another household's login page when that household requires sign-in, so the
+  offer appears; it is bounded (never twice in a row, at most 3 in 10 minutes,
+  never without storage). **Needs the Samsung app rebuilt and reinstalled.**
 
 ## [4.11.0] - 2026-12-27
 

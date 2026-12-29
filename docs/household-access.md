@@ -339,8 +339,8 @@ Known limits of this step:
 
 A TV cannot easily type the household password, so a household that requires household sign-in can pair a TV with a
 short code instead. The Samsung TV app shows the code (see
-[Pairing on the Samsung app](tv-addon.md#pairing-on-the-samsung-app)); that screen is tested in a headless browser
-only, and is not yet proven on a real TV. LG TVs cannot pair: their add-on runs in Jellyfin web on the household's own
+[Pairing on the Samsung app](tv-addon.md#pairing-on-the-samsung-app)); pairing was shown to start on a real 2020 set,
+and the rest is tested in a headless browser only. LG TVs cannot pair: their add-on runs in Jellyfin web on the household's own
 address, which has no place to show a code before sign-in, so the screen is never drawn there. This section describes
 the server side.
 
@@ -355,11 +355,24 @@ How it goes:
    `{pairing, code, address, expiresIn: 600, interval: 5}`. `code` is eight letters, shown `XXXX-XXXX`, from
    `BCDFGHJKLMNPQRSTVWXZ` (no vowels, no digits). `address` is the exact address the TV used. `pairing` is the TV's own
    handle (`jpp_` and 43 characters): it goes only in request bodies, and the TV never shows it.
-2. Someone in the household opens `<address>/jellypass/household/pair` on a phone or computer. A link may carry the code
+2. Someone in the household opens `<address>/jellypass/household/pair` on a phone or computer, or scans the QR code
+   on the TV, which holds that link with the code. A link may carry the code
    after `#`, as in `/jellypass/household/pair#BCDF-GHJK`; that part of a link is never sent to the server. A browser
    that is not signed in to the household enters the household password on that page first, and the code stays on the
    page. The page shows the code and which TV asked (its label and when), and pairs only when **Approve this TV** is
    pressed, also when the code came from a link. It says: approve only a code you can see on your own TV right now.
+   The code field is one text field that shows `XXXX-XXXX` while empty, turns letters into capitals, adds the hyphen as
+   the fourth letter is typed, ignores typed hyphens and spaces and anything past eight letters, deletes the letter
+   beside the hyphen with it, and keeps the caret where it was. It turns off autocorrect and spellcheck, asks for
+   capitals and a text keyboard, and waits while a keyboard composes. Without its script the form still sends what was
+   typed, which the server reads in any case, with or without the hyphen.
+4. After **Approve this TV** the page says "Waiting for your TV…", not that it worked, and asks what came of that code
+   every 3 seconds, one request at a time (at once when the phone wakes, and never once the page is closed):
+   - "Your TV is paired. Choose your profile on the TV." once the TV holds its session;
+   - "Your TV didn't connect, so it isn't paired. Show a new code on the TV and enter it here." when it didn't, with
+     the code field ready at once (no household password again);
+   - "This couldn't be confirmed. Look at the TV…" when the server has no answer for it (a restart, or a page that asks
+     for too long or loses five answers in a row), never paired or failed. It stops after two minutes of waiting.
 3. The TV asks again every 5 seconds: `POST /jellypass/household/v1/pairings/claim` with `{"pairing": "jpp_…"}`.
    Before approval the answer is `{"status": "waiting"}`. After it, once, the answer is
    `{"status": "paired", "deviceSecret": "jpd_…", "device": {label, createdAt, carrier}}`. From then on the TV sends the
@@ -377,6 +390,18 @@ The rules:
   the decision, made with nothing awaited between reading the request and approving: the browser's device session must
   be live, and the code still waiting on this address. The first approval wins. It stays approved if the approving
   browser signs out afterwards; only the end of the household's access undoes it.
+- An approved code must be claimed within **30 seconds of its approval** (never past its own 10 minutes). After that it
+  is ended as an expired one: the TV's next claim gets `410`, and nothing is paired. So a code approved after Back was
+  pressed on the TV, or with the TV off, ends quickly and the page says so.
+- `POST /jellypass/household/v1/pairings/outcome` with `{"code": "…"}` is how the page learns what came of the code it
+  approved: `200 {"outcome": "waiting" | "paired" | "failed"}`. It answers only the household's own page (same origin,
+  else `403`), and only the one device session that approved that code, on that address; anyone and anything else
+  (another browser of the household, another household, another address, no cookie, an unknown or unapproved code, a
+  restart) gets the same `404` (`pairing_not_found`) as look and approve. `paired` is set in the same step as the
+  claim's session is published, never before; a failed save, the TV leaving before publish, an ending of the
+  household's access, the TV switch turned off, or the 30 seconds passing is `failed`. It decides and changes nothing,
+  and holds no secret. Outcomes are kept in memory only, for 15 minutes after approval, at most 1000 (the oldest
+  forgotten first); a code is not given out again while its outcome is kept.
 - Every code that cannot be approved gets the same `404` (`pairing_not_found`): unknown, expired, already used, another
   household's, or made on another address of this household. The page then tells the person which address it is on, so
   someone on the wrong address knows to open the address the TV shows.
@@ -404,7 +429,7 @@ The rules:
   available the status also says `pairing: true`, or `pairing: false` while the household waits for its startup write.
 - A pairing handle never goes in a URL: a request or WebSocket upgrade whose target holds one is refused (`400`), as
   for a device secret, on every household address whatever its switches.
-- Neither handles nor codes are logged. A handle is kept only as a SHA-256 hash.
+- Neither handles nor codes are logged, the outcome route included. A handle is kept only as a SHA-256 hash.
 
 Limits, separate from the unlock limits and with the same client network (an IPv4 address or an IPv6 /56, after the
 `TRUSTED_PROXIES` handling): a network makes at most 10 codes in 5 minutes and holds at most 5 live ones. A household

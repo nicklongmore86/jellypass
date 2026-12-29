@@ -973,13 +973,30 @@ web's page for anyone anyway). Only at that exact path; another spelling or meth
   Jellyfin web stays as it is.
 - **Fails safe.** Anything else (a `404` where the add-on is off, no network, a timeout, a body it can't read, another
   name, a script that can't be read or doesn't run) leaves no tag, and Jellyfin web runs as the stock app. It asks that host again
-  after 30 seconds, then 60, 120…, at most every 30 minutes; a different host is asked at once. Once the add-on's
-  script has loaded it stops. It logs, stores
-  and shows nothing. Switching to another server after the add-on has loaded leaves the add-on idle (it is the first
-  host's); restarting the app loads the new host's.
+  after 30 seconds, then 60, 120…, at most every 30 minutes; a different host is asked at once. It logs and shows
+  nothing.
+- **Another household's login page.** The add-on loads once per start and stays bound to its host. Households of the
+  same JellyPass share one Jellyfin, so the app keeps one server entry for them (same server id, new address): adding a
+  second household's address while the app runs used to bring up Jellyfin's username and password page, and the pairing
+  screen only after a restart. So once the add-on has loaded, the loader keeps reading the server once a second, and
+  acts only on **the login page** (`#/login?serverid=…`) **of another listed household**, by the address of that page's
+  server in the app's list (the same rules as above: HTTPS, default port, no user name, a listed host). It then reads
+  that household's `GET /jellypass/household/v1/status` once per visit (no cookie, no secret, no referrer, no redirect,
+  ten seconds at most). Only `required: true`, with the app still on that same login page, reloads the page
+  (`location.reload()`, which keeps the route, so the app comes back to that server's login page and loads that
+  household's add-on, which draws the offer). Anything else (not required, no network, unreadable, the page left
+  meanwhile, any other page, playback, the same household, an unlisted host) changes nothing; restarting the app still
+  loads the new host's. Before reloading it stores one note in `localStorage` (`jellypass-loader-reload`:
+  `{to, count, since}`, the household origin and a count, no secret) and reloads only if storage accepts it and reads it
+  back. So it never reloads twice in a row for the same household, at most 3 times in 10 minutes, and not at all if
+  storage refuses (a malformed note is removed). Nothing of one household is used for another: the new add-on starts with
+  that household's own stored secret, if any.
 - **Tests** (`test/tv-samsung.test.mjs`): the built loader parses as ES2017, uses no API Chromium 63 lacks and no
-  console, HTML parsing or token, and no storage but one read of the server list; it loads the add-on on the login
-  page from that page's server, not another; it is run with a fake clock and page for each host case, each failure, a
+  console, HTML parsing or token, and no storage but one read of the server list and its one note; it loads the add-on
+  on the login page from that page's server, not another; it reloads once for another household's login page that
+  requires sign-in, and never for one that doesn't or can't be read, for its own household, an unlisted host, another
+  page, an answer that comes after the page was left, rapid switching, more than 3 in 10 minutes or twice in a row, a
+  clock moved back, refused or broken storage, or a malformed note; it is run with a fake clock and page for each host case, each failure, a
   script that is gone (a deploy race) or doesn't run, a page that allows no inline script, the backoff and a server change; and against the gateway with a browser-like `fetch` that refuses an answer without the
   right `Access-Control-Allow-Origin`.
 
@@ -987,7 +1004,8 @@ web's page for anyone anyway). Only at that exact path; another spelling or meth
 
 On a household that requires household sign-in (see `docs/household-access.md`, "Pairing a TV"), the Samsung app
 shows a code on Jellyfin web's login page; after someone approves it on a phone, the app lists the household's profiles
-and signs in as usual. **Not yet proven on a real TV**: it is tested in a headless Chromium only (below). LG TVs cannot
+and signs in as usual. Pairing was shown to start on a real 2020 set (Tizen 5.5); everything else here is tested in a
+headless Chromium only (below). LG TVs cannot
 pair: there the add-on runs in Jellyfin web on the household's own `https://` address, and the screen is only ever drawn
 in the Samsung app (a `file:` page with an `https://` household host). A household with household sign-in off, or
 pairing not available, sees nothing new.
@@ -1003,6 +1021,20 @@ pairing not available, sees nothing new.
   trying…". On `paired` the secret is kept and Jellyfin web's login view is opened again (the login address with
   `jellypass=1` added or removed), so it asks for the profiles once more. Every wait is at least a second, whatever an
   answer says.
+- **The QR code.** Beside the code, a QR code holds the approval page's link with the code after `#`
+  (`<address>/jellypass/household/pair#XXXX-XXXX`), so a phone camera opens it with the code filled in. As in the
+  address shown, the code is never in a path or query, and the TV's handle and secret are never in it. It is made on the
+  TV by `tv/src/qr.ts` (ISO/IEC 18004 byte mode, error correction level M, the smallest version that fits, all eight
+  masks scored; a few KB, no dependency and no outside service), and drawn as an inline SVG through DOM calls: dark on
+  white, the full 4-module quiet zone, every module a whole number of screen pixels, about half the screen's height at
+  most. The longest household address fits (version 13 at most), at 720p and 1080p. It has a text alternative (the
+  address and the code) and the caption "Scan with a phone camera"; the address and code stay as text beside it. If it
+  can't be drawn (no SVG, or a screen too small for 2 pixels a module), only the text is shown. It goes with its code:
+  Back, a new code, expiry, an ended code and a server change remove it, and it never shows an older code.
+- **After approval.** The TV must claim an approved code within 30 seconds, or the server ends it (see
+  `docs/household-access.md`, "Pairing a TV"). Its rhythm fits: a claim every 5 seconds, a `429` waits at most a few
+  seconds, and a request gives up after 15, so even a claim lost on the way is followed by another well within 30
+  seconds (about 25 at worst). The phone that approved says whether the TV paired.
 - **Back.** Back (`10009`, `461`, Escape or Backspace) while a code is shown returns to the offer and ends that code's
   polling; a late `paired` answer then does nothing (the server keeps that unused session until it expires or is
   signed out). Back on the offer puts the screen away, leaving Jellyfin web's own login page; the next visit to the
@@ -1041,12 +1073,17 @@ pairing not available, sees nothing new.
   session's 90 days are renewed by the TV's ordinary Jellyfin calls, as on any device.
 - **Tests.** `test/tv-pairing.test.mjs` (the owner with a fake clock and network: waiting, approval, expiry, `429`,
   lost network, Back, server change, late answers, storage failure, restart, deletion only on the definite answer,
-  never another origin, the once-a-minute read while signed in and its restart; the fetch wrapper; the screen's keys and focus; the login page's server), and
+  never another origin, the once-a-minute read while signed in and its restart; the fetch wrapper; the screen's keys and focus; the login page's server;
+  the QR encoder decoded by an independent decoder (`jsqr`, a dev dependency) for every version and mask, and the QR
+  code's link, quiet zone, whole-pixel sizes at 720p and 1080p, the longest address, text only, and its removal), and
   `test/tv-pairing-gateway.test.mjs` (the preflights, the readable answers, unchanged households).
   `scripts/samsung-pairing-check.mjs` runs the app's real page from a `file://` origin in a headless Chromium (with a
   Tizen 5.5 User-Agent and stubs for Tizen's APIs) against a disposable JellyPass and a throwaway Jellyfin: pair,
   profile list, sign in, restart, switch profile, admin sign-out while Home is open (the login page and a new code
-  without a restart), Back during a poll, a household with sign-in off, and
+  without a restart), Back during a poll, Back and then approval on the phone (the phone says the TV didn't connect,
+  and a new code typed on the same page pairs), the QR code read from screenshots at 720p and 1080p and opened on the
+  phone, the layout with the longest address, a second household added while signed in to the first and at its login
+  page (the offer after one reload), a household with sign-in off, and
   a browser on the household's address (no screen). It cannot show the real engines (Chromium 63 and 69), the real
   remote's key delivery and focus ring, the origin a set really sends, storage across a real power cycle, playback, or
   readability on a TV.
