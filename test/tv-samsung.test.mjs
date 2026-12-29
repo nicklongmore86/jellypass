@@ -247,7 +247,7 @@ const loaderScript = async () => (built ??= await buildLoader({ hosts: HOSTS }))
  * the page runs a script put in its head that has text and no `src`, once and at once, unless `csp` forbids inline ones;
  * what ran is in `ran`. A script with a `src` would be asked for again, which nothing here answers.
  */
-async function runLoader({ answer = () => jsonResponse({ script: NAME }), download = (url) => scriptResponse(url), csp = false, page = '<!DOCTYPE html><html><head></head><body></body></html>' } = {}) {
+async function runLoader({ answer = () => jsonResponse({ script: NAME }), download = (url) => scriptResponse(url), csp = false, page = '<!DOCTYPE html><html><head></head><body></body></html>', storage, hash, wall = () => 0 } = {}) {
   const { document, Event } = parseHTML(page);
   let now = 0;
   let timers = [];
@@ -265,13 +265,19 @@ async function runLoader({ answer = () => jsonResponse({ script: NAME }), downlo
     },
     ran,
     fetch: (url, init) => {
-      const script = !url.endsWith(MANIFEST);
+      const script = !url.endsWith(MANIFEST) && !url.endsWith(STATUS);
       (script ? downloads : calls).push({ url, init: JSON.parse(JSON.stringify(init)) });
       // As fetch does, a promise; a throw is passed on as it is, for the loader to survive one.
       return Promise.resolve((script ? download : answer)(url, init));
     },
   });
   context.window = context;
+  // `storage`: the page's localStorage (shared by the pages of one test, as a reload keeps it); `hash`: its route, with
+  // `location.reload()` counted in `reloads`; `wall`: Date.now().
+  const reloads = [];
+  if (storage !== undefined) context.localStorage = storage;
+  if (hash !== undefined) context.location = { hash, reload: () => reloads.push(context.location.hash) };
+  context.Date = { now: () => wall() };
   let current = null;
   Object.defineProperty(document, 'currentScript', { get: () => current });
   const append = document.head.appendChild;
@@ -295,6 +301,7 @@ async function runLoader({ answer = () => jsonResponse({ script: NAME }), downlo
   const box = {
     document,
     Event,
+    reloads,
     calls,
     downloads,
     ran,
@@ -338,14 +345,19 @@ describe('Samsung app: the loader as built', () => {
     for (const api of [/\breplaceChildren\b/, /\bAbortController\b/, /\bqueueMicrotask\b/, /\bstructuredClone\b/, /\bglobalThis\b/, /\.finally\(/, /\.at\(/, /\bfromEntries\b/, /\.flat\(/, /\.replaceAll\(/]) {
       assert.ok(!api.test(source), `the loader uses ${api}`);
     }
-    for (const banned of [/\bconsole\./, /\b(?:sessionStorage|indexedDB|document\.cookie)\b/, /\b(?:setItem|removeItem)\b|\.clear\(/, /\binnerHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b/, /\beval\(|\bnew Function\b/, /accessToken|Authorization/]) {
+    for (const banned of [/\bconsole\./, /\b(?:sessionStorage|indexedDB|document\.cookie)\b/, /\.clear\(/, /\binnerHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b/, /\beval\(|\bnew Function\b/, /accessToken|Authorization/]) {
       assert.ok(!banned.test(source), `the loader uses ${banned}`);
     }
-    // Storage is only read, and only for jellyfin-apiclient's server list (the login page's server, before a sign-in).
-    const reads = source.match(/localStorage\.getItem\([^)]*\)/g) ?? [];
-    assert.deepEqual(reads.length, 1, 'one storage read');
+    // Storage: jellyfin-apiclient's server list is only read (the login page's server, before a sign-in); the one thing
+    // written, read back and removed is the loader's own note of its reloads.
+    assert.deepEqual(source.match(/\b[\w.]+\.(?:getItem|setItem|removeItem)\(\w+/g), [
+      'scope.localStorage.getItem(CREDENTIALS_KEY', 'storage.getItem(RELOAD_KEY', 'storage.removeItem(RELOAD_KEY', 'storage.setItem(RELOAD_KEY', 'storage.getItem(RELOAD_KEY',
+    ]);
     assert.ok(source.includes('"jellyfin_credentials"'), 'of the server list');
-    assert.equal((source.match(/\blocalStorage\b/g) ?? []).length, (source.match(/\blocalStorage\b(?=\s*[?.])/g) ?? []).length, 'storage only checked and read');
+    assert.ok(source.includes('"jellypass-loader-reload"'), 'the note\'s key');
+    assert.equal((source.match(/\blocalStorage\b/g) ?? []).length, (source.match(/\blocalStorage\b(?=\s*[?.;])/g) ?? []).length, 'storage only checked, read, or taken for the note');
+    // The page is only ever loaded again as it is (its route kept), never sent anywhere else.
+    assert.deepEqual(source.match(/\blocation\.(?:reload|replace|assign|href)\b/g), ['location.reload', 'location.reload']);
     assert.ok(source.includes(JSON.stringify(HOSTS[0])), 'the hosts are written in');
   });
 
@@ -362,8 +374,8 @@ describe('Samsung app: the loader as built', () => {
     assert.equal(script.hasAttribute('data-jellypass-tv'), true, 'the add-on finds its own script by its marker');
     assert.equal(box.ran.length, 1);
     await box.advance(60 * 60000);
-    assert.equal(box.calls.length, 1, 'loaded once, and then it stops looking');
-    assert.equal(box.pending(), 0);
+    assert.equal(box.calls.length, 1, 'loaded once, and then it asks for nothing (it only looks, for another household\'s login page)');
+    assert.equal(box.pending(), 1, 'one look a second, never more');
     // Started again on the same page, it does nothing.
     await box.run();
     await box.advance(5000);
@@ -487,7 +499,7 @@ describe('Samsung app: the loader as built', () => {
     }
     assert.deepEqual(box.scripts(), [`https://${HOST_A}/jellypass/tv/${names[3]}`], 'with the name the manifest gives now');
     await box.advance(60 * 60000);
-    assert.deepEqual([box.calls.length, box.ran.length, box.pending()], [4, 1, 0], 'it ran: it stops');
+    assert.deepEqual([box.calls.length, box.ran.length, box.pending()], [4, 1, 1], 'it ran: it asks for nothing more');
   });
 
   it('leaves Jellyfin web as it is where the page lets no inline script run', async () => {
@@ -619,6 +631,272 @@ describe('Samsung app: the loader as built', () => {
     box.server(`https://${HOST_B}`);
     await box.advance(1000);
     assert.deepEqual([box.calls.length, box.scripts().length], [1, 0]);
+  });
+});
+
+const STATUS = '/jellypass/household/v1/status';
+const REQUIRED = { required: true, available: true, unlocked: false, device: null, pairing: true };
+const STATUS_INIT = { method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', headers: { Accept: 'application/json' } };
+const HOST_C = 'exact.example.org';
+const LOGIN = '#/login?serverid=srv1';
+
+/**
+ * A page's localStorage: jellyfin-apiclient's server list, one server whose address the test sets (as when another
+ * household of the same JellyPass, so the same Jellyfin and the same server id, is added), and what the loader writes.
+ * `refuse`: 'all' (every call throws), 'write' (writes throw), 'ignore' (writes do nothing), 'note' (reading the
+ * loader's note throws), 'list' (reading the server list throws), 'no-write' (no setItem at all).
+ */
+function pageStorage(refuse) {
+  const items = new Map();
+  const storage = {
+    items,
+    address: `https://${HOST_A}`,
+    getItem(key) {
+      if (refuse === 'all') throw new Error('refused');
+      if (key === 'jellyfin_credentials') {
+        if (refuse === 'list') throw new Error('refused');
+        return typeof storage.address === 'string' ? JSON.stringify({ Servers: [{ Id: 'srv1', ManualAddress: storage.address, LastConnectionMode: 2 }] }) : storage.address;
+      }
+      if (refuse === 'note') throw new Error('refused');
+      return items.has(key) ? items.get(key) : null;
+    },
+    setItem(key, value) {
+      if (refuse === 'all' || refuse === 'write') throw new Error('refused');
+      if (refuse !== 'ignore') items.set(key, value);
+    },
+    removeItem(key) {
+      if (refuse === 'all' || refuse === 'write') throw new Error('refused');
+      items.delete(key);
+    },
+    note: () => (items.has('jellypass-loader-reload') ? JSON.parse(items.get('jellypass-loader-reload')) : null),
+  };
+  if (refuse === 'no-write') delete storage.setItem;
+  return storage;
+}
+
+/**
+ * A page whose add-on was loaded for HOST_A (Jellyfin web signed in to it, at Home), with `statuses[host]()` answering
+ * each household's status (404 for any other). `toLogin(host)` adds that household (the server list's address changes)
+ * and shows its login page.
+ */
+async function loadedForA({ storage = pageStorage(), statuses = { [HOST_B]: () => jsonResponse(REQUIRED), [HOST_C]: () => jsonResponse(REQUIRED) }, wall, page, loadA = true } = {}) {
+  const box = await runLoader({
+    storage, page, wall, hash: '#/home',
+    answer: (url) => {
+      const target = new URL(url);
+      if (target.pathname === MANIFEST) return jsonResponse({ script: NAME });
+      const status = statuses[target.host];
+      return status ? status() : jsonResponse({ error: 'not_found' }, 404);
+    },
+  });
+  if (loadA) {
+    box.server(`https://${HOST_A}`);
+    await box.advance(1000);
+    assert.deepEqual(box.scripts().map((src) => new URL(src).host), [HOST_A]);
+  }
+  const w = {
+    box, storage,
+    statusCalls: () => box.calls.filter((call) => call.url.endsWith(STATUS)),
+    async toLogin(host, address = `https://${host}`) {
+      storage.address = address;
+      box.context.location.hash = LOGIN;
+      await box.advance(1000);
+    },
+    async to(hash) {
+      box.context.location.hash = hash;
+      await box.advance(1000);
+    },
+  };
+  return w;
+}
+
+describe('Samsung app: the loader on another household\'s login page', () => {
+  it('reloads the page once, keeping its route, for a listed household that requires household sign-in, reading only its status', async () => {
+    const w = await loadedForA();
+    await w.toLogin(HOST_B);
+    assert.deepEqual(w.statusCalls(), [{ url: `https://${HOST_B}${STATUS}`, init: STATUS_INIT }], 'no cookie, no secret, no redirect');
+    assert.deepEqual(w.box.reloads, [LOGIN], 'location.reload(), so the same login page comes back');
+    assert.deepEqual(w.storage.note(), { to: `https://${HOST_B}`, count: 1, since: 0 });
+    await w.box.advance(70_000);
+    assert.equal(w.box.pending(), 0, 'nothing more on a page being reloaded (once the requests\' time limits have run out)');
+    assert.equal(w.box.calls.filter((call) => call.url.endsWith(MANIFEST)).length, 1, 'only the first household\'s manifest: the next page loads the other\'s');
+  });
+
+  it('never reloads for a household that does not require sign-in or whose status can\'t be read, and asks once per visit', async () => {
+    const statuses = {
+      'required false': () => jsonResponse({ ...REQUIRED, required: false }),
+      'required missing': () => jsonResponse({ pairing: true }),
+      'required "true"': () => jsonResponse({ ...REQUIRED, required: 'true' }),
+      '404 (no pairing: not readable from the app)': () => jsonResponse({ error: 'not_found' }, 404),
+      '401': () => jsonResponse(REQUIRED, 401),
+      '500': () => jsonResponse(REQUIRED, 500),
+      'no network or a refused redirect': () => { throw new TypeError('Failed to fetch'); },
+      'not JSON': () => new Response('<html>', { status: 200 }),
+      'JSON null': () => new Response('null', { status: 200 }),
+      'no answer within 10 s': () => new Promise(() => undefined),
+    };
+    for (const [name, status] of Object.entries(statuses)) {
+      const w = await loadedForA({ statuses: { [HOST_B]: status } });
+      await w.toLogin(HOST_B);
+      await w.box.advance(60_000);
+      assert.deepEqual([w.statusCalls().length, w.box.reloads.length], [1, 0], name);
+      assert.equal(w.storage.note(), null, name);
+      await w.to('#/selectserver');
+      await w.to(LOGIN);
+      assert.deepEqual([w.statusCalls().length, w.box.reloads.length], [2, 0], `${name}: asked again on the next visit`);
+    }
+  });
+
+  it('asks nothing for the add-on\'s own household, an unlisted or plain-HTTP server, an unreadable server list, or any page but the login page', async () => {
+    const cases = [
+      ['the add-on\'s own household', (w) => w.toLogin(HOST_A)],
+      ['the same household, upper case and a path', (w) => w.toLogin(HOST_A, `https://${HOST_A.toUpperCase()}/jellyfin/`)],
+      ['an unlisted host', (w) => w.toLogin(HOST_B, 'https://evil.example')],
+      ['plain HTTP', (w) => w.toLogin(HOST_B, `http://${HOST_B}`)],
+      ['another port', (w) => w.toLogin(HOST_B, `https://${HOST_B}:8443`)],
+      ['credentials in the address', (w) => w.toLogin(HOST_B, `https://user@${HOST_B}`)],
+      ['a server list that isn\'t JSON', (w) => w.toLogin(HOST_B, '{not json')],
+      ['a server list that is null', (w) => w.toLogin(HOST_B, null)],
+      ['a login page for an unknown server id', async (w) => { w.storage.address = `https://${HOST_B}`; await w.to('#/login?serverid=other'); }],
+      ['a login route without a server id', async (w) => { w.storage.address = `https://${HOST_B}`; await w.to('#/login'); }],
+    ];
+    for (const [name, act] of cases) {
+      const w = await loadedForA();
+      await act(w);
+      await w.box.advance(5000);
+      assert.deepEqual([w.statusCalls().length, w.box.reloads.length], [0, 0], name);
+    }
+    // Signed in to the other household (its ApiClient), on any page but the login page: playback, details, Home.
+    for (const hash of ['#/home', '#/video', '#/details?id=1', '#/selectserver', '#/mypreferencesmenu', '#/addserver']) {
+      const w = await loadedForA();
+      w.storage.address = `https://${HOST_B}`;
+      w.box.server(`https://${HOST_B}`);
+      await w.to(hash);
+      await w.box.advance(5000);
+      assert.deepEqual([w.statusCalls().length, w.box.reloads.length], [0, 0], hash);
+    }
+    // A server list that can't be read on the login page.
+    const refusing = await loadedForA({ storage: pageStorage('list') });
+    await refusing.toLogin(HOST_B);
+    assert.deepEqual([refusing.statusCalls().length, refusing.box.reloads.length], [0, 0], 'the server list refused');
+  });
+
+  it('drops an answer for a login page that was left: for playback, another page, the add-on\'s own household, or another household', async () => {
+    for (const leave of ['#/video', '#/home', 'own', 'other']) {
+      const held = [];
+      const statuses = {
+        [HOST_B]: () => new Promise((resolve) => held.push(() => resolve(jsonResponse(REQUIRED)))),
+        [HOST_C]: () => jsonResponse({ ...REQUIRED, required: false }),
+      };
+      const w = await loadedForA({ statuses });
+      await w.toLogin(HOST_B);
+      assert.equal(held.length, 1);
+      if (leave === 'own') await w.toLogin(HOST_A);
+      else if (leave === 'other') await w.toLogin(HOST_C);
+      else await w.to(leave);
+      held[0]();
+      await w.box.advance(5000);
+      assert.deepEqual(w.box.reloads, [], leave);
+      assert.equal(w.storage.note(), null, leave);
+    }
+  });
+
+  it('switching quickly between households reloads only for the last one shown, once', async () => {
+    const held = {};
+    const statuses = Object.fromEntries([HOST_B, HOST_C].map((host) => [host, () => new Promise((resolve) => { held[host] = () => resolve(jsonResponse(REQUIRED)); })]));
+    const w = await loadedForA({ statuses });
+    await w.toLogin(HOST_B);
+    await w.toLogin(HOST_C);
+    assert.deepEqual(w.statusCalls().map((call) => new URL(call.url).host), [HOST_B, HOST_C]);
+    held[HOST_B]();
+    await w.box.advance(1000);
+    assert.deepEqual(w.box.reloads, [], 'B\'s answer comes after C\'s login page: dropped');
+    held[HOST_C]();
+    await w.box.advance(1000);
+    assert.deepEqual(w.box.reloads, [LOGIN]);
+    assert.deepEqual(w.storage.note(), { to: `https://${HOST_C}`, count: 1, since: 0 });
+  });
+
+  it('can\'t keep reloading: never twice in a row for one household, at most three in ten minutes, whatever Jellyfin web does', async () => {
+    let wall = 1_000_000;
+    const storage = pageStorage();
+    const page = async (target) => {
+      // Each page: Jellyfin web comes back with the first household's add-on (the worst case), then shows `target`'s login page.
+      const w = await loadedForA({ storage, wall: () => wall });
+      await w.toLogin(target);
+      return w.box.reloads.length;
+    };
+    assert.equal(await page(HOST_B), 1);
+    assert.equal(await page(HOST_B), 0, 'the add-on didn\'t come back for B: no second reload for B');
+    assert.equal(await page(HOST_B), 0);
+    wall += 60_000;
+    assert.equal(await page(HOST_C), 1);
+    assert.equal(await page(HOST_B), 1);
+    assert.deepEqual(storage.note(), { to: `https://${HOST_B}`, count: 3, since: 1_000_000 });
+    assert.equal(await page(HOST_C), 0, 'three in ten minutes: no more');
+    wall = 1_000_000 + 10 * 60_000 - 1;
+    assert.equal(await page(HOST_C), 0, 'still within the ten minutes of the first');
+    wall = 1_000_000 + 10 * 60_000;
+    assert.equal(await page(HOST_C), 1, 'ten minutes after the first: allowed again, counted afresh');
+    assert.deepEqual(storage.note(), { to: `https://${HOST_C}`, count: 1, since: wall });
+    // A clock set back by more than the window: the note is old.
+    wall -= 11 * 60_000;
+    assert.equal(await page(HOST_B), 1);
+    assert.deepEqual(storage.note(), { to: `https://${HOST_B}`, count: 1, since: wall });
+  });
+
+  it('never reloads unless storage keeps its note: refused, ignoring writes, without setItem, or its note unreadable', async () => {
+    for (const refuse of ['all', 'write', 'ignore', 'no-write', 'note']) {
+      const w = await loadedForA({ storage: pageStorage(refuse) });
+      await w.toLogin(HOST_B);
+      await w.box.advance(5000);
+      assert.deepEqual(w.box.reloads, [], refuse);
+    }
+    // No storage at all (localStorage refused by the page): the server list is unreadable too, so nothing is asked.
+    const none = await loadedForA({ storage: null });
+    none.box.context.location.hash = LOGIN;
+    await none.box.advance(5000);
+    assert.deepEqual([none.statusCalls().length, none.box.reloads.length], [0, 0]);
+    // No location.reload: nothing.
+    const stuck = await loadedForA();
+    delete stuck.box.context.location.reload;
+    await stuck.toLogin(HOST_B);
+    assert.equal(stuck.storage.note(), null, 'not even noted');
+  });
+
+  it('removes a note it can\'t read, without reloading that time', async () => {
+    for (const text of ['{not json', 'null', '{"to":"https://x","count":0,"since":0}', '{"to":"https://x","count":4,"since":0}', '{"to":"https://x","count":1.5,"since":0}', '{"to":1,"count":1,"since":0}', '{"to":"https://x","count":1,"since":"0"}', '{"to":"https://x","count":1}']) {
+      const storage = pageStorage();
+      storage.items.set('jellypass-loader-reload', text);
+      const w = await loadedForA({ storage });
+      await w.toLogin(HOST_B);
+      assert.deepEqual([w.box.reloads.length, storage.items.has('jellypass-loader-reload')], [0, false], text);
+      await w.to('#/selectserver');
+      await w.to(LOGIN);
+      assert.deepEqual(w.box.reloads, [LOGIN], `${text}: the next visit may`);
+    }
+  });
+
+  it('takes the add-on\'s household from a tag already in the page, and never reloads when it can\'t tell', async () => {
+    const tagged = (src) => `<!DOCTYPE html><html><head><script src="${src}" data-jellypass-tv></script></head><body></body></html>`;
+    const known = await loadedForA({ page: tagged(`https://${HOST_A}/jellypass/tv/${NAME}?app=abc`), loadA: false });
+    await known.box.advance(1000);
+    await known.toLogin(HOST_A);
+    assert.deepEqual([known.statusCalls().length, known.box.reloads.length], [0, 0], 'its own household');
+    await known.toLogin(HOST_B);
+    assert.deepEqual(known.box.reloads, [LOGIN]);
+    const unknown = await loadedForA({ page: tagged(`/jellypass/tv/${NAME}`), loadA: false });
+    await unknown.box.advance(1000);
+    await unknown.toLogin(HOST_B);
+    assert.deepEqual([unknown.statusCalls().length, unknown.box.reloads.length], [0, 0]);
+  });
+
+  it('changes nothing before the add-on has loaded: the login page\'s household is the one loaded, with no reload (no saved server at start)', async () => {
+    const w = await loadedForA({ loadA: false });
+    w.box.server(undefined);
+    await w.toLogin(HOST_B);
+    assert.deepEqual(w.box.scripts().map((src) => new URL(src).host), [HOST_B]);
+    assert.deepEqual([w.statusCalls().length, w.box.reloads.length], [0, 0]);
   });
 });
 

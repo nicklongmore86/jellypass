@@ -15,12 +15,13 @@
  * code or a token) and exits 1 if any fails. playwright-core is not a dependency of this repository.
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
 import { buildLoader, injectLoader } from '../tv/samsung/build-loader.mjs';
 
 const ROOT = path.join(import.meta.dirname, '..');
@@ -48,6 +49,9 @@ const ADMIN_TOKEN = 'e2e-admin-secret';
 const SECRET_KEY = `jellypass-device:https://${GROVE}`;
 const USERS = { Ann: 'ann-pass-1', Bob: 'bob-pass-1', Cid: 'cid-pass-1' };
 const TV_VIEW = { width: 1280, height: 720 };
+const TV_VIEW_1080 = { width: 1920, height: 1080 };
+/** jsQR (a dev dependency), run in a page to read a QR code from a screenshot: an independent decoder. */
+const JSQR = readFileSync(path.join(ROOT, 'node_modules', 'jsqr', 'dist', 'jsQR.js'), 'utf8');
 /** A Tizen 5.5 set's User-Agent (Chromium 69): Jellyfin web reads the Tizen version from it. */
 const TIZEN_AGENT = 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.5) AppleWebKit/537.36 (KHTML, like Gecko) 69.0.3497.106.1/5.5 TV Safari/537.36';
 
@@ -185,6 +189,62 @@ const TIZEN_STUBS = () => {
   window.webapis = { productinfo: {} };
 };
 
+/**
+ * The code's screen on the packaged app's own page (Jellyfin web's TV layout and the add-on's stylesheet), drawn with a
+ * made-up view for an ordinary address and for the longest one a household can have (a 253-character host), at
+ * 1280x720 and 1920x1080: nothing of it off the screen, and its QR code read back exactly from a screenshot.
+ */
+async function checkLayout(appUrl) {
+  const css = readFileSync(path.join(ROOT, 'dist', 'tv', readdirSync(path.join(ROOT, 'dist', 'tv')).find((name) => name.endsWith('.css'))), 'utf8');
+  const screen = (await build({
+    stdin: { contents: `import { TvPairingScreen } from ${JSON.stringify(path.join(ROOT, 'tv', 'src', 'tv-pairing-screen.ts'))}; window.__drawPairing = (view) => new TvPairingScreen(document, { view, press() {}, back() {} }).update();`, resolveDir: ROOT, loader: 'ts' },
+    bundle: true, format: 'iife', target: 'es2017', write: false,
+  })).outputFiles[0].text;
+  const longest = ['a'.repeat(63), 'b'.repeat(63), 'c'.repeat(63), 'd'.repeat(53), 'example'].join('.');
+  const browser = await chromium.launch({ executablePath: process.env.CHROME, headless: true, args: ['--allow-file-access-from-files'] });
+  try {
+    for (const viewport of [TV_VIEW, TV_VIEW_1080]) {
+      for (const [name, host] of [['ordinary', GROVE], ['longest', longest]]) {
+        const context = await browser.newContext({ viewport, userAgent: TIZEN_AGENT });
+        await context.addInitScript(TIZEN_STUBS);
+        const page = await context.newPage();
+        await page.goto(appUrl);
+        await page.waitForFunction(() => document.documentElement.classList.contains('layout-tv'), undefined, { timeout: 30_000 });
+        await page.addStyleTag({ content: css });
+        await page.addScriptTag({ content: screen });
+        const view = { kind: 'code', code: 'BCDF-GHJK', address: `https://${host}/jellypass/household/pair`, minutes: 10, trouble: false };
+        await page.evaluate((drawn) => window.__drawPairing(drawn), view);
+        await sleep(300);
+        const outside = await page.evaluate(() => [...document.querySelectorAll('[data-jellypass-tv-pairing] *')].filter((node) => {
+          const box = node.getBoundingClientRect();
+          return box.width > 0 && (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight);
+        }).length);
+        const label = `${viewport.width}x${viewport.height}-${name}`;
+        if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `layout-${label}.png`) });
+        const png = await page.screenshot();
+        await page.setContent('<canvas></canvas>');
+        await page.addScriptTag({ content: JSQR });
+        const read = await page.evaluate(async (data) => {
+          const image = new Image();
+          image.src = `data:image/png;base64,${data}`;
+          await image.decode();
+          const canvas = document.querySelector('canvas');
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0);
+          const found = window.jsQR(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
+          return found ? found.data : null;
+        }, png.toString('base64'));
+        check(`layout ${label}: the code, address and QR code fit on the screen, and the QR code reads back exactly`, outside === 0 && read === `${view.address}#${view.code}`, `outside ${outside}, read ${read === null ? 'nothing' : read.length}`);
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
 async function runImage(image) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'jp-pair-e2e-'));
   const cleanups = [() => rmSync(tmp, { recursive: true, force: true })];
@@ -206,11 +266,14 @@ async function runImage(image) {
     const profile = path.join(tmp, 'tv-profile');
     const errors = [];
     let directAttempts = 0;
-    const launchTv = async () => {
+    /** Loads of the packaged page in the TV's current context (its first start counts as one). */
+    let pageLoads = 0;
+    const launchTv = async (viewport = TV_VIEW) => {
       if (tv) await tv.context.close().catch(() => undefined);
+      pageLoads = 0;
       // A packaged Tizen app may read its own files, so Chromium sends its origin as `file://` (docs/tv-addon.md, "The
       // app's origin"); Jellyfin web reads its config.json that way. This flag gives the page the same.
-      const context = await chromium.launchPersistentContext(profile, { executablePath: process.env.CHROME, headless: true, ignoreHTTPSErrors: true, viewport: TV_VIEW, userAgent: TIZEN_AGENT, args: [...args, '--allow-file-access-from-files'] });
+      const context = await chromium.launchPersistentContext(profile, { executablePath: process.env.CHROME, headless: true, ignoreHTTPSErrors: true, viewport, userAgent: TIZEN_AGENT, args: [...args, '--allow-file-access-from-files'] });
       await context.addInitScript(TIZEN_STUBS);
       // Jellyfin web tries the LocalAddress Jellyfin reports (here the container's) before the address it was given. A
       // deployment must not let members reach Jellyfin directly (the self-check's direct-origin check), so neither can
@@ -223,6 +286,7 @@ async function runImage(image) {
         await context.addInitScript(() => document.addEventListener('focusin', (event) => console.log(`focusin ${event.target.tagName}.${event.target.className} ${new Error().stack.split('\n').slice(2, 7).map((line) => line.replace(/^.*\/www\//, '').trim()).join(' | ')}`), true));
       }
       const page = context.pages()[0] ?? await context.newPage();
+      page.on('load', () => { pageLoads += 1; });
       page.on('pageerror', (error) => { errors.push(error.name); if (process.env.E2E_DEBUG) console.log(`pageerror: ${String(error.stack).slice(0, 600)}`); });
       // E2E_DEBUG=1 prints the page's console (a local debugging aid: it may show addresses, never run it in CI).
       if (process.env.E2E_DEBUG) page.on('console', (message) => console.log(`console.${message.type()}: ${message.text().slice(0, 300)}`));
@@ -246,18 +310,43 @@ async function runImage(image) {
     cleanups.unshift(() => phoneBrowser.close());
     const phone = await (await phoneBrowser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } })).newPage();
     phonePage = phone;
+    /** The text of the QR code in a screenshot of `page`, read by jsQR in a page of its own; null if none is read. */
+    const readQr = async (page) => {
+      const png = await page.screenshot();
+      const reader = await phoneBrowser.newPage();
+      try {
+        await reader.setContent('<canvas></canvas>');
+        await reader.addScriptTag({ content: JSQR });
+        return await reader.evaluate(async (data) => {
+          const image = new Image();
+          image.src = `data:image/png;base64,${data}`;
+          await image.decode();
+          const canvas = document.querySelector('canvas');
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0);
+          const found = window.jsQR(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
+          return found ? found.data : null;
+        }, png.toString('base64'));
+      } finally {
+        await reader.close();
+      }
+    };
     let phoneSignedIn = false;
-    const approveOnPhone = async (code, shots) => {
+    const approveOnPhone = async (code, shots, link = `https://${GROVE}/jellypass/household/pair#${code}`) => {
       // A fresh load each time, as from a new tab: a goto that changes only the hash would keep the page as it was.
       await phone.goto('about:blank');
-      await phone.goto(`https://${GROVE}/jellypass/household/pair#${code}`);
+      await phone.goto(link);
       if (!phoneSignedIn) {
         await phone.waitForSelector('#unlock:not([hidden])');
+        if (shots) await shot(phone, '03a-phone-password');
         await phone.fill('#password', HOUSEHOLD_PASSWORD);
         await phone.click('#unlock-submit');
         phoneSignedIn = true;
       }
       await phone.waitForSelector('#confirm:not([hidden])');
+      check('the phone page shows the very code to approve (kept through the household password)', (await phone.textContent('#shown-code')) === code);
       if (shots) await shot(phone, '03-phone-confirm');
       await phone.click('#approve');
       await phone.waitForSelector('#done:not([hidden])');
@@ -300,7 +389,10 @@ async function runImage(image) {
     check('the code is shown as XXXX-XXXX with the address to open', /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/.test(code)
       && (await tv.page.textContent('.jellypass-tv-pairing-address')) === `https://${GROVE}/jellypass/household/pair`);
     await shot(tv.page, '02-code');
-    await approveOnPhone(code, true);
+    const link = await readQr(tv.page);
+    check('the QR code on the TV (1280x720) reads as the approval address with the code after #', link === `https://${GROVE}/jellypass/household/pair#${code}`, link ?? 'unreadable');
+    // The phone opens what the QR code holds, as a camera app would, and enters the household password first.
+    await approveOnPhone(code, true, link ?? undefined);
     await waitFor('the profile list', async () => (await profiles(tv.page)).length === 2, 30_000);
     check('after approval the pairing screen is gone and the household\'s profiles are listed', (await screenKind(tv.page)) === null && JSON.stringify((await profiles(tv.page)).sort()) === '["Ann","Bob"]');
     check('the device secret is kept for the household\'s exact address', await hasSecret(tv.page));
@@ -383,7 +475,47 @@ async function runImage(image) {
     await sleep(3000);
     const millScreen = await screenKind(tv.page);
     check('sign-in off: the add-on is loaded, the profiles are listed, and no pairing screen is drawn', loaded && millScreen === null, `add-on ${loaded}, screen ${millScreen}`);
+    check('sign-in off: the page is never loaded again', pageLoads === 1, String(pageLoads));
     await shot(tv.page, '11-signin-off');
+
+    // 8a. First connection from another household: signed in to mill, then grove added and connected to in the running
+    // app (both households share one Jellyfin, so its one saved server entry gets grove's address). The loader loads the
+    // page again once, and grove's login page offers pairing, without a restart.
+    await signInAs(tv.page, 'Cid');
+    await sleep(1500);
+    await tv.page.evaluate(() => { location.hash = '#/selectserver'; });
+    await addServer(tv.page, GROVE);
+    const fromSignedIn = await waitFor('grove\'s offer without a restart', async () => (await screenKind(tv.page)) === 'offer', 45_000).then(() => true, () => false);
+    check('signed in to another household, then this one added: its login page offers pairing without a restart (one reload)', fromSignedIn && pageLoads === 2 && /^#\/login/.test(await hash(tv.page)), `offer ${fromSignedIn}, loads ${pageLoads}, ${await hash(tv.page)}`);
+    await shot(tv.page, '12-first-connection-from-signed-in');
+    await tv.context.close();
+
+    // 8b. The same from another household's login page, at 1920x1080: the code's QR code is read there too.
+    rmSync(profile, { recursive: true, force: true });
+    tv = await launchTv(TV_VIEW_1080);
+    await addServer(tv.page, MILL);
+    await waitFor('mill\'s profile list', async () => (await profiles(tv.page)).length === 1, 60_000);
+    await sleep(2000);
+    await tv.page.evaluate(() => { location.hash = '#/selectserver'; });
+    await addServer(tv.page, GROVE);
+    const fromLogin = await waitFor('grove\'s offer without a restart', async () => (await screenKind(tv.page)) === 'offer', 45_000).then(() => true, () => false);
+    check('at another household\'s login page, then this one added: its login page offers pairing without a restart (one reload)', fromLogin && pageLoads === 2, `offer ${fromLogin}, loads ${pageLoads}`);
+    await tv.page.keyboard.press('Enter');
+    await waitFor('a code at 1080p', async () => (await screenKind(tv.page)) === 'code');
+    const code1080 = await tv.page.textContent('.jellypass-tv-pairing-code');
+    const link1080 = await readQr(tv.page);
+    check('the QR code on the TV (1920x1080) reads as the approval address with the code after #', link1080 === `https://${GROVE}/jellypass/household/pair#${code1080}`, link1080 ?? 'unreadable');
+    await shot(tv.page, '13-code-1080');
+    await tv.page.keyboard.press('Escape');
+    await waitFor('the offer after Back', async () => (await screenKind(tv.page)) === 'offer');
+    check('Back takes the QR code away with the code', (await tv.page.evaluate(() => document.querySelectorAll('.jellypass-tv-pairing-qr').length)) === 0);
+    await tv.page.keyboard.press('Escape');
+    // Back to mill (sign-in off) from grove's login page: no reload, mill's profiles as before.
+    await tv.page.evaluate(() => { location.hash = '#/selectserver'; });
+    await addServer(tv.page, MILL);
+    await waitFor('mill\'s profile list again', async () => (await profiles(tv.page)).length === 1, 60_000);
+    await sleep(4000);
+    check('to a household with sign-in off from this one: no reload, no screen, its profiles listed', pageLoads === 2 && (await screenKind(tv.page)) === null, `loads ${pageLoads}`);
     await tv.context.close();
 
     // 9. Jellyfin web in a browser on the household's address (as on LG): the add-on runs, the screen never does.
@@ -410,5 +542,17 @@ async function runImage(image) {
 }
 
 for (const image of IMAGES) await runImage(image);
+{
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'jp-pair-layout-'));
+  try {
+    console.log('--- layout');
+    await checkLayout(await buildApp(tmp));
+  } catch (error) {
+    failed += 1;
+    console.log(`FAIL  layout: ${error.message.split('\n')[0]}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
 console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
 process.exit(failed ? 1 : 0);
