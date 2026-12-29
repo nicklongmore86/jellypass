@@ -716,7 +716,7 @@ describe('Samsung app: the loader on another household\'s login page', () => {
     await w.toLogin(HOST_B);
     assert.deepEqual(w.statusCalls(), [{ url: `https://${HOST_B}${STATUS}`, init: STATUS_INIT }], 'no cookie, no secret, no redirect');
     assert.deepEqual(w.box.reloads, [LOGIN], 'location.reload(), so the same login page comes back');
-    assert.deepEqual(w.storage.note(), { to: `https://${HOST_B}`, count: 1, since: 0 });
+    assert.deepEqual(w.storage.note(), { count: 1, since: 0 });
     await w.box.advance(70_000);
     assert.equal(w.box.pending(), 0, 'nothing more on a page being reloaded (once the requests\' time limits have run out)');
     assert.equal(w.box.calls.filter((call) => call.url.endsWith(MANIFEST)).length, 1, 'only the first household\'s manifest: the next page loads the other\'s');
@@ -814,10 +814,10 @@ describe('Samsung app: the loader on another household\'s login page', () => {
     held[HOST_C]();
     await w.box.advance(1000);
     assert.deepEqual(w.box.reloads, [LOGIN]);
-    assert.deepEqual(w.storage.note(), { to: `https://${HOST_C}`, count: 1, since: 0 });
+    assert.deepEqual(w.storage.note(), { count: 1, since: 0 });
   });
 
-  it('can\'t keep reloading: never twice in a row for one household, at most three in ten minutes, whatever Jellyfin web does', async () => {
+  it('can\'t keep reloading: at most three in ten minutes, whatever Jellyfin web does', async () => {
     let wall = 1_000_000;
     const storage = pageStorage();
     const page = async (target) => {
@@ -827,22 +827,90 @@ describe('Samsung app: the loader on another household\'s login page', () => {
       return w.box.reloads.length;
     };
     assert.equal(await page(HOST_B), 1);
-    assert.equal(await page(HOST_B), 0, 'the add-on didn\'t come back for B: no second reload for B');
-    assert.equal(await page(HOST_B), 0);
+    assert.equal(await page(HOST_B), 1, 'the add-on didn\'t come back for B: B again (the bound below is what stops this)');
     wall += 60_000;
     assert.equal(await page(HOST_C), 1);
-    assert.equal(await page(HOST_B), 1);
-    assert.deepEqual(storage.note(), { to: `https://${HOST_B}`, count: 3, since: 1_000_000 });
-    assert.equal(await page(HOST_C), 0, 'three in ten minutes: no more');
+    assert.deepEqual(storage.note(), { count: 3, since: 1_000_000 });
+    assert.equal(await page(HOST_B), 0, 'three in ten minutes: no more');
+    assert.equal(await page(HOST_C), 0);
     wall = 1_000_000 + 10 * 60_000 - 1;
     assert.equal(await page(HOST_C), 0, 'still within the ten minutes of the first');
     wall = 1_000_000 + 10 * 60_000;
     assert.equal(await page(HOST_C), 1, 'ten minutes after the first: allowed again, counted afresh');
-    assert.deepEqual(storage.note(), { to: `https://${HOST_C}`, count: 1, since: wall });
+    assert.deepEqual(storage.note(), { count: 1, since: wall });
     // A clock set back by more than the window: the note is old.
     wall -= 11 * 60_000;
     assert.equal(await page(HOST_B), 1);
-    assert.deepEqual(storage.note(), { to: `https://${HOST_B}`, count: 1, since: wall });
+    assert.deepEqual(storage.note(), { count: 1, since: wall });
+  });
+
+  /**
+   * The page as it comes back after a reload or an app start, with `storage` (its note and server list as they are): the
+   * loader loads the add-on itself, from the login page's own server, as it does at a start.
+   */
+  async function reopened(storage, { wall, statuses } = {}) {
+    const w = await loadedForA({ storage, wall, statuses, loadA: false });
+    w.box.server(undefined);
+    w.box.context.location.hash = LOGIN;
+    await w.box.advance(1000);
+    assert.deepEqual(w.box.scripts().map((src) => new URL(src).host), [new URL(storage.address).host], 'the login page\'s own household');
+    return w;
+  }
+
+  it('a person switching back and forth reloads each time a household that requires sign-in is chosen, also after an app restart', async () => {
+    // Household A has sign-in off, B requires it. At A, B chosen; back to A; the app closed and opened again; B again, all
+    // within ten minutes: B's login page offers pairing each time.
+    let wall = 1_000_000;
+    const statuses = { [HOST_A]: () => jsonResponse({ ...REQUIRED, required: false }), [HOST_B]: () => jsonResponse(REQUIRED) };
+    const storage = pageStorage();
+    const atA = await loadedForA({ storage, statuses, wall: () => wall });
+    await atA.toLogin(HOST_B);
+    assert.deepEqual(atA.box.reloads, [LOGIN], 'B chosen: one reload');
+    wall += 60_000;
+    const atB = await reopened(storage, { statuses, wall: () => wall });
+    await atB.box.advance(60_000);
+    assert.deepEqual(atB.box.reloads, [], 'none by itself on B\'s login page');
+    await atB.toLogin(HOST_A);
+    assert.deepEqual(atB.box.reloads, [], 'A requires no sign-in: no reload');
+    wall += 60_000;
+    // The app closed and opened again on A's login page, then B chosen.
+    const restarted = await reopened(storage, { statuses, wall: () => wall });
+    assert.deepEqual(restarted.box.reloads, []);
+    await restarted.toLogin(HOST_B);
+    assert.deepEqual(restarted.box.reloads, [LOGIN], 'B chosen again within ten minutes: reloaded, so B offers pairing');
+    assert.deepEqual(storage.note(), { count: 2, since: 1_000_000 });
+    // A third choice still reloads; a fourth within the ten minutes does not: Jellyfin's own login page, until the app
+    // is restarted (which loads B's add-on at its start) or the ten minutes are over.
+    const choose = async (target) => {
+      const page = await reopened(storage, { statuses, wall: () => wall });
+      await page.toLogin(target);
+      return page.box.reloads.length;
+    };
+    assert.equal(await choose(HOST_A), 0);
+    assert.equal(await choose(HOST_B), 1, 'the third reload');
+    assert.equal(await choose(HOST_A), 0);
+    assert.equal(await choose(HOST_B), 0, 'a fourth within ten minutes: none');
+    const start = await reopened(storage, { statuses, wall: () => wall });
+    assert.equal(start.box.reloads.length, 0);
+    wall = 1_000_000 + 10 * 60_000;
+    assert.equal(await choose(HOST_A), 0);
+    assert.equal(await choose(HOST_B), 1, 'ten minutes after the first: again');
+  });
+
+  it('storage that keeps the note only until the page reloads: one reload per household chosen, none by itself', async () => {
+    const storage = pageStorage();
+    const first = await loadedForA({ storage });
+    await first.toLogin(HOST_B);
+    assert.deepEqual(first.box.reloads, [LOGIN]);
+    for (const next of [HOST_C, HOST_B, HOST_C, HOST_B, HOST_C]) {
+      // The note is lost with the reload; the server list (the same storage) is kept, or there would be no login page.
+      storage.items.delete('jellypass-loader-reload');
+      const page = await reopened(storage);
+      await page.box.advance(10 * 60_000);
+      assert.deepEqual([page.statusCalls().length, page.box.reloads.length], [0, 0], 'nothing by itself on the login page it came back to');
+      await page.toLogin(next);
+      assert.deepEqual(page.box.reloads, [LOGIN], `${next} chosen: one reload`);
+    }
   });
 
   it('never reloads unless storage keeps its note: refused, ignoring writes, without setItem, or its note unreadable', async () => {
@@ -865,7 +933,7 @@ describe('Samsung app: the loader on another household\'s login page', () => {
   });
 
   it('removes a note it can\'t read, without reloading that time', async () => {
-    for (const text of ['{not json', 'null', '{"to":"https://x","count":0,"since":0}', '{"to":"https://x","count":4,"since":0}', '{"to":"https://x","count":1.5,"since":0}', '{"to":1,"count":1,"since":0}', '{"to":"https://x","count":1,"since":"0"}', '{"to":"https://x","count":1}']) {
+    for (const text of ['{not json', 'null', '[]', '{"count":0,"since":0}', '{"count":4,"since":0}', '{"count":1.5,"since":0}', '{"count":"1","since":0}', '{"count":1,"since":"0"}', '{"count":1}']) {
       const storage = pageStorage();
       storage.items.set('jellypass-loader-reload', text);
       const w = await loadedForA({ storage });

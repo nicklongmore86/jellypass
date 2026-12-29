@@ -169,21 +169,23 @@ function requiresSignIn(scope: Scope, origin: string): Promise<boolean> {
 }
 
 /**
- * Whether the page may be loaded again for `origin`, noting it if so. The note (`RELOAD_KEY` in `localStorage`, which
- * a reload keeps) holds the last reload's household address, how many reloads were made, and when the first of them
- * was. A reload is allowed only if storage takes the note and reads it back as written, and the note (if it is from the
- * last {@link RELOAD_WINDOW_MS}) is for another address and counts fewer than {@link MOST_RELOADS}. So two reloads in a
- * row are never for the same address, there are never more than {@link MOST_RELOADS} in that time, and storage that
- * refuses means no reload at all: the page cannot keep loading itself, whatever Jellyfin web does after a reload. A
- * note that can't be read is removed, and that time there is no reload.
+ * Whether the page may be loaded again, noting it if so. The note (`RELOAD_KEY` in `localStorage`, which a reload
+ * keeps) holds how many reloads were made and when the first of them was. A reload is allowed only if storage takes the
+ * note and reads it back as written, and the note (if it is from the last {@link RELOAD_WINDOW_MS}) counts fewer than
+ * {@link MOST_RELOADS}. So there are never more than {@link MOST_RELOADS} in that time, and storage that refuses means no
+ * reload at all. A note that can't be read is removed, and that time there is no reload.
+ *
+ * That bound is a backstop: a reload cannot lead to another by itself, because after it the add-on is the one of the
+ * login page's own household, and the loader acts only on another household's login page; reaching one again takes a
+ * person choosing another server. Nor can storage that keeps the note only until the reload loop it: the server list
+ * the login page comes from lives in the same storage.
  */
-export function reloadFor(scope: Scope, origin: string): boolean {
+export function reloadFor(scope: Scope): boolean {
   const storage = scope.localStorage;
   if (!storage || typeof storage.setItem !== 'function' || typeof storage.removeItem !== 'function') return false;
   try {
     const now = scope.Date.now();
     const text = storage.getItem(RELOAD_KEY);
-    let to: string | undefined;
     let count = 0;
     let since = now;
     if (text !== null) {
@@ -194,13 +196,12 @@ export function reloadFor(scope: Scope, origin: string): boolean {
       }
       // A note from the last window counts; an older one (or one from a clock set back further than that) does not.
       if (now - note.since < RELOAD_WINDOW_MS && now - note.since > -RELOAD_WINDOW_MS) {
-        to = note.to;
         count = note.count;
         since = note.since;
       }
     }
-    if (to === origin || count >= MOST_RELOADS) return false;
-    const written = JSON.stringify({ to: origin, count: count + 1, since });
+    if (count >= MOST_RELOADS) return false;
+    const written = JSON.stringify({ count: count + 1, since });
     storage.setItem(RELOAD_KEY, written);
     return storage.getItem(RELOAD_KEY) === written;
   } catch {
@@ -208,12 +209,12 @@ export function reloadFor(scope: Scope, origin: string): boolean {
   }
 }
 
-function parseNote(text: string): { to: string; count: number; since: number } | undefined {
+function parseNote(text: string): { count: number; since: number } | undefined {
   try {
-    const note = JSON.parse(text) as { to?: unknown; count?: unknown; since?: unknown } | null;
-    if (!note || typeof note !== 'object' || typeof note.to !== 'string' || typeof note.count !== 'number' || typeof note.since !== 'number') return undefined;
+    const note = JSON.parse(text) as { count?: unknown; since?: unknown } | null;
+    if (!note || typeof note !== 'object' || typeof note.count !== 'number' || typeof note.since !== 'number') return undefined;
     if (!(note.count >= 1 && note.count <= MOST_RELOADS && Math.floor(note.count) === note.count) || !isFinite(note.since)) return undefined;
-    return { to: note.to, count: note.count, since: note.since };
+    return { count: note.count, since: note.since };
   } catch {
     return undefined;
   }
@@ -306,7 +307,7 @@ export function startLoader(scope: Scope, document: Document, patterns: readonly
     void requiresSignIn(scope, login).then((required) => {
       try {
         if (!required || reloading || loginOrigin(scope, patterns) !== login || !scope.location || typeof scope.location.reload !== 'function') return;
-        if (!reloadFor(scope, login)) return;
+        if (!reloadFor(scope)) return;
         reloading = true;
         scope.location.reload();
       } catch {
