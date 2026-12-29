@@ -1076,16 +1076,19 @@ export class HouseholdGateway {
    *   `{status: 'paired', deviceSecret, device}`, once; `410 pairing_ended` for anything else.
    * - `POST /jellypass/household/v1/pairings/look` and `/approve` `{code}`: the household's own page, from a browser
    *   signed in to the household on this address; `404 pairing_not_found` for every code that cannot be approved.
+   * - `POST /jellypass/household/v1/pairings/outcome` `{code}`: the same page asking what came of the code it approved,
+   *   `{outcome: 'waiting' | 'paired' | 'failed'}`, for the device session that approved it only; `404
+   *   pairing_not_found` for everyone and everything else. It decides and changes nothing.
    */
   async #pairingRoute(request: IncomingMessage, response: ServerResponse, route: string, pairing: HouseholdPairing, householdId: string, origin: string): Promise<void> {
     const action = route === PAIRINGS_PATH ? 'create' : route.slice(PAIRINGS_PATH.length + 1);
-    if (request.method !== 'POST' || !['create', 'claim', 'look', 'approve'].includes(action)) return writeJson(response, 404, { error: 'not_found' });
+    if (request.method !== 'POST' || !['create', 'claim', 'look', 'approve', 'outcome'].includes(action)) return writeJson(response, 404, { error: 'not_found' });
     const store = (this.#login as HouseholdLogin).store;
     // Until an ending found at startup is saved, as every other request of the household.
     if (store.loginUnavailable(householdId)) return writeJson(response, 503, { error: 'household_sign_in_unavailable' }, { 'Retry-After': '5' });
     if (!/^application\/json\s*(?:;|$)/i.test(request.headers['content-type'] ?? '')) return writeJson(response, 415, { error: 'unsupported_media_type' });
-    // Looking a code up and approving it act on the browser's cookie: the address's own pages only.
-    if ((action === 'look' || action === 'approve') && !isSameOriginRequest(request)) return writeJson(response, 403, { error: 'cross_origin_request_refused' });
+    // Looking a code up, approving it and asking its outcome act on the browser's cookie: the address's own pages only.
+    if ((action === 'look' || action === 'approve' || action === 'outcome') && !isSameOriginRequest(request)) return writeJson(response, 403, { error: 'cross_origin_request_refused' });
     // What a new pairing is bound to, captured before its body is read and checked again before it is inserted.
     const start = action === 'create' ? pairing.begin(householdId, origin) : undefined;
     let body: Record<string, unknown>;
@@ -1134,6 +1137,11 @@ export class HouseholdGateway {
         }
         return;
       }
+      case 'outcome': {
+        const result = pairing.outcome({ householdId, origin, cookies: deviceSecrets(request).cookies, code: value as string });
+        if (result.status === 'outcome') return writeJson(response, 200, { outcome: result.outcome });
+        return writeJson(response, 404, result.status === 'missing' ? { error: 'pairing_not_found' } : NOT_FOUND);
+      }
       default: {
         const claimed = pairing.claim({ householdId, origin, handle: value as string });
         if (claimed.status === 'waiting') return writeJson(response, 200, { status: 'waiting' });
@@ -1141,14 +1149,30 @@ export class HouseholdGateway {
         if (claimed.status === 'ended') return writeJson(response, 410, { error: 'pairing_ended' });
         // Out of both indexes now, so it is claimed once whatever follows. Its session is recorded pending, saved once,
         // then checked again and published synchronously as the answer is written (see LoginGrant).
+        // Its outcome (for the approving browser) is paired only in the same synchronous step as the publish, and failed
+        // on every other way out.
         const { ticket } = claimed;
-        const paired = await pairing.pair(ticket);
+        let paired: Awaited<ReturnType<HouseholdPairing['pair']>>;
+        try {
+          paired = await pairing.pair(ticket);
+        } catch (error) {
+          pairing.settle(ticket, false);
+          throw error;
+        }
         if (response.destroyed) {
           if (paired.status === 'paired') paired.grant.abandon();
+          pairing.settle(ticket, false);
           return;
         }
-        if (paired.status !== 'paired') return paired.status === 'not_saved' ? writeJson(response, 503, { error: 'not_saved', code: 'not_saved' }) : writeJson(response, 410, { error: 'pairing_ended' });
-        if (!paired.grant.publish(() => !response.destroyed && pairing.ticketLive(ticket))) return writeJson(response, 410, { error: 'pairing_ended' });
+        if (paired.status !== 'paired') {
+          pairing.settle(ticket, false);
+          return paired.status === 'not_saved' ? writeJson(response, 503, { error: 'not_saved', code: 'not_saved' }) : writeJson(response, 410, { error: 'pairing_ended' });
+        }
+        if (!paired.grant.publish(() => !response.destroyed && pairing.ticketLive(ticket))) {
+          pairing.settle(ticket, false);
+          return writeJson(response, 410, { error: 'pairing_ended' });
+        }
+        pairing.settle(ticket, true);
         const device = { label: paired.device.label, createdAt: paired.device.createdAt, carrier: paired.device.carrier };
         return writeJson(response, 200, { status: 'paired', deviceSecret: paired.secret, device });
       }

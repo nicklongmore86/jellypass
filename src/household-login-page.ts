@@ -246,10 +246,13 @@ export function loginPagePaths(): string[] {
  * address where pairing is available: a browser signed in to the household approves a code its TV shows. A browser not
  * signed in enters the household password first, on this page, and the code stays where it was. A code can come in
  * the link's fragment (`#BCDF-GHJK`), which no request carries; it is always shown, and approved only by a press.
+ * After Approve the page waits for the TV and says what came of it: paired, failed (with the code field ready for a
+ * new code), or could not be confirmed. It asks every few seconds, and at once when the page is shown again.
  */
 export const PAIR_PAGE_PATH = '/jellypass/household/pair';
 
-const PAIR_PAGE = `<!DOCTYPE html>
+/** The approval page's HTML (exported for tests). */
+export const PAIR_PAGE = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -271,9 +274,10 @@ const PAIR_PAGE = `<!DOCTYPE html>
     <button id="unlock-submit" type="submit">Sign in</button>
   </form>
   <form id="enter" hidden novalidate>
+    <p id="enter-note" class="note" role="alert"></p>
     <p class="intro warning">Approve only a code you can see on your own TV right now.</p>
     <label for="code">Code on your TV</label>
-    <input id="code" name="code" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="12" placeholder="XXXX-XXXX" aria-describedby="code-hint code-error">
+    <input id="code" name="code" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="32" placeholder="XXXX-XXXX" enterkeyhint="go" aria-describedby="code-hint code-error">
     <p id="code-hint" class="hint">Eight letters, as your TV shows them. This page is at <strong id="here"></strong>; your TV shows the address to open.</p>
     <p id="code-error" class="error" role="alert" aria-live="assertive"></p>
     <button id="check" type="submit">Continue</button>
@@ -287,9 +291,18 @@ const PAIR_PAGE = `<!DOCTYPE html>
     <button id="approve" type="button">Approve this TV</button>
     <button id="cancel" type="button" class="secondary">Not this code</button>
   </section>
+  <section id="waiting" hidden aria-labelledby="waiting-title">
+    <h2 id="waiting-title" tabindex="-1">Waiting for your TV…</h2>
+    <p class="intro">You approved the code. Your TV connects on its own within a few seconds: keep this page open to see that it worked.</p>
+  </section>
   <section id="done" hidden aria-labelledby="done-title">
-    <h2 id="done-title" tabindex="-1">TV approved</h2>
-    <p class="intro">Your TV signs in on its own within a few seconds. You can close this page.</p>
+    <h2 id="done-title" tabindex="-1">Your TV is paired</h2>
+    <p class="intro">Choose your profile on the TV. You can close this page.</p>
+  </section>
+  <section id="unknown" hidden aria-labelledby="unknown-title">
+    <h2 id="unknown-title" tabindex="-1">This couldn’t be confirmed</h2>
+    <p class="intro">This page couldn’t find out whether your TV is paired. Look at the TV: if it lists your profiles, it is paired. If it shows a new code, enter that code here.</p>
+    <button id="again" type="button">Enter a code</button>
   </section>
   <section id="unavailable" hidden>
     <p id="unavailable-text">Pairing a TV is not available on this address.</p>
@@ -301,8 +314,11 @@ const PAIR_PAGE = `<!DOCTYPE html>
 `;
 
 const PAIR_STYLES = `${STYLES}.warning { color: var(--text); font-weight: 600; }
+.note { color: var(--text); font-weight: 600; margin: 0 0 1rem; }
+.note:empty { display: none; }
 .code { font: 700 2rem/1.2 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: 0.12em; text-align: center; margin: 0.5rem 0 1rem; padding: 0.75rem; border-radius: 12px; background: var(--surface-raised); border: 1px solid var(--hairline); }
 #code { font: 700 1.4rem/1.2 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: 0.1em; text-transform: uppercase; }
+#code::placeholder { color: var(--muted); opacity: 1; letter-spacing: 0.1em; }
 h2:focus { outline: none; }
 `;
 
@@ -335,9 +351,71 @@ export const PAIR_SCRIPT = `'use strict';
     });
   };
   var show = function (state, message) {
-    ['unlock', 'enter', 'confirm', 'done', 'unavailable'].forEach(function (id) { $(id).hidden = id !== state; });
+    if (state !== 'waiting') stopWatching();
+    ['unlock', 'enter', 'confirm', 'waiting', 'done', 'unknown', 'unavailable'].forEach(function (id) { $(id).hidden = id !== state; });
     status.textContent = message || '';
   };
+  // After Approve: what came of the code, asked every POLL_MS, one request at a time, and at once when the page is shown
+  // again (a phone that slept). Waiting goes on while the server says so, for at most WAIT_MOST_MS; anything the server
+  // can't answer for (no such outcome, signed out, a restart) is "couldn't confirm", as are repeated failures to reach it.
+  var POLL_MS = 3000;
+  var WAIT_MOST_MS = 120000;
+  var MOST_FAILURES = 5;
+  var watching = null;
+  var stopWatching = function () {
+    if (watching) clearTimeout(watching.timer);
+    watching = null;
+  };
+  var watch = function (code) {
+    stopWatching();
+    var run = { timer: 0, started: Date.now(), failures: 0, asking: false };
+    watching = run;
+    var next = function () {
+      if (watching !== run) return;
+      if (Date.now() - run.started >= WAIT_MOST_MS) return finish('unknown');
+      run.timer = setTimeout(run.ask, POLL_MS);
+    };
+    var failure = function () {
+      run.failures += 1;
+      if (run.failures >= MOST_FAILURES) return finish('unknown');
+      next();
+    };
+    run.ask = function () {
+      if (watching !== run || run.asking) return;
+      clearTimeout(run.timer);
+      run.asking = true;
+      call('pairings/outcome', { code: code }).then(function (response) {
+        return response.json().catch(function () { return {}; }).then(function (body) {
+          run.asking = false;
+          if (watching !== run) return;
+          var outcome = response.ok && body ? body.outcome : undefined;
+          if (outcome === 'paired' || outcome === 'failed') return finish(outcome);
+          if (outcome === 'waiting') { run.failures = 0; return next(); }
+          if (response.status === 404 || response.status === 401 || response.status === 403) return finish('unknown');
+          failure();
+        });
+      }, function () {
+        run.asking = false;
+        if (watching === run) failure();
+      });
+    };
+    run.timer = setTimeout(run.ask, POLL_MS);
+  };
+  var finish = function (outcome) {
+    stopWatching();
+    if (outcome === 'paired') {
+      show('done');
+      $('done-title').focus();
+    } else if (outcome === 'failed') {
+      current = '';
+      enter('', '', 'Your TV didn\u2019t connect, so it isn\u2019t paired. Show a new code on the TV and enter it here.');
+    } else {
+      show('unknown');
+      $('unknown-title').focus();
+    }
+  };
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && watching) watching.ask(); });
+  window.addEventListener('pagehide', function () { stopWatching(); });
   var unavailable = function (later) {
     $('unavailable-text').textContent = later ? 'Pairing a TV is not available on this address right now. Try again shortly.' : 'Pairing a TV is not available on this address.';
     show('unavailable');
@@ -356,9 +434,11 @@ export const PAIR_SCRIPT = `'use strict';
       : 'That did not work just now. Try again shortly.';
     return true;
   };
-  var enter = function (message, error) {
+  var enter = function (message, error, note) {
     show('enter', message);
     codeInput.value = format(current);
+    lastValue = codeInput.value;
+    $('enter-note').textContent = note || '';
     $('code-error').textContent = error || '';
     if (error) codeInput.setAttribute('aria-invalid', 'true');
     codeInput.focus();
@@ -395,6 +475,7 @@ export const PAIR_SCRIPT = `'use strict';
       }
       if (LETTERS.test(current)) {
         codeInput.value = format(current);
+        lastValue = codeInput.value;
         status.textContent = message || '';
         return look();
       }
@@ -431,7 +512,47 @@ export const PAIR_SCRIPT = `'use strict';
     }).then(function () { submit.disabled = false; });
   });
   password.addEventListener('input', function () { password.removeAttribute('aria-invalid'); });
-  codeInput.addEventListener('input', function () { codeInput.removeAttribute('aria-invalid'); });
+  // The code field as the TV shows the code: capitals, with the hyphen after the fourth letter added as it is typed (the
+  // empty field shows it in its placeholder). Spaces, hyphens and other marks typed or pasted are dropped, and so is
+  // anything past eight letters; the caret stays where it was among the letters. Deleting the hyphen deletes the letter
+  // beside it. Nothing is changed while a keyboard is composing a word (predictive input), only once it is done. The
+  // field stays one plain text field: if this does not run, what was typed is read by clean() as before.
+  var KEPT = /[A-Z0-9]/;
+  var lastValue = '';
+  var keep = function (text) {
+    var kept = '';
+    var upper = String(text).toUpperCase();
+    for (var i = 0; i < upper.length && kept.length < 8; i += 1) if (KEPT.test(upper.charAt(i))) kept += upper.charAt(i);
+    return kept;
+  };
+  var reformat = function (inputType) {
+    try {
+      var raw = codeInput.value;
+      var caret = typeof codeInput.selectionStart === 'number' ? codeInput.selectionStart : raw.length;
+      var letters = keep(raw);
+      var at = keep(raw.slice(0, caret)).length;
+      var deleting = /^delete/.test(inputType || '');
+      // Only the hyphen went: the letter on that side goes with it.
+      if (deleting && letters === keep(lastValue) && raw.length < lastValue.length) {
+        if (/Backward/.test(inputType) && at > 0) { letters = letters.slice(0, at - 1) + letters.slice(at); at -= 1; }
+        else if (/Forward/.test(inputType)) letters = letters.slice(0, at) + letters.slice(at + 1);
+      }
+      var value = letters.length > 4 ? letters.slice(0, 4) + '-' + letters.slice(4) : letters.length === 4 && !deleting && at === 4 ? letters + '-' : letters;
+      var place = at > 4 || (at === 4 && value.length === 5) ? at + 1 : at;
+      lastValue = value;
+      if (value === raw && place === caret) return;
+      codeInput.value = value;
+      if (document.activeElement === codeInput && codeInput.setSelectionRange) codeInput.setSelectionRange(place, place);
+    } catch (error) {
+      lastValue = codeInput.value;
+    }
+  };
+  codeInput.addEventListener('input', function (event) {
+    codeInput.removeAttribute('aria-invalid');
+    if (event.isComposing) return;
+    reformat(event.inputType);
+  });
+  codeInput.addEventListener('compositionend', function () { reformat('insertCompositionText'); });
   $('enter').addEventListener('submit', function (event) {
     event.preventDefault();
     current = clean(codeInput.value);
@@ -439,6 +560,7 @@ export const PAIR_SCRIPT = `'use strict';
     look();
   });
   $('cancel').addEventListener('click', function () { current = ''; enter(); });
+  $('again').addEventListener('click', function () { current = ''; enter(); });
   $('approve').addEventListener('click', function () {
     var button = $('approve');
     button.disabled = true;
@@ -446,10 +568,11 @@ export const PAIR_SCRIPT = `'use strict';
     call('pairings/approve', { code: current }).then(function (response) {
       return response.json().catch(function () { return {}; }).then(function (body) {
         if (response.ok) {
-          // The code is used: a reload must not look it up again.
+          // The code is used: a reload must not look it up again. Approved is not paired: the TV has to connect.
           if (history.replaceState) history.replaceState(null, '', location.pathname);
-          show('done');
-          $('done-title').focus();
+          show('waiting');
+          $('waiting-title').focus();
+          watch(current);
           return;
         }
         if (refusal(response, body, $('approve-error'))) enter('', $('approve-error').textContent);

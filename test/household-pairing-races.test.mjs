@@ -8,7 +8,7 @@ import { secretHash } from '../dist/household-login.js';
 import { HOST_A } from './support/household-app.mjs';
 import { PASSWORD, SAME_ORIGIN, adminCall, appWorld, controlWrites, member, savedPublished, startApp, unlock, until } from './support/household-login.mjs';
 import {
-  ENDED, NOT_FOUND, PAIRINGS, TV, approve, approved, claim, devices, heldPost, look, newPairing, pairTv, pairingApp, watchArrivals,
+  ENDED, NOT_FOUND, PAIRINGS, TV, approve, approved, claim, devices, heldPost, look, newPairing, outcome, pairTv, pairingApp, watchArrivals,
 } from './support/household-pairing.mjs';
 
 const ORIGIN_A = `https://${HOST_A}`;
@@ -72,10 +72,14 @@ describe('TV pairing races: approvals and claims', { timeout: 60_000 }, () => {
     app.clock.advance(5000);
     const second = await claim(app, pairing.pairing);
     assert.deepEqual([second.status, second.json()], [410, ENDED]);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'waiting' }, 'while its session is saved: not paired yet');
+    app.clock.advance(60_000);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'waiting' }, 'claimed in time: no window ends it now');
     writes.release();
     const first = await answer;
     assert.equal(first.status, 200, first.text);
     assert.equal(first.json().status, 'paired');
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'paired' }, 'set with the publish');
     assert.equal((await status(app, { 'X-JellyPass-Device': first.json().deviceSecret })).json().unlocked, true);
   });
 
@@ -88,6 +92,20 @@ describe('TV pairing races: approvals and claims', { timeout: 60_000 }, () => {
     const claimed = await claim(app, pairing.pairing);
     assert.equal(claimed.status, 200, claimed.text);
     assert.deepEqual((await devices(app)).map((device) => device.label), ['Samsung TV']);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), NOT_FOUND, 'a signed-out browser is told nothing');
+  });
+  it('an outcome asked with its body held across the claim answers as things are when its body arrives', async (t) => {
+    const app = await pairingApp(t);
+    const { cookie } = await unlock(app);
+    const pairing = await approved(app, cookie);
+    const arrivals = watchArrivals(t, app);
+    const mark = arrivals.mark();
+    const held = heldPost(app, `${PAIRINGS}/outcome`, { headers: { ...SAME_ORIGIN, Cookie: cookie }, body: { code: pairing.code } });
+    await arrivals.since(mark);
+    assert.equal((await claim(app, pairing.pairing)).json().status, 'paired');
+    held.end();
+    const answer = await held.answered;
+    assert.deepEqual([answer.status, answer.json()], [200, { outcome: 'paired' }]);
   });
 });
 
@@ -122,6 +140,7 @@ describe('TV pairing races: a household ending', { timeout: 60_000 }, () => {
     assert.deepEqual([claimed.status, claimed.json()], [410, ENDED]);
     assert.equal((await ended).status, 200);
     assert.deepEqual(await devices(app), []);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), NOT_FOUND, 'the approving browser was signed out with the household');
     assert.deepEqual(JSON.parse(await readFile(app.stateFile, 'utf8')).householdLogins.grove.sessions, {});
   });
 
@@ -221,6 +240,7 @@ describe('TV pairing races: the TV switch off and on again', { timeout: 60_000 }
     const { cookie } = await unlock(app);
     const pairing = await approved(app, cookie);
     await toggleTv(app);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'failed' }, 'the browser stays signed in and is told');
     assert.deepEqual((await claim(app, pairing.pairing)).json(), ENDED);
   });
 
@@ -237,6 +257,7 @@ describe('TV pairing races: the TV switch off and on again', { timeout: 60_000 }
     assert.deepEqual([claimed.status, claimed.json()], [410, ENDED]);
     await toggled;
     assert.deepEqual((await devices(app)).map((device) => device.label), ['Web browser']);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'failed' });
   });
 
   it('after publish: the paired TV stays signed in (an ordinary device session)', async (t) => {
@@ -279,6 +300,7 @@ describe('TV pairing races: saves', { timeout: 60_000 }, () => {
     writes.mode = 'fail';
     const failed = await claim(app, pairing.pairing);
     assert.deepEqual([failed.status, failed.json()], [503, { error: 'not_saved', code: 'not_saved' }]);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'failed' });
     writes.mode = 'pass';
     app.clock.advance(5000);
     assert.deepEqual((await claim(app, pairing.pairing)).json(), ENDED, 'no replay');
@@ -304,6 +326,7 @@ describe('TV pairing races: saves', { timeout: 60_000 }, () => {
     writes.release();
     await until(async () => (await devices(app)).length === 1, 'the abandoned session removed');
     assert.deepEqual((await devices(app)).map((device) => device.label), ['Web browser']);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'failed' }, 'the TV never got it');
     app.clock.advance(5000);
     assert.deepEqual((await claim(app, pairing.pairing)).json(), ENDED);
   });

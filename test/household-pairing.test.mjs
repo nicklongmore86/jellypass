@@ -3,10 +3,11 @@
 // available answered as before). Races, saves and endings are in household-pairing-races.test.mjs. Every person,
 // password and address here is synthetic.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 import { PAIR_SCRIPT, pairPagePaths } from '../dist/household-login-page.js';
 import { secretHash, secretInTarget } from '../dist/household-login.js';
-import { CODE_ALPHABET, HouseholdPairing, formatCode, normalizeCode, pairingLabel } from '../dist/household-pairing.js';
+import { CLAIM_WINDOW_MS, CODE_ALPHABET, HouseholdPairing, MAX_OUTCOMES, OUTCOME_KEEP_MS, formatCode, normalizeCode, pairingLabel } from '../dist/household-pairing.js';
 import { ALICE, ANN, BOB, HOST_A, HOST_B } from './support/household-app.mjs';
 import {
   ADMIN, PASSWORD, SAME_ORIGIN, adminCall, appWorld, member, mediaBrowser, openSocket, refused, setRequired, signIn, startApp,
@@ -14,7 +15,7 @@ import {
 } from './support/household-login.mjs';
 import {
   ENDED, NOT_FOUND, PAIRINGS, PAIR_PAGE, TV, TIZEN_AGENT, approve, approved, claim, create, devices, look, newPairing,
-  pairTv, pairingApp, testClock,
+  outcome, pairTv, pairingApp, testClock,
 } from './support/household-pairing.mjs';
 
 const HANDLE_LIKE = `jpp_${'A'.repeat(43)}`;
@@ -157,6 +158,123 @@ describe('TV pairing: its parts', () => {
     assert.equal(pairing.ticketLive(taken.ticket), false, 'an ending reaches a claim being saved');
   });
 
+  it('ends an approved code its TV does not claim within 30 s of the approval (never past its 10 minutes), and says so as its outcome', () => {
+    const store = fakeStore(['grove']);
+    const { pairing, clock } = pairingOn(store);
+    store.addSession('grove', ORIGIN_A, 'secret-one', 'session-one');
+    const ask = (code) => pairing.outcome({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code });
+    for (const [wait, claimed] of [[CLAIM_WINDOW_MS - 1, true], [CLAIM_WINDOW_MS, false]]) {
+      const created = pairing.create(start(pairing, 'grove'), { network: `net-${wait}`, userAgent: TIZEN_AGENT });
+      clock.advance(5000);
+      assert.equal(pairing.approve({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code: created.code }).status, 'approved');
+      assert.deepEqual(ask(created.code), { status: 'outcome', outcome: 'waiting' });
+      clock.advance(wait - 1);
+      assert.deepEqual(ask(created.code), { status: 'outcome', outcome: 'waiting' }, 'just before the edge');
+      clock.advance(1);
+      const taken = pairing.claim({ householdId: 'grove', origin: ORIGIN_A, handle: created.pairing });
+      assert.equal(taken.status, claimed ? 'approved' : 'ended', `claimed ${wait} ms after the approval`);
+      if (claimed) {
+        assert.deepEqual(ask(created.code), { status: 'outcome', outcome: 'waiting' }, 'claimed, its session being saved');
+        pairing.settle(taken.ticket, true);
+        assert.deepEqual(ask(created.code), { status: 'outcome', outcome: 'paired' });
+        pairing.settle(taken.ticket, false);
+        assert.deepEqual(ask(created.code), { status: 'outcome', outcome: 'paired' }, 'settled once');
+      } else {
+        assert.deepEqual(ask(created.code), { status: 'outcome', outcome: 'failed' });
+      }
+    }
+    // Approved 10 s before the code's own end: it ends then, not 30 s later.
+    const late = pairing.create(start(pairing, 'grove'), { network: 'net-late', userAgent: TIZEN_AGENT });
+    clock.advance(10 * 60 * 1000 - 10_000);
+    pairing.approve({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code: late.code });
+    clock.advance(10_000);
+    assert.deepEqual(ask(late.code), { status: 'outcome', outcome: 'failed' });
+    assert.equal(pairing.claim({ householdId: 'grove', origin: ORIGIN_A, handle: late.pairing }).status, 'ended');
+  });
+
+  it('gives an outcome only to the session that approved the code, on its address, while pairing is available, for 15 minutes', () => {
+    const store = fakeStore(['grove', 'mill']);
+    const { pairing, clock } = pairingOn(store);
+    store.addSession('grove', ORIGIN_A, 'secret-one', 'session-one');
+    store.addSession('grove', ORIGIN_A, 'secret-two', 'session-two');
+    store.addSession('mill', ORIGIN_A, 'secret-one', 'session-mill');
+    store.addSession('grove', 'https://alias.example.net', 'secret-one', 'session-one');
+    const created = pairing.create(start(pairing, 'grove'), { network: 'net', userAgent: TIZEN_AGENT });
+    pairing.approve({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code: created.code });
+    const ask = (input) => pairing.outcome({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code: created.code, ...input }).status;
+    assert.equal(ask({}), 'outcome');
+    assert.equal(ask({ code: created.code.toLowerCase().replace('-', '') }), 'outcome', 'in any spelling');
+    for (const [name, input] of [
+      ['another session', { cookies: ['secret-two'] }],
+      ['no session', { cookies: [] }],
+      ['two sessions', { cookies: ['secret-one', 'secret-two'] }],
+      ['another household', { householdId: 'mill' }],
+      ['another address', { origin: 'https://alias.example.net' }],
+      ['another code', { code: 'BBBB-BBBB' }],
+      ['not a code', { code: 'nonsense' }],
+    ]) assert.equal(ask(input), 'missing', name);
+    store.logins.grove.required = false;
+    assert.equal(ask({}), 'unavailable');
+    store.logins.grove.required = true;
+    clock.advance(OUTCOME_KEEP_MS - 1);
+    assert.equal(ask({}), 'outcome');
+    clock.advance(1);
+    assert.equal(ask({}), 'missing', 'kept 15 minutes');
+    assert.equal(pairing.outcomes, 1, 'dropped at the next change, not by a read');
+    pairing.create(start(pairing, 'grove'), { network: 'net-2', userAgent: TIZEN_AGENT });
+    assert.equal(pairing.outcomes, 0);
+  });
+
+  it('fails a waiting or claimed outcome when its household ends or its TV switch goes off, and keeps a paired one', () => {
+    const store = fakeStore(['grove']);
+    const { pairing, clock } = pairingOn(store);
+    store.addSession('grove', ORIGIN_A, 'secret-one', 'session-one');
+    const approvedCode = () => {
+      const created = pairing.create(start(pairing, 'grove'), { network: `net-${clock.now}`, userAgent: TIZEN_AGENT });
+      pairing.approve({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code: created.code });
+      return created;
+    };
+    const ask = (code) => pairing.outcome({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code }).outcome;
+    const paired = approvedCode();
+    clock.advance(5000);
+    const pairedTicket = pairing.claim({ householdId: 'grove', origin: ORIGIN_A, handle: paired.pairing }).ticket;
+    pairing.settle(pairedTicket, true);
+    const saving = approvedCode();
+    clock.advance(5000);
+    const savingTicket = pairing.claim({ householdId: 'grove', origin: ORIGIN_A, handle: saving.pairing }).ticket;
+    const waiting = approvedCode();
+    pairing.end(['grove']);
+    assert.deepEqual([ask(paired.code), ask(saving.code), ask(waiting.code)], ['paired', 'failed', 'failed']);
+    pairing.settle(savingTicket, true);
+    assert.equal(ask(saving.code), 'failed', 'a claim that can no longer be published stays failed');
+  });
+
+  it('keeps at most 1000 outcomes, forgetting the oldest first', () => {
+    const households = Array.from({ length: 10 }, (_, index) => `house${index}`);
+    const store = fakeStore(households);
+    const { pairing, clock } = pairingOn(store);
+    for (const id of households) store.addSession(id, ORIGIN_A, `secret-${id}`, `session-${id}`);
+    let first;
+    let last;
+    let made = 0;
+    for (let round = 0; made < MAX_OUTCOMES + 200; round += 1) {
+      for (const id of households) {
+        for (let index = 0; index < 20; index += 1) {
+          const created = pairing.create(start(pairing, id), { network: `net-${round}-${id}-${Math.floor(index / 5)}`, userAgent: TIZEN_AGENT });
+          assert.equal(created.status, 'created', created.status);
+          pairing.approve({ householdId: id, origin: ORIGIN_A, cookies: [`secret-${id}`], code: created.code });
+          last = { id, code: created.code };
+          first ??= last;
+          made += 1;
+        }
+      }
+      clock.advance(CLAIM_WINDOW_MS);
+    }
+    assert.equal(pairing.outcomes, MAX_OUTCOMES);
+    const ask = ({ id, code }) => pairing.outcome({ householdId: id, origin: ORIGIN_A, cookies: [`secret-${id}`], code }).status;
+    assert.deepEqual([ask(first), ask(last)], ['missing', 'outcome']);
+  });
+
   it('holds a token only for a household that used pairing since its last ending, and never revives what was bound to an ended one', () => {
     const store = fakeStore(['grove', 'mill']);
     const { pairing, clock } = pairingOn(store);
@@ -229,6 +347,86 @@ describe('TV pairing: on a household address', { timeout: 60_000 }, () => {
     assert.equal(status.json().unlocked, true);
     assert.equal(status.json().device.label, 'Samsung TV');
     assert.equal(status.json().pairing, true);
+  });
+
+  it('tells the approving browser what came of its code: waiting, then paired once the TV has its session', async (t) => {
+    const app = await pairingApp(t);
+    const { cookie } = await unlock(app);
+    const pairing = await newPairing(app);
+    app.clock.advance(5000);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), NOT_FOUND, 'not approved: nothing to say');
+    assert.equal((await approve(app, cookie, pairing.code)).status, 200);
+    const waiting = await outcome(app, cookie, pairing.code);
+    assert.deepEqual([waiting.status, waiting.json(), waiting.headers['cache-control']], [200, { outcome: 'waiting' }, 'no-store']);
+    assert.equal((await claim(app, pairing.pairing)).json().status, 'paired');
+    assert.deepEqual((await outcome(app, cookie, pairing.code.toLowerCase())).json(), { outcome: 'paired' });
+    // Cross-origin: refused before its body, as look and approve.
+    const cross = await outcome(app, cookie, pairing.code, { headers: { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' } });
+    assert.equal(cross.status, 403);
+  });
+
+  it('says failed when the TV never claims (Back pressed on the TV, or the TV off or offline): 30 s after the approval, and the code is ended', async (t) => {
+    const app = await pairingApp(t);
+    const { cookie } = await unlock(app);
+    const pairing = await newPairing(app);
+    app.clock.advance(5000);
+    assert.deepEqual((await claim(app, pairing.pairing)).json(), { status: 'waiting' });
+    // Back on the TV: it asks no more. The code is approved all the same.
+    assert.equal((await approve(app, cookie, pairing.code)).status, 200);
+    app.clock.advance(CLAIM_WINDOW_MS - 1);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'waiting' });
+    app.clock.advance(1);
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'failed' });
+    assert.deepEqual((await claim(app, pairing.pairing)).json(), ENDED, 'a TV that comes back later gets the code ended');
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'failed' });
+    assert.deepEqual((await devices(app)).map((device) => device.label), ['Web browser'], 'nothing paired');
+    // A new code from the same browser, without the password again.
+    const next = await newPairing(app);
+    assert.equal((await approve(app, cookie, next.code)).status, 200);
+    app.clock.advance(5000);
+    assert.equal((await claim(app, next.pairing)).json().status, 'paired');
+    assert.deepEqual((await outcome(app, cookie, next.code)).json(), { outcome: 'paired' });
+  });
+
+  it('pairs a claim at 29.999 s after the approval, and ends one at 30 s, with outcomes to match', async (t) => {
+    const app = await pairingApp(t);
+    const { cookie } = await unlock(app);
+    for (const [wait, expected] of [[CLAIM_WINDOW_MS - 1, 'paired'], [CLAIM_WINDOW_MS, 'failed']]) {
+      const pairing = await newPairing(app);
+      assert.equal((await approve(app, cookie, pairing.code)).status, 200);
+      app.clock.advance(wait);
+      const claimed = await claim(app, pairing.pairing);
+      assert.equal(claimed.status, expected === 'paired' ? 200 : 410, `${wait}: ${claimed.text}`);
+      assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: expected }, String(wait));
+    }
+  });
+
+  it('gives everyone else the one 404: another browser of the household, another household, another address, and a restart', async (t) => {
+    const app = await pairingApp(t, { addresses: { grove: { origin: 'https://grove.example.net', aliases: ['https://alias.example.net'] } }, tvHouseholds: ['grove', 'mill'] });
+    await turnOn(app, 'mill');
+    const { cookie } = await unlock(app);
+    const other = await unlock(app);
+    const pairing = await newPairing(app);
+    assert.equal((await approve(app, cookie, pairing.code)).status, 200);
+    const answers = [];
+    const miss = async (name, answered) => {
+      const answer = await answered;
+      assert.equal(answer.status, 404, `${name}: ${answer.text}`);
+      answers.push(answer.text);
+    };
+    await miss('another browser of the household', outcome(app, other.cookie, pairing.code));
+    await miss('no cookie', member(app, 'POST', `${PAIRINGS}/outcome`, { headers: SAME_ORIGIN, body: { code: pairing.code } }));
+    await miss('another code', outcome(app, cookie, 'BBBB-BBBB'));
+    const millBrowser = await unlock(app, { host: HOST_B });
+    await miss('another household', outcome(app, millBrowser.cookie, pairing.code, { host: HOST_B }));
+    const aliasBrowser = await unlock(app, { host: 'alias.example.net' });
+    await miss('another address', outcome(app, aliasBrowser.cookie, pairing.code, { host: 'alias.example.net' }));
+    assert.equal(new Set(answers).size, 1, 'one answer');
+    assert.equal(answers[0], JSON.stringify(NOT_FOUND));
+    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'waiting' }, 'the approver still has it');
+    // Nothing of an outcome survives a restart: the page then says it could not confirm.
+    const restarted = await pairingApp(t, { stateFile: JSON.parse(await readFile(app.stateFile, 'utf8')), households: [], tvHouseholds: null, jellyfin: app.jellyfin, on: false });
+    await miss('after a restart', outcome(restarted, cookie, pairing.code));
   });
 
   it('lets the paired TV list profiles and sign one in through the membership check, and the administrator sign it out', async (t) => {
@@ -450,7 +648,7 @@ describe('TV pairing: on a household address', { timeout: 60_000 }, () => {
     assert.match(page.text, /<label for="code">/);
     assert.match(page.text, /<label for="password">/);
     for (const pathname of pairPagePaths()) assert.equal((await member(app, 'GET', pathname)).status, 200, pathname);
-    for (const words of ['not waiting to be approved here', 'Too many codes', 'not available on this address', 'open that address instead', 'TV approved', 'no longer signed in']) {
+    for (const words of ['not waiting to be approved here', 'Too many codes', 'not available on this address', 'open that address instead', 'Waiting for your TV', 'Your TV is paired', 'Choose your profile on the TV.', 'so it isn\u2019t paired', 'couldn\u2019t be confirmed', 'no longer signed in']) {
       assert.ok(PAIR_SCRIPT.includes(words) || page.text.includes(words), words);
     }
   });
@@ -479,6 +677,8 @@ describe('TV pairing: on a household address', { timeout: 60_000 }, () => {
     const { cookie } = await unlock(app);
     const { pairing, secret } = await pairTv(app, cookie);
     await look(app, cookie, pairing.code);
+    await outcome(app, cookie, pairing.code);
+    await outcome(app, cookie, 'BBBB-BBBB');
     await claim(app, pairing.pairing);
     await member(app, 'GET', `/Users/Public?x=${pairing.pairing}`);
     const text = logged.join('\n');
