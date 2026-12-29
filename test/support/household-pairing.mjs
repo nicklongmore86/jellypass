@@ -49,6 +49,11 @@ export function approve(app, cookie, code, { host = HOST_A, headers = {} } = {})
   return member(app, 'POST', `${PAIRINGS}/approve`, { host, headers: { ...SAME_ORIGIN, Cookie: cookie, ...headers }, body: { code } });
 }
 
+/** What came of `code`, asked by the browser with `cookie` (the approval page after Approve). */
+export function outcome(app, cookie, code, { host = HOST_A, headers = {} } = {}) {
+  return member(app, 'POST', `${PAIRINGS}/outcome`, { host, headers: { ...SAME_ORIGIN, Cookie: cookie, ...headers }, body: { code } });
+}
+
 /** A new pairing on `host`: its answer's body. */
 export async function newPairing(app, options) {
   const answer = await create(app, options);

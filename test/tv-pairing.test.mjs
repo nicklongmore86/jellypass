@@ -12,6 +12,7 @@ import path from 'node:path';
 import { before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import jsQR from 'jsqr';
 import { parseHTML } from 'linkedom';
 import { makeTempDir } from './support/temp-dir.mjs';
 
@@ -52,6 +53,7 @@ before(async () => {
   const entry = [
     `export * from ${JSON.stringify(path.join(ROOT, 'tv', 'src', 'tv-pairing.ts'))};`,
     `export * from ${JSON.stringify(path.join(ROOT, 'tv', 'src', 'tv-pairing-screen.ts'))};`,
+    `export { encodeQr, QUIET_ZONE } from ${JSON.stringify(path.join(ROOT, 'tv', 'src', 'qr.ts'))};`,
     `export { loginServerAddress, reenterLogin } from ${JSON.stringify(path.join(ROOT, 'tv', 'src', 'jellyfin-web.ts'))};`,
     `export { serverOrigin, startLoader } from ${JSON.stringify(path.join(ROOT, 'tv', 'samsung', 'loader.ts'))};`,
   ].join('\n');
@@ -787,6 +789,108 @@ describe('TV pairing on the Samsung app: the fetch wrapper', () => {
   });
 });
 
+/**
+ * What jsQR (an independent decoder, a dev dependency) reads from `dark` (rows of booleans, quiet zone included or not:
+ * `quiet` modules of white are added around it), drawn at `scale` pixels a module: its text and version, or null.
+ */
+function decode(dark, { quiet = 4, scale = 3 } = {}) {
+  const n = dark.length + 2 * quiet;
+  const side = n * scale;
+  const data = new Uint8ClampedArray(side * side * 4).fill(255);
+  for (let y = 0; y < dark.length; y += 1) {
+    for (let x = 0; x < dark.length; x += 1) {
+      if (!dark[y][x]) continue;
+      for (let dy = 0; dy < scale; dy += 1) {
+        for (let dx = 0; dx < scale; dx += 1) {
+          const at = (((y + quiet) * scale + dy) * side + (x + quiet) * scale + dx) * 4;
+          data[at] = 0;
+          data[at + 1] = 0;
+          data[at + 2] = 0;
+        }
+      }
+    }
+  }
+  const found = jsQR(data, side, side, { inversionAttempts: 'dontInvert' });
+  return found ? { text: found.data, version: found.version } : null;
+}
+
+/**
+ * The drawn QR code read back from the screen's SVG, as the numbers in its attributes (never a node in an assertion):
+ * its size, viewBox, the white square's size, and the dark modules (from the path's runs) as rows including the quiet
+ * zone; `outside` counts dark modules drawn in the quiet zone.
+ */
+function drawnQr(root) {
+  const svg = root.querySelector('svg');
+  if (!svg) return null;
+  const modules = Number(/^0 0 (\d+) \1$/.exec(svg.getAttribute('viewBox'))?.[1]);
+  const rect = svg.querySelector('rect');
+  const dark = [];
+  for (let y = 0; y < modules; y += 1) dark.push(new Array(modules).fill(false));
+  let outside = 0;
+  const d = svg.querySelector('path').getAttribute('d');
+  const runs = d.match(/M\d+ \d+h\d+v1h-\d+z/g) ?? [];
+  assert.equal(runs.join(''), d, 'the path is runs only');
+  for (const run of runs) {
+    const [, x, y, length] = /^M(\d+) (\d+)h(\d+)/.exec(run).map(Number);
+    for (let i = 0; i < length; i += 1) {
+      if (x + i < 4 || y < 4 || x + i >= modules - 4 || y >= modules - 4) outside += 1;
+      dark[y][x + i] = true;
+    }
+  }
+  return {
+    width: svg.getAttribute('width'), height: svg.getAttribute('height'), modules, outside,
+    white: [rect.getAttribute('width'), rect.getAttribute('height'), rect.getAttribute('fill')].join(' '),
+    dark: svg.querySelector('path').getAttribute('fill'), crisp: svg.getAttribute('shape-rendering'),
+    role: svg.getAttribute('role'), label: svg.getAttribute('aria-label'),
+    rows: dark,
+  };
+}
+
+describe('TV pairing on the Samsung app: the QR encoder', () => {
+  it('makes what an independent decoder reads back exactly, in every version and with every mask, at level M', () => {
+    let checked = 0;
+    const versions = new Set();
+    for (let length = 1; length <= 2331; length += length < 400 ? 3 : 97) {
+      const text = `https://${'h'.repeat(Math.max(1, length - 45))}/jellypass/household/pair#BCDF-GHJK`.slice(0, Math.max(length, 1));
+      for (const mask of [undefined, 0, 1, 2, 3, 4, 5, 6, 7]) {
+        if (mask !== undefined && length > 400 && mask % 3) continue;
+        const symbol = mod.encodeQr(text, mask);
+        const read = decode(symbol.dark, { scale: symbol.size > 100 ? 2 : 3 });
+        assert.equal(read?.text, text, `length ${text.length}, mask ${mask}`);
+        assert.equal(read.version, symbol.version);
+        assert.equal(symbol.size, symbol.version * 4 + 17);
+        if (mask !== undefined) assert.equal(symbol.mask, mask);
+        versions.add(symbol.version);
+        checked += 1;
+      }
+    }
+    assert.ok(versions.size >= 30, `versions ${[...versions].join(',')}`);
+    assert.ok(checked > 1000);
+    // The capacity at level M: 14 bytes in version 1, 2331 in version 40, nothing beyond.
+    assert.equal(mod.encodeQr('x'.repeat(14)).version, 1);
+    assert.equal(mod.encodeQr('x'.repeat(15)).version, 2);
+    assert.equal(mod.encodeQr('x'.repeat(2331)).version, 40);
+    assert.equal(mod.encodeQr('x'.repeat(2332)), undefined);
+  });
+
+  it('encodes text as UTF-8, and chooses the same mask for the same text', () => {
+    for (const text of ['https://example.test/pair#BCDF-GHJK', 'caf\u00e9 \u2603 \ud83d\udcfa', '']) {
+      const symbol = mod.encodeQr(text);
+      assert.equal(decode(symbol.dark)?.text, text, text);
+      assert.equal(mod.encodeQr(text).mask, symbol.mask);
+    }
+  });
+
+  it('holds the longest household address with its code in version 13 or less', () => {
+    const host = ['a'.repeat(63), 'b'.repeat(63), 'c'.repeat(63), 'd'.repeat(53), 'example'].join('.');
+    assert.equal(host.length, 253);
+    const link = `https://${host}/jellypass/household/pair#BCDF-GHJK`;
+    const symbol = mod.encodeQr(link);
+    assert.ok(symbol.version <= 13, String(symbol.version));
+    assert.equal(decode(symbol.dark)?.text, link);
+  });
+});
+
 describe('TV pairing on the Samsung app: the screen', () => {
   function page() {
     const { document, window } = parseHTML('<!DOCTYPE html><html class="layout-tv"><head></head><body><div id="loginPage"><input id="txtManualName"></div></body></html>');
@@ -889,6 +993,140 @@ describe('TV pairing on the Samsung app: the screen', () => {
     p.screen.update();
     assert.ok(p.root().textContent.includes('Try again in about 1 minute.'));
     assert.equal(p.root().querySelector('button').textContent, 'Try again');
+  });
+});
+
+describe('TV pairing on the Samsung app: the QR code', () => {
+  const LINK = `${ORIGIN}/jellypass/household/pair#BCDF-GHJK`;
+  function page(screen = { innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 }) {
+    const { document, window } = parseHTML('<!DOCTYPE html><html class="layout-tv"><head></head><body></body></html>');
+    Object.assign(window, screen);
+    const w = world();
+    const screenView = new mod.TvPairingScreen(document, w.pairing);
+    const root = () => document.querySelector('[data-jellypass-tv-pairing]');
+    return { document, window, w, screen: screenView, root, svgs: () => document.querySelectorAll('svg').length };
+  }
+  async function coded(p, created = CREATED) {
+    p.w.pairing.loginShown(ORIGIN);
+    await p.w.answer('GET', '/jellypass/household/v1/status', 200, LOCKED);
+    p.w.pairing.press();
+    await p.w.answer('POST', '/jellypass/household/v1/pairings', 201, created);
+    p.screen.update();
+  }
+
+  it('draws beside the code a QR code of the approval page\'s address with the code after #, read back exactly by an independent decoder', async () => {
+    const p = page();
+    await coded(p);
+    const qr = drawnQr(p.root());
+    assert.equal(decode(qr.rows, { quiet: 0 })?.text, LINK);
+    assert.equal(qr.outside, 0, 'the quiet zone is white');
+    assert.equal(qr.white, `${qr.modules} ${qr.modules} #fff`, 'white under every module and the quiet zone');
+    assert.equal(qr.dark, '#000');
+    assert.equal(qr.crisp, 'crispEdges');
+    assert.equal(qr.role, 'img');
+    assert.equal(qr.label, `QR code. It opens ${ORIGIN}/jellypass/household/pair with the code B C D F - G H J K filled in.`);
+    const text = p.root().textContent;
+    assert.equal(text.indexOf(HANDLE), -1, 'never the handle');
+    assert.ok(!p.root().querySelector('svg').getAttribute('aria-label').includes(HANDLE));
+    assert.ok(text.includes('Scan with a phone camera'));
+    assert.ok(text.includes('Or, on a phone or computer, open'));
+    assert.equal(p.root().querySelector('.jellypass-tv-pairing-address').textContent, `${ORIGIN}/jellypass/household/pair`, 'the address stays as text');
+    assert.equal(p.root().querySelector('.jellypass-tv-pairing-code').textContent, 'BCDF-GHJK', 'the code stays as text');
+    assert.ok(p.root().classList.contains('jellypass-tv-pairing-with-qr'));
+    assert.equal(p.svgs(), 1);
+  });
+
+  it('takes the most whole screen pixels per module that fit half the height and a third of the width, at 720p and 1080p', async () => {
+    const symbol = mod.encodeQr(LINK);
+    const modules = symbol.size + 8;
+    for (const [screen, pixels] of [
+      [{ innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 }, Math.floor(360 / modules)],
+      [{ innerWidth: 1920, innerHeight: 1080, devicePixelRatio: 1 }, Math.floor(540 / modules)],
+      [{ innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1.5 }, Math.floor(540 / modules)],
+      [{ innerWidth: 960, innerHeight: 1080, devicePixelRatio: 1 }, Math.floor(307.2 / modules)],
+      // None given (linkedom's window is shared by its documents, so each is set): 1280 by 720 at one pixel per pixel.
+      [{ innerWidth: undefined, innerHeight: undefined, devicePixelRatio: undefined }, Math.floor(360 / modules)],
+    ]) {
+      const p = page(screen);
+      await coded(p);
+      const qr = drawnQr(p.root());
+      const ratio = screen.devicePixelRatio ?? 1;
+      assert.equal(qr.modules, modules);
+      assert.equal(qr.width, String((pixels * modules) / ratio), JSON.stringify(screen));
+      assert.equal(qr.height, qr.width);
+      assert.ok(pixels >= 2);
+      // Each module is a whole number of screen pixels.
+      assert.equal((Number(qr.width) * ratio) % modules, 0);
+    }
+  });
+
+  it('keeps the longest household address: the QR code still fits at 720p, and the address is drawn smaller', async () => {
+    const host = ['a'.repeat(63), 'b'.repeat(63), 'c'.repeat(63), 'd'.repeat(53), 'example'].join('.');
+    const origin = `https://${host}`;
+    const { document, window } = parseHTML('<!DOCTYPE html><html class="layout-tv"><head></head><body></body></html>');
+    Object.assign(window, { innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 });
+    // A view as the owner makes it for that address (the screen draws views; the owner is tested above).
+    const pairing = { view: { kind: 'code', code: 'BCDF-GHJK', address: `${origin}/jellypass/household/pair`, minutes: 10, trouble: false }, press() {}, back() {} };
+    new mod.TvPairingScreen(document, pairing).update();
+    const root = document.querySelector('[data-jellypass-tv-pairing]');
+    const qr = drawnQr(root);
+    assert.equal(decode(qr.rows, { quiet: 0 })?.text, `${origin}/jellypass/household/pair#BCDF-GHJK`);
+    assert.ok(Number(qr.width) <= 360);
+    assert.ok(root.querySelector('.jellypass-tv-pairing-address').classList.contains('jellypass-tv-pairing-address-long'));
+  });
+
+  it('works as before, text only, where no QR code can be drawn: a screen too small for it, or no SVG', async () => {
+    const small = page({ innerWidth: 160, innerHeight: 90, devicePixelRatio: 1 });
+    await coded(small);
+    assert.equal(small.svgs(), 0);
+    assert.ok(small.root().textContent.includes('On a phone or computer, open'));
+    assert.ok(!small.root().textContent.includes('Scan'));
+    assert.equal(small.root().querySelector('.jellypass-tv-pairing-code').textContent, 'BCDF-GHJK');
+    assert.ok(!small.root().classList.contains('jellypass-tv-pairing-with-qr'));
+    const noSvg = page();
+    noSvg.document.createElementNS = () => { throw new Error('no SVG'); };
+    await coded(noSvg);
+    assert.equal(noSvg.root().getAttribute('data-jellypass-tv-pairing'), 'code');
+    assert.ok(noSvg.root().textContent.includes('On a phone or computer, open'));
+    assert.equal(noSvg.root().querySelector('.jellypass-tv-pairing-address').textContent, `${ORIGIN}/jellypass/household/pair`);
+  });
+
+  it('goes with its code: Back, expiry, an ended code, a server change; a new code\'s QR code is the new one, never the older', async () => {
+    const p = page();
+    await coded(p);
+    assert.equal(p.svgs(), 1);
+    // A claim with no answer: the code stays, and so does its QR code.
+    await p.w.advance(5000);
+    await p.w.fail();
+    p.screen.update();
+    assert.equal(p.root().textContent.includes('Still trying'), true);
+    assert.equal(decode(drawnQr(p.root()).rows, { quiet: 0 })?.text, LINK);
+    assert.equal(p.svgs(), 1);
+    p.w.pairing.back();
+    p.screen.update();
+    assert.deepEqual([p.root().getAttribute('data-jellypass-tv-pairing'), p.svgs()], ['offer', 0], 'Back');
+    p.w.pairing.press();
+    await p.w.answer('POST', '/jellypass/household/v1/pairings', 201, { ...CREATED, pairing: HANDLE_2, code: 'LMNP-QRST' });
+    p.screen.update();
+    assert.equal(p.svgs(), 1);
+    assert.equal(decode(drawnQr(p.root()).rows, { quiet: 0 })?.text, `${ORIGIN}/jellypass/household/pair#LMNP-QRST`, 'the new code');
+    await p.w.advance(5000);
+    await p.w.answer('POST', claimPath, 410, { error: 'pairing_ended' });
+    p.screen.update();
+    assert.deepEqual([p.root().getAttribute('data-jellypass-tv-pairing'), p.svgs()], ['ended', 0], 'an ended code');
+    p.w.pairing.press();
+    await p.w.answer('POST', '/jellypass/household/v1/pairings', 201, CREATED);
+    p.screen.update();
+    assert.equal(p.svgs(), 1);
+    await p.w.advance(600_000);
+    p.screen.update();
+    assert.deepEqual([p.root().getAttribute('data-jellypass-tv-pairing'), p.svgs()], ['ended', 0], 'expired');
+    p.w.pairing.press();
+    await p.w.answer('POST', '/jellypass/household/v1/pairings', 201, CREATED);
+    p.screen.update();
+    p.w.pairing.loginShown(OTHER);
+    p.screen.update();
+    assert.deepEqual([p.root() === null, p.svgs()], [true, 0], 'a server change');
   });
 });
 

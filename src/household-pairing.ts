@@ -10,7 +10,11 @@
  * synchronous step, a claim being saved included (its token is gone), and nothing brings them back.
  *
  * Every operation here is synchronous: create, look, approve, claim (which takes an approved pairing out of both indexes
- * before its session is saved) and end. The gateway parses requests, calls these and writes the answers; the claim's
+ * before its session is saved), settle, outcome and end.
+ *
+ * An approved code must be claimed within {@link CLAIM_WINDOW_MS} of its approval, or it ends as an expired one does. The
+ * approving browser can ask what came of the code it approved (`outcome`): waiting, paired (only once the claim's session
+ * was published, set in that same step by `settle`) or failed. Outcomes are kept in memory, briefly and bounded. The gateway parses requests, calls these and writes the answers; the claim's
  * one asynchronous step is the store's own pending session, its first save and its synchronous publish (LoginGrant).
  *
  * Nothing secret is stored or logged: a handle as SHA-256 only, and neither handles nor codes are ever logged.
@@ -27,6 +31,15 @@ export const CODE_LENGTH = 8;
 /** A pairing's life, and how often (in seconds) the TV may ask whether it was approved. */
 export const PAIRING_LIFETIME_MS = 10 * 60 * 1000;
 export const POLL_INTERVAL_SECONDS = 5;
+/**
+ * How long an approved code waits for its TV's claim, in milliseconds (O1). The TV asks every interval, one request at a
+ * time with a 15 s limit, and a 429 waits at most the interval, so in normal use it claims within 25 s of an approval.
+ */
+export const CLAIM_WINDOW_MS = 30 * 1000;
+/** How long the approving browser can read what came of a code, from its approval: enough for a phone that slept a while. */
+export const OUTCOME_KEEP_MS = 15 * 60 * 1000;
+/** The most outcomes kept; past it the oldest is forgotten (its browser is told it can't be confirmed). */
+export const MAX_OUTCOMES = 1000;
 /** The least time between two claims of one pairing: the interval, less a second for the network's jitter. */
 const MIN_POLL_GAP_MS = (POLL_INTERVAL_SECONDS - 1) * 1000;
 
@@ -54,6 +67,24 @@ interface Pairing {
   readonly network: string;
   lastPoll: number;
   approved: boolean;
+  /** When it was approved, and by which device session (set together with `approved`). */
+  approvedAt: number;
+  approverId: string | undefined;
+}
+
+/**
+ * What came of an approved code, for the browser that approved it: `waiting` for the claim, `claimed` while its session
+ * is saved (shown as waiting), then `paired` (published) or `failed`. Bound to the household, address and approving
+ * session; dropped `OUTCOME_KEEP_MS` after the approval.
+ */
+interface Outcome {
+  readonly householdId: string;
+  readonly origin: string;
+  readonly approverId: string;
+  readonly approvedAt: number;
+  /** When the code would have expired: a waiting outcome is failed from then, or from the end of the claim window. */
+  readonly endsAt: number;
+  state: 'waiting' | 'claimed' | 'paired' | 'failed';
 }
 
 /** What a pairing is bound to, captured as its request arrives and checked again before anything is decided. */
@@ -69,6 +100,8 @@ export interface PairingStart {
 export interface ClaimTicket extends PairingStart {
   readonly label: string;
   readonly expiresAt: number;
+  /** Its code, for settle(): internal, never in an answer. */
+  readonly code: string;
 }
 
 export type CreateResult =
@@ -81,6 +114,9 @@ export type LookResult =
   | Miss;
 
 export type ApproveResult = { status: 'approved' } | Miss;
+
+/** What came of an approved code (O2), for the session that approved it; `missing` for anyone else or anything else. */
+export type OutcomeResult = { status: 'outcome'; outcome: 'waiting' | 'paired' | 'failed' } | { status: 'missing' };
 
 /** Why a code cannot be looked up or approved: pairing is off here, the browser is not signed in, no such code, or too many misses. */
 export type Miss = { status: 'unavailable' | 'signed_out' | 'missing' } | { status: 'limited'; retryAfterSeconds: number };
@@ -131,6 +167,8 @@ export class HouseholdPairing {
   readonly #now: () => number;
   readonly #byHandle = new Map<string, Pairing>();
   readonly #byCode = new Map<string, Pairing>();
+  /** Outcomes of approved codes, by code, oldest first (a code is never reused while its outcome is kept). */
+  readonly #outcomes = new Map<string, Outcome>();
   /**
    * Each household's token, an identity that every start, pairing and ticket is bound to. Made by the first begin after
    * the household's last ending and deleted by end, so whatever was bound before can never hold again (a token is
@@ -184,7 +222,7 @@ export class HouseholdPairing {
     if (live.length >= MAX_LIVE) return limited(live);
     let code: string;
     do code = Array.from({ length: CODE_LENGTH }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join('');
-    while (this.#byCode.has(code));
+    while (this.#byCode.has(code) || this.#outcomes.has(code));
     const handle = `jpp_${randomBytes(32).toString('base64url')}`;
     const pairing: Pairing = {
       ...start,
@@ -195,6 +233,8 @@ export class HouseholdPairing {
       network: input.network,
       lastPoll: now,
       approved: false,
+      approvedAt: 0,
+      approverId: undefined,
     };
     this.#byHandle.set(pairing.handleHash, pairing);
     this.#byCode.set(code, pairing);
@@ -211,15 +251,67 @@ export class HouseholdPairing {
 
   /**
    * THE decision (P5), in one synchronous step: the approving browser's device session live now (its one device cookie,
-   * on this address), and the code live and still waiting on this address. The first approval wins, and it is final for
-   * the code's life: the approver signing out later does not undo it, and nothing about the approver is checked again.
-   * The caller has refused a request from another origin before reading its body.
+   * on this address), and the code live and still waiting on this address. The first approval wins: the approver signing
+   * out later does not undo it, and nothing about the approver is checked again. Its TV must claim it within
+   * {@link CLAIM_WINDOW_MS} (O1), or it ends. Its outcome starts as waiting. The caller has refused a request from another
+   * origin before reading its body.
    */
   public approve(input: { householdId: string; origin: string; cookies: readonly string[]; code: string }): ApproveResult {
     const found = this.#approvable(input);
     if (found.status !== 'found') return found;
-    found.pairing.approved = true;
+    const { pairing, sessionId } = found;
+    const now = this.#now();
+    pairing.approved = true;
+    pairing.approvedAt = now;
+    pairing.approverId = sessionId;
+    this.#purgeOutcomes(now);
+    while (this.#outcomes.size >= MAX_OUTCOMES) this.#outcomes.delete(this.#outcomes.keys().next().value as string);
+    this.#outcomes.set(pairing.code, {
+      householdId: pairing.householdId,
+      origin: pairing.origin,
+      approverId: sessionId,
+      approvedAt: now,
+      endsAt: Math.min(now + CLAIM_WINDOW_MS, pairing.createdAt + PAIRING_LIFETIME_MS),
+      state: 'waiting',
+    });
     return { status: 'approved' };
+  }
+
+  /**
+   * What came of `code` (O2, O3), for the device session that approved it, on this address: waiting (not claimed yet, or
+   * claimed and being saved), paired (its session was published) or failed (not claimed in time, a failed save, an
+   * ending, the TV switch turned off). Also once pairing is no longer available here, as long as that session is still
+   * live (the TV switch off ends no session; anything that ends household access ends it, and then it is `missing`).
+   * Anyone else, any other code, and a code whose outcome is no longer kept: `missing`. It decides and changes nothing,
+   * and counts no miss.
+   */
+  public outcome(input: { householdId: string; origin: string; cookies: readonly string[]; code: string }): OutcomeResult {
+    if (this.#store.householdLogin(input.householdId)?.required !== true) return { status: 'missing' };
+    const distinct = [...new Set(input.cookies)];
+    const session = distinct.length === 1 ? this.#store.loginSession(input.householdId, input.origin, secretHash(distinct[0] as string)) : undefined;
+    const code = normalizeCode(input.code);
+    const kept = code === undefined ? undefined : this.#outcomes.get(code);
+    const now = this.#now();
+    if (!session || !kept || kept.householdId !== input.householdId || kept.origin !== input.origin || kept.approverId !== session.id || now - kept.approvedAt >= OUTCOME_KEEP_MS) {
+      return { status: 'missing' };
+    }
+    if (kept.state === 'paired' || kept.state === 'failed') return { status: 'outcome', outcome: kept.state };
+    if (kept.state === 'waiting') {
+      // Not claimed yet: failed as soon as it can no longer be claimed (its window over, or what it was bound to changed).
+      const pairing = this.#byCode.get(code as string);
+      if (now >= kept.endsAt || !pairing || !pairing.approved || pairing.approverId !== kept.approverId || !this.#holds(pairing)) return { status: 'outcome', outcome: 'failed' };
+    }
+    return { status: 'outcome', outcome: 'waiting' };
+  }
+
+  /**
+   * Whether an outcome is kept for an approval on this household's address (so that, where pairing is no longer
+   * available, the gateway reads the outcome route's body only then, and otherwise answers exactly as before).
+   */
+  public keepsOutcome(householdId: string, origin: string): boolean {
+    const now = this.#now();
+    for (const kept of this.#outcomes.values()) if (kept.householdId === householdId && kept.origin === origin && now - kept.approvedAt < OUTCOME_KEEP_MS) return true;
+    return false;
   }
 
   /**
@@ -237,9 +329,19 @@ export class HouseholdPairing {
     }
     pairing.lastPoll = now;
     if (!pairing.approved) return { status: 'waiting' };
-    this.#remove(pairing);
-    const { householdId, origin, generation, passwordHash, token, label } = pairing;
-    return { status: 'approved', ticket: { householdId, origin, generation, passwordHash, token, label, expiresAt: pairing.createdAt + PAIRING_LIFETIME_MS } };
+    this.#remove(pairing, true);
+    const { householdId, origin, generation, passwordHash, token, label, code } = pairing;
+    return { status: 'approved', ticket: { householdId, origin, generation, passwordHash, token, label, code, expiresAt: pairing.createdAt + PAIRING_LIFETIME_MS } };
+  }
+
+  /**
+   * What came of a claimed code's session: `paired` only when the caller has just published it, in the same synchronous
+   * step; otherwise (a failed save, a change, an answer that could not be delivered) `failed`. Only a claimed outcome
+   * changes, once.
+   */
+  public settle(ticket: ClaimTicket, paired: boolean): void {
+    const kept = this.#outcomes.get(ticket.code);
+    if (kept && kept.state === 'claimed' && kept.householdId === ticket.householdId && kept.origin === ticket.origin) kept.state = paired ? 'paired' : 'failed';
   }
 
   /**
@@ -276,6 +378,8 @@ export class HouseholdPairing {
     for (const householdId of householdIds) {
       this.#tokens.delete(householdId);
       for (const pairing of [...this.#byHandle.values()]) if (pairing.householdId === householdId) this.#remove(pairing);
+      // A claim being saved can no longer be published (its token is gone): failed now.
+      for (const kept of this.#outcomes.values()) if (kept.householdId === householdId && kept.state === 'claimed') kept.state = 'failed';
     }
   }
 
@@ -284,13 +388,18 @@ export class HouseholdPairing {
     return this.#byHandle.size;
   }
 
+  /** How many outcomes are kept now (for tests). */
+  public get outcomes(): number {
+    return this.#outcomes.size;
+  }
+
   /** How many households have a token now (for tests). */
   public get tokens(): number {
     return this.#tokens.size;
   }
 
   /** The approving session and the pairing a code names, or why there is none; a miss is counted. */
-  #approvable(input: { householdId: string; origin: string; cookies: readonly string[]; code: string }): { status: 'found'; pairing: Pairing } | Miss {
+  #approvable(input: { householdId: string; origin: string; cookies: readonly string[]; code: string }): { status: 'found'; pairing: Pairing; sessionId: string } | Miss {
     if (!this.available(input.householdId, input.origin)) return { status: 'unavailable' };
     const distinct = [...new Set(input.cookies)];
     const session = distinct.length === 1 ? this.#store.loginSession(input.householdId, input.origin, secretHash(distinct[0] as string)) : undefined;
@@ -306,7 +415,7 @@ export class HouseholdPairing {
       this.#misses.increment(session.id);
       return { status: 'missing' };
     }
-    return { status: 'found', pairing };
+    return { status: 'found', pairing, sessionId: session.id };
   }
 
   /** Whether what a pairing (or its start, or its ticket) was bound to still holds. */
@@ -324,15 +433,29 @@ export class HouseholdPairing {
     return token;
   }
 
-  /** Drops expired pairings, and any whose household changed (they could never be used again). */
+  /**
+   * Drops expired pairings, approved ones not claimed within {@link CLAIM_WINDOW_MS} (O1), and any whose household
+   * changed (they could never be used again); and outcomes no longer kept.
+   */
   #purge(now: number): void {
     for (const pairing of [...this.#byHandle.values()]) {
-      if (pairing.createdAt + PAIRING_LIFETIME_MS <= now || !this.#holds(pairing)) this.#remove(pairing);
+      if (pairing.createdAt + PAIRING_LIFETIME_MS <= now || (pairing.approved && pairing.approvedAt + CLAIM_WINDOW_MS <= now) || !this.#holds(pairing)) this.#remove(pairing);
+    }
+    this.#purgeOutcomes(now);
+  }
+
+  #purgeOutcomes(now: number): void {
+    for (const [code, kept] of this.#outcomes) {
+      if (now - kept.approvedAt < OUTCOME_KEEP_MS) break;
+      this.#outcomes.delete(code);
     }
   }
 
-  #remove(pairing: Pairing): void {
+  /** Takes a pairing out of both indexes: by its claim (`claimed`), or as it ends, which fails an approved one's outcome. */
+  #remove(pairing: Pairing, claimed = false): void {
     this.#byHandle.delete(pairing.handleHash);
     if (this.#byCode.get(pairing.code) === pairing) this.#byCode.delete(pairing.code);
+    const kept = pairing.approved ? this.#outcomes.get(pairing.code) : undefined;
+    if (kept && kept.state === 'waiting' && kept.approverId === pairing.approverId) kept.state = claimed ? 'claimed' : 'failed';
   }
 }
