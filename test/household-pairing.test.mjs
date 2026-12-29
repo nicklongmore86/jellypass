@@ -213,9 +213,22 @@ describe('TV pairing: its parts', () => {
       ['another code', { code: 'BBBB-BBBB' }],
       ['not a code', { code: 'nonsense' }],
     ]) assert.equal(ask(input), 'missing', name);
+    // Household sign-in off (which also ends its sessions): nothing to say. The TV switch off ends no session: its
+    // approver is still told (failed, as it can no longer be claimed).
     store.logins.grove.required = false;
-    assert.equal(ask({}), 'unavailable');
+    assert.equal(ask({}), 'missing');
     store.logins.grove.required = true;
+    let tvOn = true;
+    const switched = new HouseholdPairing({ store, tvOn: () => tvOn, now: clock.read });
+    const offCode = switched.create(start(switched, 'grove'), { network: 'net-off', userAgent: TIZEN_AGENT });
+    switched.approve({ householdId: 'grove', origin: ORIGIN_A, cookies: ['secret-one'], code: offCode.code });
+    const askOff = (cookies) => switched.outcome({ householdId: 'grove', origin: ORIGIN_A, cookies, code: offCode.code });
+    assert.deepEqual(askOff(['secret-one']), { status: 'outcome', outcome: 'waiting' });
+    assert.equal(switched.keepsOutcome('grove', ORIGIN_A), true);
+    assert.equal(switched.keepsOutcome('mill', ORIGIN_A), false);
+    tvOn = false;
+    assert.deepEqual(askOff(['secret-one']), { status: 'outcome', outcome: 'failed' }, 'failed at once, not after 30 s');
+    assert.deepEqual(askOff(['secret-two']), { status: 'missing' });
     clock.advance(OUTCOME_KEEP_MS - 1);
     assert.equal(ask({}), 'outcome');
     clock.advance(1);
@@ -399,6 +412,49 @@ describe('TV pairing: on a household address', { timeout: 60_000 }, () => {
       assert.equal(claimed.status, expected === 'paired' ? 200 : 410, `${wait}: ${claimed.text}`);
       assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: expected }, String(wait));
     }
+  });
+
+  it('after the TV switch is turned off, still tells the approving browser its outcome; everyone else gets the 404 of a household without pairing', async (t) => {
+    const app = await pairingApp(t, { tvHouseholds: ['grove', 'mill'] });
+    const { cookie } = await unlock(app);
+    const other = await unlock(app);
+    const paired = await pairTv(app, cookie);
+    const waiting = await newPairing(app);
+    assert.equal((await approve(app, cookie, waiting.code)).status, 200);
+    assert.deepEqual((await outcome(app, cookie, waiting.code)).json(), { outcome: 'waiting' });
+    // What a household without pairing answers on that route, before the switch: the request every check below compares with.
+    const plain = async (headers, body = { code: waiting.code }, host = HOST_B) => {
+      const answer = await member(app, 'POST', `${PAIRINGS}/outcome`, { host, headers: { ...SAME_ORIGIN, ...headers }, body });
+      return [answer.status, answer.text];
+    };
+    const without = await plain({ Cookie: cookie });
+    assert.deepEqual(without, [404, JSON.stringify({ error: 'not_found' })]);
+    assert.equal((await adminCall(app, 'PUT', '/v1/groups/grove/features', { tvAddonEnabled: false })).status, 200);
+    // The approving browser (still signed in: the switch ends no session) is told what happened.
+    assert.deepEqual((await outcome(app, cookie, waiting.code)).json(), { outcome: 'failed' }, 'it can no longer be claimed');
+    assert.deepEqual((await outcome(app, cookie, paired.pairing.code.toLowerCase())).json(), { outcome: 'paired' });
+    assert.deepEqual((await claim(app, waiting.pairing)).status, 404, 'claims answer as without pairing');
+    // Everyone and everything else: exactly the answer of a household without pairing.
+    const grove = async (headers, body = { code: waiting.code }) => {
+      const answer = await member(app, 'POST', `${PAIRINGS}/outcome`, { headers: { ...SAME_ORIGIN, ...headers }, body });
+      return [answer.status, answer.text];
+    };
+    for (const [name, headers, body] of [
+      ['another browser', { Cookie: other.cookie }],
+      ['no cookie', {}],
+      ['two cookies', { Cookie: `${cookie}; ${other.cookie}` }],
+      ['another code', { Cookie: cookie }, { code: 'BBBB-BBBB' }],
+      ['a malformed body', { Cookie: cookie }, { code: 7 }],
+      ['another field', { Cookie: cookie }, { code: waiting.code, more: 1 }],
+      ['cross-origin', { Cookie: cookie, Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' }],
+    ]) assert.deepEqual(await grove(headers, body), without, name);
+    const wrongType = await member(app, 'POST', `${PAIRINGS}/outcome`, { headers: { ...SAME_ORIGIN, Cookie: cookie, 'Content-Type': 'text/plain' }, body: { code: waiting.code } });
+    assert.equal(wrongType.status, 415, 'as before: the type is checked first');
+    assert.deepEqual(await plain({ Cookie: cookie }), without, 'the household without pairing: unchanged');
+    // Turning household sign-in off ends every device session, the approving browser's too: then the same 404 (the page
+    // says it couldn't confirm).
+    assert.equal((await adminCall(app, 'PUT', '/v1/groups/grove/household-login', { required: false })).status, 200);
+    assert.deepEqual(await grove({ Cookie: cookie }), without);
   });
 
   it('gives everyone else the one 404: another browser of the household, another household, another address, and a restart', async (t) => {

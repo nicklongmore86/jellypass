@@ -989,6 +989,13 @@ export class HouseholdGateway {
     }
     if (request.method !== 'POST') return writeJson(response, 404, { error: 'not_found' });
     if (!/^application\/json\s*(?:;|$)/i.test(request.headers['content-type'] ?? '')) return writeJson(response, 415, { error: 'unsupported_media_type' });
+    if (route === `${PAIRINGS_PATH}/outcome` && this.#pairing && isSameOriginRequest(request) && this.#pairing.keepsOutcome(householdId, origin)) {
+      // Pairing is no longer available here (its TV switch turned off), but a code approved here earlier still has its
+      // outcome: the browser that approved it, still signed in, is told it (failed, or paired). Everyone else gets this
+      // household's ordinary 404 below, exactly as before.
+      if (await this.#lateOutcome(request, response, this.#pairing, householdId, origin)) return;
+      if (response.destroyed) return;
+    }
     if (route === `${HOUSEHOLD_LOGIN_PATH}/v1/sign-out`) {
       await readLimitedBody(request, MAX_UNLOCK_BODY_BYTES).catch(() => undefined);
       if (secrets.cookies.length > 0 && !isSameOriginRequest(request)) return writeJson(response, 403, { error: 'cross_origin_request_refused' });
@@ -1080,6 +1087,27 @@ export class HouseholdGateway {
    *   `{outcome: 'waiting' | 'paired' | 'failed'}`, for the device session that approved it only; `404
    *   pairing_not_found` for everyone and everything else. It decides and changes nothing.
    */
+  /**
+   * The outcome route where pairing is no longer available: answers (and returns true) only for the approving browser of
+   * a kept outcome; anything else (another browser, a malformed body, no such outcome) returns false and is answered as
+   * before.
+   */
+  async #lateOutcome(request: IncomingMessage, response: ServerResponse, pairing: HouseholdPairing, householdId: string, origin: string): Promise<boolean> {
+    let code: unknown;
+    try {
+      const parsed = JSON.parse((await readLimitedBody(request, MAX_PAIRING_BODY_BYTES)).toString('utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).some((key) => key !== 'code')) return false;
+      code = (parsed as Record<string, unknown>).code;
+    } catch {
+      return false;
+    }
+    if (response.destroyed || typeof code !== 'string' || code.length > MAX_CODE_INPUT) return false;
+    const result = pairing.outcome({ householdId, origin, cookies: deviceSecrets(request).cookies, code });
+    if (result.status !== 'outcome') return false;
+    writeJson(response, 200, { outcome: result.outcome });
+    return true;
+  }
+
   async #pairingRoute(request: IncomingMessage, response: ServerResponse, route: string, pairing: HouseholdPairing, householdId: string, origin: string): Promise<void> {
     const action = route === PAIRINGS_PATH ? 'create' : route.slice(PAIRINGS_PATH.length + 1);
     if (request.method !== 'POST' || !['create', 'claim', 'look', 'approve', 'outcome'].includes(action)) return writeJson(response, 404, { error: 'not_found' });
@@ -1140,7 +1168,7 @@ export class HouseholdGateway {
       case 'outcome': {
         const result = pairing.outcome({ householdId, origin, cookies: deviceSecrets(request).cookies, code: value as string });
         if (result.status === 'outcome') return writeJson(response, 200, { outcome: result.outcome });
-        return writeJson(response, 404, result.status === 'missing' ? { error: 'pairing_not_found' } : NOT_FOUND);
+        return writeJson(response, 404, { error: 'pairing_not_found' });
       }
       default: {
         const claimed = pairing.claim({ householdId, origin, handle: value as string });

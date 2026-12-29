@@ -116,7 +116,7 @@ export type LookResult =
 export type ApproveResult = { status: 'approved' } | Miss;
 
 /** What came of an approved code (O2), for the session that approved it; `missing` for anyone else or anything else. */
-export type OutcomeResult = { status: 'outcome'; outcome: 'waiting' | 'paired' | 'failed' } | { status: 'unavailable' | 'missing' };
+export type OutcomeResult = { status: 'outcome'; outcome: 'waiting' | 'paired' | 'failed' } | { status: 'missing' };
 
 /** Why a code cannot be looked up or approved: pairing is off here, the browser is not signed in, no such code, or too many misses. */
 export type Miss = { status: 'unavailable' | 'signed_out' | 'missing' } | { status: 'limited'; retryAfterSeconds: number };
@@ -278,13 +278,15 @@ export class HouseholdPairing {
   }
 
   /**
-   * What came of `code` (O2, O3), for the device session that approved it, on this address, while pairing is available:
-   * waiting (not claimed yet, or claimed and being saved), paired (its session was published) or failed (not claimed in
-   * time, a failed save, an ending). Anyone else, any other code, and a code whose outcome is no longer kept: `missing`.
-   * It decides and changes nothing, and counts no miss.
+   * What came of `code` (O2, O3), for the device session that approved it, on this address: waiting (not claimed yet, or
+   * claimed and being saved), paired (its session was published) or failed (not claimed in time, a failed save, an
+   * ending, the TV switch turned off). Also once pairing is no longer available here, as long as that session is still
+   * live (the TV switch off ends no session; anything that ends household access ends it, and then it is `missing`).
+   * Anyone else, any other code, and a code whose outcome is no longer kept: `missing`. It decides and changes nothing,
+   * and counts no miss.
    */
   public outcome(input: { householdId: string; origin: string; cookies: readonly string[]; code: string }): OutcomeResult {
-    if (!this.available(input.householdId, input.origin)) return { status: 'unavailable' };
+    if (this.#store.householdLogin(input.householdId)?.required !== true) return { status: 'missing' };
     const distinct = [...new Set(input.cookies)];
     const session = distinct.length === 1 ? this.#store.loginSession(input.householdId, input.origin, secretHash(distinct[0] as string)) : undefined;
     const code = normalizeCode(input.code);
@@ -294,8 +296,22 @@ export class HouseholdPairing {
       return { status: 'missing' };
     }
     if (kept.state === 'paired' || kept.state === 'failed') return { status: 'outcome', outcome: kept.state };
-    if (kept.state === 'waiting' && now >= kept.endsAt) return { status: 'outcome', outcome: 'failed' };
+    if (kept.state === 'waiting') {
+      // Not claimed yet: failed as soon as it can no longer be claimed (its window over, or what it was bound to changed).
+      const pairing = this.#byCode.get(code as string);
+      if (now >= kept.endsAt || !pairing || !pairing.approved || pairing.approverId !== kept.approverId || !this.#holds(pairing)) return { status: 'outcome', outcome: 'failed' };
+    }
     return { status: 'outcome', outcome: 'waiting' };
+  }
+
+  /**
+   * Whether an outcome is kept for an approval on this household's address (so that, where pairing is no longer
+   * available, the gateway reads the outcome route's body only then, and otherwise answers exactly as before).
+   */
+  public keepsOutcome(householdId: string, origin: string): boolean {
+    const now = this.#now();
+    for (const kept of this.#outcomes.values()) if (kept.householdId === householdId && kept.origin === origin && now - kept.approvedAt < OUTCOME_KEEP_MS) return true;
+    return false;
   }
 
   /**
