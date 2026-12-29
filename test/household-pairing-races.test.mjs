@@ -326,7 +326,8 @@ describe('TV pairing races: saves', { timeout: 60_000 }, () => {
     writes.release();
     await until(async () => (await devices(app)).length === 1, 'the abandoned session removed');
     assert.deepEqual((await devices(app)).map((device) => device.label), ['Web browser']);
-    assert.deepEqual((await outcome(app, cookie, pairing.code)).json(), { outcome: 'failed' }, 'the TV never got it');
+    // The session may be removed just before the claim settles: waiting until then, then failed, never paired.
+    await until(async () => (await outcome(app, cookie, pairing.code)).json().outcome === 'failed', 'the outcome failed (the TV never got it)');
     app.clock.advance(5000);
     assert.deepEqual((await claim(app, pairing.pairing)).json(), ENDED);
   });

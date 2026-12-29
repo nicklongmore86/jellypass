@@ -286,7 +286,8 @@ async function runImage(image) {
         await context.addInitScript(() => document.addEventListener('focusin', (event) => console.log(`focusin ${event.target.tagName}.${event.target.className} ${new Error().stack.split('\n').slice(2, 7).map((line) => line.replace(/^.*\/www\//, '').trim()).join(' | ')}`), true));
       }
       const page = context.pages()[0] ?? await context.newPage();
-      page.on('load', () => { pageLoads += 1; });
+      // DOMContentLoaded, not load: the deferred loader (and so the offer) runs before it, while load may come much later.
+      page.on('domcontentloaded', () => { pageLoads += 1; });
       page.on('pageerror', (error) => { errors.push(error.name); if (process.env.E2E_DEBUG) console.log(`pageerror: ${String(error.stack).slice(0, 600)}`); });
       // E2E_DEBUG=1 prints the page's console (a local debugging aid: it may show addresses, never run it in CI).
       if (process.env.E2E_DEBUG) page.on('console', (message) => console.log(`console.${message.type()}: ${message.text().slice(0, 300)}`));
@@ -334,7 +335,11 @@ async function runImage(image) {
       }
     };
     let phoneSignedIn = false;
-    const approveOnPhone = async (code, shots, link = `https://${GROVE}/jellypass/household/pair#${code}`) => {
+    /**
+     * Approves `code` on the phone page opened at `link`. `until`: 'paired' waits for the page to say the TV is paired;
+     * 'failed' for it to say the TV didn't connect (the code field back); 'none' returns once it waits for the TV.
+     */
+    const approveOnPhone = async (code, shots, link = `https://${GROVE}/jellypass/household/pair#${code}`, until = 'paired') => {
       // A fresh load each time, as from a new tab: a goto that changes only the hash would keep the page as it was.
       await phone.goto('about:blank');
       await phone.goto(link);
@@ -349,7 +354,15 @@ async function runImage(image) {
       check('the phone page shows the very code to approve (kept through the household password)', (await phone.textContent('#shown-code')) === code);
       if (shots) await shot(phone, '03-phone-confirm');
       await phone.click('#approve');
+      await phone.waitForSelector('#waiting:not([hidden])');
+      if (shots) await shot(phone, '04a-phone-waiting');
+      if (until === 'none') return;
+      if (until === 'failed') {
+        await phone.waitForSelector('#enter:not([hidden])', { timeout: 45_000 });
+        return;
+      }
       await phone.waitForSelector('#done:not([hidden])');
+      check('the phone page says the TV is paired (after the TV claimed it, not at Approve)', (await phone.textContent('#done')).includes('Your TV is paired') && (await phone.textContent('#done')).includes('Choose your profile on the TV.'));
       if (shots) await shot(phone, '04-phone-done');
     };
     const screenKind = (page) => page.evaluate(() => { const root = document.querySelector('[data-jellypass-tv-pairing]'); return root ? root.getAttribute('data-jellypass-tv-pairing') : null; });
@@ -452,7 +465,7 @@ async function runImage(image) {
     let held;
     const heldClaim = new Promise((resolve) => { held = resolve; });
     await tv.page.route('**/jellypass/household/v1/pairings/claim', (route) => held(route));
-    await approveOnPhone(secondCode, false);
+    await approveOnPhone(secondCode, false, undefined, 'none');
     const route = await heldClaim;
     await tv.page.keyboard.press('Escape');
     await waitFor('the offer after Back', async () => (await screenKind(tv.page)) === 'offer');
@@ -461,8 +474,56 @@ async function runImage(image) {
     check('Back during a poll: the late "paired" answer does nothing (offer, no secret, no profiles)', (await screenKind(tv.page)) === 'offer' && !(await hasSecret(tv.page)) && (await profiles(tv.page)).length === 0);
     await tv.page.unroute('**/jellypass/household/v1/pairings/claim');
     await shot(tv.page, '10-back-during-poll');
+
+    // 7b. Back on the TV first, then the old code approved on the phone: the phone waits, then says the TV didn't
+    // connect and offers the code field at once; a new code typed there (no household password again) pairs.
+    await tv.page.keyboard.press('Enter');
+    await waitFor('a third code', async () => (await screenKind(tv.page)) === 'code');
+    const thirdCode = await tv.page.textContent('.jellypass-tv-pairing-code');
+    await tv.page.keyboard.press('Escape');
+    await waitFor('the offer after Back', async () => (await screenKind(tv.page)) === 'offer');
+    const approvedAt = Date.now();
+    await approveOnPhone(thirdCode, false, undefined, 'failed');
+    const note = await phone.textContent('#enter-note');
+    check('Back, then approve: the phone says the TV didn\'t connect, so it isn\'t paired, and offers the code field', note === 'Your TV didn\u2019t connect, so it isn\u2019t paired. Show a new code on the TV and enter it here.'
+      && (await phone.inputValue('#code')) === '' && (await phone.evaluate(() => document.activeElement && document.activeElement.id)) === 'code', note);
+    console.log(`INFO  the phone said it failed ${Math.round((Date.now() - approvedAt) / 1000)} s after Approve`);
+    check('no session was made for the old code', !(await hasSecret(tv.page)) && (await jellypass.admin('GET', '/v1/groups/grove/household-login')).json.devices.filter((entry) => entry.label === 'Samsung TV').length <= 1);
+    await shot(phone, '14-phone-failed-empty-field');
     await tv.page.keyboard.press('Escape');
     check('Back again puts the screen away, showing Jellyfin\'s own login page', (await screenKind(tv.page)) === null);
+    // The login page reached again (Select Server, Connect) offers pairing again.
+    await tv.page.evaluate(() => { location.hash = '#/selectserver'; });
+    await tv.page.click('.card');
+    await tv.page.click('.actionSheetMenuItem:has-text("Connect")');
+    await waitFor('the offer again', async () => (await screenKind(tv.page)) === 'offer', 30_000);
+    await sleep(1000);
+    await tv.page.keyboard.press('Enter');
+    await waitFor('a fourth code', async () => (await screenKind(tv.page)) === 'code');
+    const fourthCode = await tv.page.textContent('.jellypass-tv-pairing-code');
+    // Typed on the phone in lower case, as a person would: the hyphen comes with the fourth letter.
+    await phone.click('#code');
+    await phone.keyboard.type(fourthCode.slice(0, 4).toLowerCase());
+    check('typing four letters on the phone shows them in capitals with the hyphen', (await phone.inputValue('#code')) === `${fourthCode.slice(0, 4)}-`, await phone.inputValue('#code'));
+    await shot(phone, '15-phone-half-filled-field');
+    await phone.keyboard.type(fourthCode.slice(5).toLowerCase());
+    check('the whole code typed reads as on the TV', (await phone.inputValue('#code')) === fourthCode, await phone.inputValue('#code'));
+    await phone.keyboard.press('Backspace');
+    await phone.keyboard.press('Backspace');
+    await phone.keyboard.press('Backspace');
+    await phone.keyboard.press('Backspace');
+    await phone.keyboard.press('Backspace');
+    check('backspace across the hyphen takes the letter before it', (await phone.inputValue('#code')) === fourthCode.slice(0, 3), await phone.inputValue('#code'));
+    await phone.keyboard.type(`${fourthCode.slice(3, 4)} ${fourthCode.slice(5)}`);
+    check('a space typed anyway is dropped', (await phone.inputValue('#code')) === fourthCode, await phone.inputValue('#code'));
+    await phone.keyboard.press('Enter');
+    await phone.waitForSelector('#confirm:not([hidden])');
+    check('the new code from the same page, without the household password', (await phone.textContent('#shown-code')) === fourthCode && (await phone.isHidden('#unlock')));
+    await phone.click('#approve');
+    await phone.waitForSelector('#done:not([hidden])');
+    await waitFor('the profile list after the new code', async () => (await profiles(tv.page)).length === 2, 30_000);
+    check('the new code pairs: the phone says so and the TV lists the profiles', (await phone.textContent('#done')).includes('Your TV is paired') && (await hasSecret(tv.page)));
+    await shot(phone, '16-phone-paired-after-new-code');
     await tv.context.close();
 
     // 8. A household with household sign-in off: no change at all.
