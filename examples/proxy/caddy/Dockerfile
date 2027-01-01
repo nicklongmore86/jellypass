@@ -4,8 +4,8 @@
 # Everything is pinned, so the same build gives the same Caddy: the images by digest, the plugin by version. The builder
 # image names the Caddy version it builds, and Go checks every module against its public checksum database.
 # To update, change the two image lines together, and the plugin to a newer release.
-FROM caddy:2.10-builder@sha256:01668408cc26e2e00c9d067c30cb43b2ba14ad1f2808beda55503cb2a31f59dc AS build
+FROM caddy:2.11-builder@sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb AS build
 RUN xcaddy build --with github.com/caddy-dns/cloudflare@v0.2.4
 
-FROM caddy:2.10@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
+FROM caddy:2.11@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
 COPY --from=build /usr/bin/caddy /usr/bin/caddy
